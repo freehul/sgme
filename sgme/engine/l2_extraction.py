@@ -852,6 +852,7 @@ def _extract_chunk_with_retry(
     backoff_s: float = 5.0,
     label: str = "L1 块",
     cache_enabled: bool = False,
+    cache_store_empty: bool = False,
     chunk_index: int = 0,
 ):
     """单块提炼 + 退避重试（2026-11-03）。
@@ -870,7 +871,9 @@ def _extract_chunk_with_retry(
                 chunk, dimensions, llm_cfg, client=client,
                 bucket_ctx=bucket_ctx, mem_conn=mem_conn,
                 sunk_refs_text=sunk_refs_text,
-                cache_enabled=cache_enabled, chunk_index=chunk_index,
+                cache_enabled=cache_enabled,
+                cache_store_empty=cache_store_empty,
+                chunk_index=chunk_index,
             )
         except RefineError as e:
             last_err = e
@@ -907,6 +910,7 @@ def extract_memories(
     chunk_retry_times: int = 2,
     chunk_retry_backoff_s: float = 5.0,
     cache_enabled: bool = False,
+    cache_store_empty: bool = False,
     chunk_ts: list[str | None] | None = None,
 ) -> tuple[list[dict], str, dict]:
     """完整 L1 提取：render → call_with_fallback → parse。
@@ -945,7 +949,9 @@ def extract_memories(
             sunk_refs_text=sunk_refs_text,
             retry_times=retry_times, backoff_s=chunk_retry_backoff_s,
             label="L1 单块",
-            cache_enabled=cache_enabled, chunk_index=0,
+            cache_enabled=cache_enabled,
+            cache_store_empty=cache_store_empty,
+            chunk_index=0,
         )
         _tag_chunk_ts(memories, chunk_ts[0] if chunk_ts else None)
         return memories, provider, meta
@@ -967,7 +973,9 @@ def extract_memories(
                 sunk_refs_text=sunk_refs_text,
                 retry_times=retry_times, backoff_s=chunk_retry_backoff_s,
                 label=f"L1 块 {idx + 1}/{len(chunks)}",
-                cache_enabled=cache_enabled, chunk_index=idx,
+                cache_enabled=cache_enabled,
+                cache_store_empty=cache_store_empty,
+                chunk_index=idx,
             )
             chunk_metas.append(meta)
         except RefineError as e:
@@ -1111,6 +1119,7 @@ def _extract_memories_chunk(
     mem_conn: sqlite3.Connection | None = None,
     sunk_refs_text: str = "",
     cache_enabled: bool = False,
+    cache_store_empty: bool = False,
     chunk_index: int = 0,
 ) -> tuple[list[dict], str, dict]:
     """单块 L1 提取（PromptStore 版本 + refine_run 逐块记录）。
@@ -1161,7 +1170,10 @@ def _extract_memories_chunk(
                     "variant": pv.variant, "cache_hit": True}
             return hit_memories, (hit.get("provider") or "cache"), meta
     bucket_key = bucket_ctx.bucket_key if (bucket_ctx and bucket_ctx.bucket_key) else "unknown"
-    max_attempts = 2  # 解析/空结果：重试 1 次（B164 既有行为）
+    # T-440（2026-11-23）：解析/空结果重试 1 → 2 次（最多 3 次调用）。
+    # 依据：空产出多为抖动（同内容 fresh 调用可产出记忆），多一次带提示的重试能捞回；
+    # 空结果不再进缓存后，「只重试一次」的容错也相应放宽。
+    max_attempts = 3
     lang_retries = 0
     max_lang_retries = 1  # 语言漂移：额外允许 1 次（2026-09-12）
     last_error: Exception | None = None
@@ -1277,8 +1289,12 @@ def _extract_memories_chunk(
                 )
             meta = {"stage": "l1_extraction", "version": pv.version,
                     "variant": pv.variant, "l1_truncated_chunks": truncated}
-            # D-80：成功块写缓存（含空数组——空产出同样值得复用，重跑它也是白烧 token）。
-            if ckey:
+            # T-440（2026-11-23）：默认**不缓存空数组**。
+            # 旧策略（D-80）把 [] 也写缓存 30 天，实测把模型的随机空产出钉成确定性零记忆：
+            # 同一内容 fresh 调用 agnes 可产出 2~5 条，而缓存命中却永远返回 []（生产库
+            # 2699 行中 1050 行为 []）。空结果既可能是「内容确实没料」，也可能是抖动，
+            # 缓存无法区分，故默认不存；确需复用时置 refine.chunk_cache_store_empty=true。
+            if ckey and (memories or cache_store_empty):
                 from sgme.data import chunk_cache_dao
 
                 chunk_cache_dao.put(

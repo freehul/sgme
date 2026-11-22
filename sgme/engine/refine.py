@@ -578,6 +578,7 @@ def refine_file(
             chunk_retry_backoff_s=float((cfg.get("refine") or {}).get("chunk_retry_backoff_s", 5.0)),
             # D-80：块级缓存默认开（refine.chunk_cache_enabled=false 可关）
             cache_enabled=bool((cfg.get("refine") or {}).get("chunk_cache_enabled", True)),
+            cache_store_empty=bool((cfg.get("refine") or {}).get("chunk_cache_store_empty", False)),
             chunk_ts=chunk_ts,
         )
         result.prompt_versions["l1_extraction"] = prompt_meta

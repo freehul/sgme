@@ -93,6 +93,52 @@ def test_purge_removes_overflow(mem_conn):
     assert mem_conn.execute("SELECT COUNT(*) FROM refine_chunk_cache").fetchone()[0] == 2
 
 
+def _patch_llm_empty(monkeypatch, calls: dict):
+    """LLM 恒返回空数组（模拟抖动型空产出）。"""
+    def fake_call(*args, **kwargs):
+        calls["n"] = calls.get("n", 0) + 1
+        return "[]", "agnes", {"total_tokens": 10, "finish_reason": "stop"}
+
+    monkeypatch.setattr(l2_extraction.llm_chain, "call_with_fallback", fake_call)
+    monkeypatch.setattr(
+        l2_extraction, "_parse_extraction_output", lambda text, dims, **kwargs: []
+    )
+    monkeypatch.setattr(l2_extraction, "_lang_mismatch", lambda conv, mems: False)
+
+
+def test_empty_result_not_cached_by_default(mem_conn, monkeypatch):
+    """T-440：默认不缓存空数组——两次调用各自走完整重试，缓存表保持 0 行。"""
+    calls: dict = {}
+    _patch_llm_empty(monkeypatch, calls)
+    conv = "用户: " + "测试内容" * 100
+    for _ in range(2):
+        memories, _, _ = l2_extraction._extract_memories_chunk(
+            conv, DIMS, LLM_CFG, mem_conn=mem_conn, cache_enabled=True,
+        )
+        assert memories == []
+    assert calls["n"] == 6, f"空结果 3 次尝试 × 2 轮 = 6，实际 {calls['n']}"
+    rows = mem_conn.execute("SELECT COUNT(*) FROM refine_chunk_cache").fetchone()[0]
+    assert rows == 0, "默认不得缓存空数组"
+
+
+def test_empty_result_cached_when_flag_on(mem_conn, monkeypatch):
+    """T-440：显式 cache_store_empty=True 时才复用空结果（命中后不再调 LLM）。"""
+    calls: dict = {}
+    _patch_llm_empty(monkeypatch, calls)
+    conv = "用户: " + "测试内容" * 100
+    l2_extraction._extract_memories_chunk(
+        conv, DIMS, LLM_CFG, mem_conn=mem_conn, cache_enabled=True, cache_store_empty=True,
+    )
+    n_first = calls["n"]
+    memories, _, _ = l2_extraction._extract_memories_chunk(
+        conv, DIMS, LLM_CFG, mem_conn=mem_conn, cache_enabled=True, cache_store_empty=True,
+    )
+    assert memories == []
+    assert calls["n"] == n_first, "命中缓存后不得再调 LLM"
+    rows = mem_conn.execute("SELECT COUNT(*) FROM refine_chunk_cache").fetchone()[0]
+    assert rows == 1
+
+
 def _patch_llm(monkeypatch, calls: dict):
     def fake_call(*args, **kwargs):
         calls["n"] = calls.get("n", 0) + 1

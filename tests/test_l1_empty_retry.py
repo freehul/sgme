@@ -74,10 +74,10 @@ def test_empty_then_memories_retries(cfg):
 
 
 def test_empty_twice_returns_empty_without_raise(cfg):
-    """两次都空 → 正常返回空列表，不抛异常（空块合法）。"""
+    """空结果重试预算 3 次（T-440：由 2 提到 3）→ 三次都空则正常返回空列表，不抛异常。"""
     cli, calls = _client_seq(["[]", "[]"])
     memories, _, _ = l1_mod.extract_memories(_LONG_CONV, cfg["dimensions"], cfg["llm"], client=cli)
-    assert len(calls) == 2, f"空结果应重试且只重试一次，实际调用 {len(calls)} 次"
+    assert len(calls) == 3, f"空结果最多重试 2 次（共 3 次调用），实际调用 {len(calls)} 次"
     assert memories == []
 
 

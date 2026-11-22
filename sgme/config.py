@@ -627,6 +627,9 @@ DEFAULT_REFINE_CONFIG = {
     # 反复重付」——块级失败零容忍 + 每次 append 触发 + 无块级缓存 = 同一批块被重发
     # （近 2,000 条样本平均 3.7 次、最坏文件 14.4h 内 23 轮 / 835 次调用）。
     "chunk_cache_enabled": True,        # 同 (prompt+模型) 的块结果复用，重跑零 token
+    # T-440（2026-11-23）：空数组默认不缓存（[] 多是抖动，缓存 30 天会把随机空钉成
+    # 确定性零记忆；生产实测缓存 2699 行中 1050 行为 []）。确需复用置 true。
+    "chunk_cache_store_empty": False,
     "chunk_cache_ttl_days": 30,         # 缓存保留天数（Dream 周期清理）
     "chunk_cache_max_rows": 50000,      # 缓存行数上限（超出按 created_at 淘汰）
     "chunk_replay_enabled": True,       # 失败块入队补跑；成功块照常提交、游标照常推进
@@ -1574,7 +1577,7 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
         base["max_file_bytes"] = fsize
     # D-80（2026-11-06）：块级成本治理键（此前不在合并表 → sgme.yaml 里写了也会被
     # 静默丢弃，与 B121 llm_override / 2026-11-05 那批同款缺陷）。布尔与整数分开校。
-    for key in ("chunk_cache_enabled", "chunk_replay_enabled"):
+    for key in ("chunk_cache_enabled", "chunk_cache_store_empty", "chunk_replay_enabled"):
         val = user_cfg.get(key)
         if isinstance(val, bool):
             base[key] = val
@@ -1916,7 +1919,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         # 只能手改 /data/config/sgme.yaml 再重启，见 SGME 运维手册 §踩坑 4）
         "max_chunk_failure_ratio", "chunk_retry_times", "chunk_retry_backoff_s",
         # D-80（2026-11-06）：块级成本治理（缓存 / 失败块补跑 / append 去抖）
-        "chunk_cache_enabled", "chunk_cache_ttl_days", "chunk_cache_max_rows",
+        "chunk_cache_enabled", "chunk_cache_store_empty", "chunk_cache_ttl_days", "chunk_cache_max_rows",
         "chunk_replay_enabled", "chunk_replay_max_failures", "chunk_replay_max_attempts",
         "append_debounce_s", "append_min_new_messages",
     },
