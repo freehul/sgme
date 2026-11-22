@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from sgme import config
@@ -23,9 +25,17 @@ def mem_conn(tmp_path, cfg):
     conn.close()
 
 
-def _mem(conn, n, *, equal=True):
-    created = "2026-11-13T10:00:00Z"
-    occurred = created if equal else "2026-06-17T10:00:00Z"
+def _mem(conn, n, *, equal=True, days_ago=1):
+    """插入一条记忆。
+
+    T-436（2026-11-23）：created_at 改为相对当前时间——原先钉死 "2026-11-13"，
+    越过 7 天增量窗（recent_days=7）后 "最近窗口" 恒为空，degraded 永远 False，
+    测试从 2026-11-20 起定时落红（时间炸弹）。窗口语义另见
+    test_old_memories_do_not_degrade_recent。
+    """
+    created_dt = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    created = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    occurred = created if equal else (created_dt - timedelta(days=150)).strftime("%Y-%m-%dT%H:%M:%SZ")
     memory_dao.insert_memory(
         conn, f"测试记忆 {n}：用户偏好深色主题",
         memory_type="fact", priority=70, time_velocity="static",
@@ -77,6 +87,20 @@ def test_block_degraded_publishes_signal_once(mem_conn, cfg, monkeypatch):
     health_ops._occurred_block(mem_conn, cfg)
     n = mem_conn.execute("SELECT COUNT(*) AS c FROM signal_events").fetchone()["c"]
     assert n == 1
+
+
+def test_old_memories_do_not_degrade_recent(mem_conn, cfg, monkeypatch):
+    """窗口语义：只有最近 7 天新增的超标才进 degraded；更早的存量不得告警。"""
+    monkeypatch.setattr(health_ops, "OCCURRED_RECENT_MIN_SAMPLE", 1)
+    monkeypatch.setattr(health_ops, "_OCCURRED_ALERT_LAST_PUBLISHED", None)
+    _mem(mem_conn, 1, equal=True, days_ago=30)
+    block = health_ops._occurred_block(mem_conn, cfg)
+    assert block["recent_comparable"] == 0
+    assert block["degraded"] is False
+    n = mem_conn.execute(
+        "SELECT COUNT(*) AS c FROM signal_events WHERE type='anomaly_warn'"
+    ).fetchone()["c"]
+    assert n == 0
 
 
 def test_http_payload_carries_block():
