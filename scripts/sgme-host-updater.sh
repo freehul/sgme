@@ -33,6 +33,13 @@ set -u
 #    显式钉死为 /etc/passwd 中 LEO 的 home，保证全局配置可见。
 export HOME=/home/LEO
 
+# 运行身份自检（T-437）：root 运行会产出 root 属主文件（锁/构建产物），
+# 与 LEO 侧 cron 争锁——2026-11-19 的 root:root 700 锁即由此而来。
+if [ "$(id -u)" -eq 0 ]; then
+  # 此处 log() 尚未定义（在下方 TS/log 段落），用 echo 直写 stderr。
+  echo "$(date '+%Y-%m-%d %H:%M:%S') ⚠️ 以 root 运行：将产出 root 属主文件，建议改由 src 属主 LEO 的 crontab 执行" >&2
+fi
+
 # ---- 可配置路径（与部署 runbook 对齐）----
 SRC=/vol1/1000/Docker/sgme/src
 COMPOSE_DIR=/vol1/1000/Docker/sgme
@@ -62,6 +69,36 @@ get_json_field() { # $1=file $2=field
   # 用 grep 提取 "field": "value"（不依赖 jq，NAS 可能未装）
   sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" 2>/dev/null | head -1
 }
+
+# ---- 权限自检（T-437，2026-11-23）----
+# 背景：2026-11-19 起 logs/updater.lock 变成 root:root 700，LEO 侧 `exec 200>>` 打不开，
+# 每轮 flock 失败却被记成「已有实例在运行」→ 自动更新静默停摆 3 天（2026-11-22 发现）。
+# 规则：① 日志目录不可写 → stderr 报错退出；② 锁不可写 → 查 /proc/locks 判断是否真被
+# 持有：被持有则明确记录属主并跳过（不制造并发），无人持有则重建（自愈）。
+if [ ! -w "$(dirname "$LOG")" ]; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') 日志目录不可写: $(dirname "$LOG")" >&2
+  exit 1
+fi
+
+lock_held_by_anyone() {
+  local ino
+  ino=$(stat -c '%i' "$LOCK" 2>/dev/null) || return 1
+  grep -qE ":[0-9]+:${ino} " /proc/locks 2>/dev/null
+}
+
+ensure_lock_writable() {
+  [ -e "$LOCK" ] || return 0
+  [ -w "$LOCK" ] && return 0
+  local owner
+  owner=$(stat -c '%U:%G %a' "$LOCK" 2>/dev/null || echo unknown)
+  if lock_held_by_anyone; then
+    log "锁文件被其他用户进程持有（$owner），本轮跳过；请 chown $(id -un) 后恢复自动更新"
+    exit 0
+  fi
+  log "锁文件不可写（$owner，当前 $(id -un)）且无人持有 → 重建"
+  rm -f "$LOCK" 2>/dev/null || { log "锁文件重建失败（目录不可写？），本轮跳过"; exit 1; }
+}
+ensure_lock_writable
 
 # ---- 原子自锁（T-309，2026-10-30 实测修订）----
 # 原实现是「[ -f "$LOCK" ] 检查 → touch」两步，检查与置锁之间存在竞态窗口：
