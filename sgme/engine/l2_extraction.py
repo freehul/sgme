@@ -991,8 +991,15 @@ def extract_memories(
                 all_memories.append(m)
     logger.info("L1 分块合并: 原始 %d 块 → 去重后 %d 条记忆（失败块 %d）",
                 len(chunks), len(all_memories), failed_chunks)
-    if not all_memories and chunks:
-        raise RefineError(f"L1 全部分块失败（{len(chunks)} 块）")
+    # T-435（2026-11-22）：只有「确有块失败」才允许判死。
+    # 旧实现 `if not all_memories and chunks` 把「所有块都成功、只是模型没提取到记忆」
+    # 也当成「全部分块失败」→ RefineError → record_refine_failure(terminal=True)
+    # → 文件永久 status='error'，重跑命中同结果永远复现（生产实测 22 个真实会话卡死）。
+    # 空结果本身是合法产出（单块路径一直如此），交给 commit_refine 收敛为 refined。
+    if not all_memories and failed_chunks:
+        raise RefineError(
+            f"L1 分块失败（{failed_chunks}/{len(chunks)} 块）且未提取到任何记忆"
+        )
     # 合并版本元信息：全部块版本一致 → 用该版本；混合 → "chunked"（精确信息在 refine_runs）
     if chunk_metas:
         versions = {m["version"] for m in chunk_metas}

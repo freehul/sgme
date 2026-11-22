@@ -141,6 +141,25 @@ def test_chunk_failure_below_threshold_stays_retryable(
 
 
 # ======================================================================
+# 1a. T-435（2026-11-22）：多块「全空」≠「全失败」——空结果是合法产出
+# ======================================================================
+
+def test_all_empty_extraction_commits_refined(
+    raw_dir, mem_conn, session_conn, cfg, monkeypatch
+):
+    """零块失败 + 零记忆 → 必须正常提交 refined（旧实现被钉死为 error）。"""
+    fid = _setup_raw_file(raw_dir, session_conn, file_id="f-all-empty")
+    _stub_chunk_failure(monkeypatch, failures=0, total=2)
+
+    result, _stats = pipeline_mod.refine_one(fid, mem_conn, session_conn, cfg)
+    assert result.memories == []
+    assert result.status == "refined"
+    rf = _raw(session_conn, fid)
+    assert rf["status"] == "refined"
+    assert (rf["fail_count"] or 0) == 0
+
+
+# ======================================================================
 # 1b. R1（2026-11-13）：drop_batch → anomaly_warn（尝试级失败必须可见）
 # ======================================================================
 

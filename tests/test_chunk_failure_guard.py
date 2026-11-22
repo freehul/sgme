@@ -69,6 +69,38 @@ def test_extract_memories_all_failed_still_raises(monkeypatch):
         l2_extraction.extract_memories(["块一", "块二"], DIMS, LLM_CFG, chunk_retry_times=0)
 
 
+def test_extract_memories_all_empty_is_success(monkeypatch):
+    """T-433：所有块都成功、只是零记忆 → 不得判死（空结果是合法产出）。
+
+    背景（2026-11-22 生产实测）：旧实现 `if not all_memories and chunks` 把「全空」
+    等同「全失败」→ RefineError → record_refine_failure(terminal=True) → 文件永久
+    status='error'，重跑命中同样的空结果永远复现（22 个真实会话因此卡死）。
+    """
+    def fake_chunk(chunk, dimensions, llm_cfg, **kwargs):
+        return [], "agnes", {"stage": "l1_extraction", "version": "v019", "variant": None}
+
+    monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
+    memories, _provider, meta = l2_extraction.extract_memories(["块一", "块二"], DIMS, LLM_CFG)
+    assert memories == []
+    assert meta["chunk_failures"] == 0          # 没有块失败
+    assert meta["chunk_total"] == 2
+
+
+def test_extract_memories_partial_failure_all_empty_still_raises(monkeypatch):
+    """T-433 反向：有块真失败且全程零记忆 → 仍判死（内容缺口不可静默）。"""
+    calls = {"n": 0}
+
+    def fake_chunk(chunk, dimensions, llm_cfg, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise l2_extraction.RefineError("模拟单块失败")
+        return [], "agnes", {"stage": "l1_extraction", "version": "v019", "variant": None}
+
+    monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
+    with pytest.raises(l2_extraction.RefineError):
+        l2_extraction.extract_memories(["块一", "块二"], DIMS, LLM_CFG, chunk_retry_times=0)
+
+
 # ---------- 提交闸 ----------
 
 def test_should_commit_blocks_on_failed_chunks():
