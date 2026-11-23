@@ -130,6 +130,13 @@ class L1Metrics:
     # 覆盖率披露：参与辅助指标的记忆数 / 参与 priority MAE 的匹配对数
     subsidiary_gt_count: int = 0
     priority_pair_count: int = 0
+    # 用例级维度覆盖（T-445）：不解耦记忆粒度，只看话题有没有被认出来
+    dimension_hit_rate: float = 0.0     # ∩ / |GT 维度并集|
+    dimension_jaccard: float = 0.0      # ∩ / |并集|
+    hit_dim_count: int = 0
+    gt_dim_count: int = 0
+    intersection_dim_count: int = 0
+    union_dim_count: int = 0
     total_tp: int = 0
     total_fp: int = 0
     total_fn: int = 0

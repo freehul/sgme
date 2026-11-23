@@ -231,6 +231,11 @@ def compute_l1_f1(
         predictions, ground_truth, matched_pairs,
     )
 
+    # ⑦ 用例级维度覆盖（T-445：与记忆粒度解耦的判别力指标）
+    hit_rate, jaccard, hit_n, gt_dim_n, inter_n, union_n = compute_dimension_coverage(
+        predictions, gt_memories,
+    )
+
     return L1Metrics(
         dimension_micro_f1=round(micro_f1, 4),
         dimension_micro_precision=round(micro_precision, 4),
@@ -242,6 +247,12 @@ def compute_l1_f1(
         priority_mae=_round_or_none(pri_mae),
         subsidiary_gt_count=sup_gt,
         priority_pair_count=pri_pairs,
+        dimension_hit_rate=round(hit_rate, 4),
+        dimension_jaccard=round(jaccard, 4),
+        hit_dim_count=hit_n,
+        gt_dim_count=gt_dim_n,
+        intersection_dim_count=inter_n,
+        union_dim_count=union_n,
         total_tp=total_tp,
         total_fp=total_fp,
         total_fn=total_fn,
@@ -282,6 +293,42 @@ def compute_l1_strict_match(
             return False
 
     return True
+
+
+def compute_dimension_coverage(
+    predictions: list[dict],
+    gt_memories: list,
+) -> tuple[float, float, int, int, int, int]:
+    """用例级维度覆盖（T-445）：把「记忆配对」与「维度识别」解耦。
+
+    维度 F1 必须先让「预测记忆 ↔ GT 记忆」配对成功，再比维度集合；
+    只要两侧粒度不一致（v026 要求拆分、v001 用合并粒度），整条记忆的维度
+    就一起丢分——这会把「模型认不认得这个话题」和「它切分得多细」混成一个数。
+    覆盖率只看并集：GT 该 case 涉及哪些维度，预测里出现了几个。
+
+    返回 (hit_rate, jaccard, hits, gt_dim_count, intersection, union)：
+      hit_rate = |GT 并集 ∩ 预测并集| / |GT 并集|   ← 漏没漏话题
+      jaccard  = |交| / |并|                        ← 多标多不多
+    """
+    gt_union: set[str] = set()
+    for gt in gt_memories:
+        gt_union |= set(getattr(gt, "dimensions", []) or [])
+    pred_union: set[str] = set()
+    for pred in predictions:
+        dims = pred.get("dimension_ids")
+        if dims is None:
+            dims = pred.get("dimensions") or []
+        pred_union |= set(dims)
+
+    if not gt_union:
+        return 0.0, 0.0, 0, 0, 0, 0
+
+    intersection = gt_union & pred_union
+    union = gt_union | pred_union
+    hit_rate = len(intersection) / len(gt_union)
+    jaccard = len(intersection) / len(union) if union else 0.0
+    return (hit_rate, jaccard, len(intersection), len(gt_union),
+            len(intersection), len(union))
 
 
 def _round_or_none(value: float | None) -> float | None:
@@ -565,6 +612,14 @@ def aggregate_l1_metrics(per_case_results: list[L1Metrics]) -> L1Metrics:
         [m.priority_pair_count for m in per_case_results],
     )
 
+    # 用例级维度覆盖：微平均（Σ命中 / ΣGT 维度并集、Σ交 / Σ并）
+    hit_dim_total = sum(m.hit_dim_count for m in per_case_results)
+    gt_dim_total = sum(m.gt_dim_count for m in per_case_results)
+    inter_dim_total = sum(m.intersection_dim_count for m in per_case_results)
+    union_dim_total = sum(m.union_dim_count for m in per_case_results)
+    hit_rate_agg = round(hit_dim_total / gt_dim_total, 4) if gt_dim_total else 0.0
+    jaccard_agg = round(inter_dim_total / union_dim_total, 4) if union_dim_total else 0.0
+
     return L1Metrics(
         dimension_micro_f1=round(micro_f1, 4),
         dimension_micro_precision=round(micro_precision, 4),
@@ -576,6 +631,12 @@ def aggregate_l1_metrics(per_case_results: list[L1Metrics]) -> L1Metrics:
         priority_mae=pri_mae,
         subsidiary_gt_count=sum(m.subsidiary_gt_count for m in per_case_results),
         priority_pair_count=sum(m.priority_pair_count for m in per_case_results),
+        dimension_hit_rate=hit_rate_agg,
+        dimension_jaccard=jaccard_agg,
+        hit_dim_count=hit_dim_total,
+        gt_dim_count=gt_dim_total,
+        intersection_dim_count=inter_dim_total,
+        union_dim_count=union_dim_total,
         total_tp=total_tp,
         total_fp=total_fp,
         total_fn=total_fn,

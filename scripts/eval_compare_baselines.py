@@ -126,6 +126,25 @@ def main(argv=None) -> int:
                         stats["tp"], stats["fp"], stats["fn"]))
     lines.append("")
 
+    lines.append("## 一之二、用例级维度覆盖（T-445：与记忆粒度解耦）")
+    lines.append("")
+    lines.append("| 模型 | hit_rate（GT 话题命中率） | jaccard | 命中/GT维度 |")
+    lines.append("|---|---|---|---|")
+    for label in labels:
+        agg = models[label]["summary"].get("aggregate_all", {})
+        lines.append("| %s | %.4f | %.4f | %s/%s |"
+                     % (label, agg.get("dimension_hit_rate") or 0.0,
+                        agg.get("dimension_jaccard") or 0.0,
+                        agg.get("hit_dim_count"), agg.get("gt_dim_count")))
+    lines.append("")
+    result["common_ok_coverage"] = {
+        label: {
+            "hit_rate": models[label]["summary"].get("aggregate_all", {}).get("dimension_hit_rate"),
+            "jaccard": models[label]["summary"].get("aggregate_all", {}).get("dimension_jaccard"),
+        }
+        for label in labels
+    }
+    lines.append("")
     lines.append("## 二、全量口径（失败按零预测计入）")
     lines.append("")
     lines.append("| 模型 | 成功/总数 | F1 | JSON 合规 | 平均秒/条 | 思考 token 中位 |")

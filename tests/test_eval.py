@@ -442,6 +442,47 @@ class TestL2Metrics:
         assert metrics.compute_profile_quality(1.0, 1.0) == 1.0
 
 
+class TestDimensionCoverage:
+    """用例级维度覆盖（T-445）：把「记忆配对」与「维度识别」解耦。"""
+
+    def test_hit_rate_ignores_granularity(self):
+        """两侧粒度不一致时，覆盖率不应像维度 F1 那样一起塌。"""
+        preds = [{"content": "x", "dimension_ids": ["identity", "skills"]}]
+        gt = L1GroundTruth(memories=[
+            GtMemory(content="张明，深圳", dimensions=["identity"], memory_type="persona",
+                     priority=85, time_velocity="static"),
+            GtMemory(content="会用 Python 和 Go", dimensions=["skills"], memory_type="persona",
+                     priority=70, time_velocity="static"),
+        ])
+        metric = metrics.compute_l1_f1(preds, gt)
+        assert metric.dimension_micro_f1 < 0.8      # 粒度错位 → 主指标掉
+        assert metric.dimension_hit_rate == 1.0     # 两个话题都认出来了
+        assert metric.dimension_jaccard == 1.0
+
+    def test_jaccard_penalises_over_tagging(self):
+        """多标维度：hit_rate 仍 1.0，jaccard 掉到 1/3。"""
+        preds = [{"content": "x", "dimension_ids": ["identity", "values", "goals"]}]
+        gt = L1GroundTruth(memories=[
+            GtMemory(content="x", dimensions=["identity"], memory_type="persona",
+                     priority=85, time_velocity="static"),
+        ])
+        metric = metrics.compute_l1_f1(preds, gt)
+        assert metric.dimension_hit_rate == 1.0
+        assert abs(metric.dimension_jaccard - 1.0 / 3.0) < 1e-4   # 指标按 4 位小数落盘
+        assert metric.gt_dim_count == 1
+        assert metric.union_dim_count == 3
+
+    def test_hit_rate_zero_when_nothing_matches(self):
+        preds = [{"content": "x", "dimension_ids": ["goals"]}]
+        gt = L1GroundTruth(memories=[
+            GtMemory(content="x", dimensions=["identity"], memory_type="persona",
+                     priority=85, time_velocity="static"),
+        ])
+        metric = metrics.compute_l1_f1(preds, gt)
+        assert metric.dimension_hit_rate == 0.0
+        assert metric.dimension_jaccard == 0.0
+
+
 class TestAggregation:
     """聚合度量测试。"""
 

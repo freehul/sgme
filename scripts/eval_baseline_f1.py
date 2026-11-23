@@ -189,6 +189,13 @@ def run_case(case, args, prompt, alias_map, registry_names):
                 "pri_mae": metric.priority_mae,
                 "n_pred": len(preds),
                 "n_gt": len(case.expected_l1.memories),
+                "hit_rate": metric.dimension_hit_rate,
+                "jaccard": metric.dimension_jaccard,
+                "pred": [
+                    {"content": (item.get("content") or "")[:200],
+                     "dimension_ids": list(item.get("dimension_ids") or [])}
+                    for item in preds
+                ],
                 "json_ok": True,
                 "finish_reason": finish,
                 "wall": round(wall, 2),
@@ -228,6 +235,9 @@ def run_case(case, args, prompt, alias_map, registry_names):
         "pri_mae": metric.priority_mae,
         "n_pred": 0,
         "n_gt": len(case.expected_l1.memories),
+        "hit_rate": metric.dimension_hit_rate,
+        "jaccard": metric.dimension_jaccard,
+        "pred": [],
         "json_ok": False,
         "error": last.get("error"),
         "finish_reason": last.get("finish_reason"),
@@ -251,6 +261,10 @@ def metrics_dict(metric) -> dict:
         "pri_mae": metric.priority_mae,
         "subsidiary_gt_count": metric.subsidiary_gt_count,
         "priority_pair_count": metric.priority_pair_count,
+        "dimension_hit_rate": metric.dimension_hit_rate,
+        "dimension_jaccard": metric.dimension_jaccard,
+        "hit_dim_count": metric.hit_dim_count,
+        "gt_dim_count": metric.gt_dim_count,
         "n_cases": None,
     }
 
