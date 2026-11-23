@@ -113,15 +113,23 @@ class L1Metrics:
     P0：dimension_micro_f1 / strict_match_rate / per_dimension_f1
     P1：memory_type_accuracy / time_velocity_accuracy
     P2：priority_mae
+
+    ⚠️ 辅助指标（P1/P2）用 None 表示「无可用数据」（GT 为空 / 无匹配对 /
+    预测未给出 priority），**不使用 0.0**：0.0 在聚合与判级时会被当成「完美」，
+    把空输出 / JSON 截断的失败样本洗成零误差（2026-11-23 修正，见 T-443）。
+    分母口径见 compute_subsidiary_acc 文档串。
     """
     dimension_micro_f1: float = 0.0
     dimension_micro_precision: float = 0.0
     dimension_micro_recall: float = 0.0
     per_dimension_f1: dict[str, DimensionF1] = field(default_factory=dict)
     strict_match_rate: float = 0.0
-    memory_type_accuracy: float = 0.0
-    time_velocity_accuracy: float = 0.0
-    priority_mae: float = 0.0
+    memory_type_accuracy: float | None = None
+    time_velocity_accuracy: float | None = None
+    priority_mae: float | None = None
+    # 覆盖率披露：参与辅助指标的记忆数 / 参与 priority MAE 的匹配对数
+    subsidiary_gt_count: int = 0
+    priority_pair_count: int = 0
     total_tp: int = 0
     total_fp: int = 0
     total_fn: int = 0

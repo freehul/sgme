@@ -943,17 +943,25 @@ class EvalRunner:
             status["Strict Match"] = "red"
 
         # memory_type Accuracy ≥ 0.85
-        if l2_extraction.memory_type_accuracy >= 0.85:
+        # 辅助指标无可用数据时为 None（T-443），判 n/a —— 不能硬判红，
+        # 也不能当 0 参与「全绿」判定。
+        mt_acc = l2_extraction.memory_type_accuracy
+        if mt_acc is None:
+            status["memory_type Acc"] = "n/a"
+        elif mt_acc >= 0.85:
             status["memory_type Acc"] = "green"
-        elif l2_extraction.memory_type_accuracy >= 0.70:
+        elif mt_acc >= 0.70:
             status["memory_type Acc"] = "yellow"
         else:
             status["memory_type Acc"] = "red"
 
         # time_velocity Accuracy ≥ 0.80
-        if l2_extraction.time_velocity_accuracy >= 0.80:
+        tv_acc = l2_extraction.time_velocity_accuracy
+        if tv_acc is None:
+            status["time_velocity Acc"] = "n/a"
+        elif tv_acc >= 0.80:
             status["time_velocity Acc"] = "green"
-        elif l2_extraction.time_velocity_accuracy >= 0.65:
+        elif tv_acc >= 0.65:
             status["time_velocity Acc"] = "yellow"
         else:
             status["time_velocity Acc"] = "red"

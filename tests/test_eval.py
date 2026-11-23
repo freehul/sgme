@@ -340,7 +340,7 @@ class TestL1F1:
         assert metrics.compute_l1_strict_match(preds, gt) is True
 
     def test_subsidiary_acc(self):
-        """辅助指标计算。"""
+        """辅助指标计算（分母 = GT 记忆总数，T-443）。"""
         preds = [
             {"content": "a", "memory_type": "persona", "priority": 80, "time_velocity": "static"},
             {"content": "b", "memory_type": "episodic", "priority": 60, "time_velocity": "dynamic"},
@@ -351,10 +351,58 @@ class TestL1F1:
         ])
         from eval.metrics import _match_memories, compute_subsidiary_acc
         matched, _, _ = _match_memories(preds, gt.memories)
-        mt_acc, tv_acc, pri_mae = compute_subsidiary_acc(preds, gt, matched)
+        mt_acc, tv_acc, pri_mae, n_gt, n_pri = compute_subsidiary_acc(preds, gt, matched)
         assert mt_acc == 1.0
         assert tv_acc == 1.0
-        assert abs(pri_mae - 5.0) < 0.01  # |60-50|/2=5
+        assert abs(pri_mae - 5.0) < 0.01  # (|80-80| + |60-50|) / 2 = 5
+        assert n_gt == 2
+        assert n_pri == 2
+
+    def test_subsidiary_no_matched_pairs_is_none_not_zero(self):
+        """空匹配 + GT 非空 → mt/tv 记 0（全漏抽），MAE 为 None 而非 0.0（T-443）。"""
+        gt = L1GroundTruth(memories=[
+            GtMemory(content="完全不同的内容", dimensions=["identity"],
+                     memory_type="persona", priority=85, time_velocity="static"),
+        ])
+        from eval.metrics import compute_subsidiary_acc
+        mt_acc, tv_acc, pri_mae, n_gt, n_pri = compute_subsidiary_acc([], gt, [])
+        # 没有任何预测 → 三条辅助指标全部不适用（None），既不是 0.0 也不是「满分」
+        assert mt_acc is None
+        assert tv_acc is None
+        assert pri_mae is None
+        assert (n_gt, n_pri) == (1, 0)
+
+    def test_subsidiary_unmatched_gt_counts_as_wrong(self):
+        """漏抽的 GT 记忆必须计入分母并判错（旧实现把它从分母里摘掉）。"""
+        preds = [
+            {"content": "a", "memory_type": "persona", "priority": 80, "time_velocity": "static"},
+        ]
+        gt = L1GroundTruth(memories=[
+            GtMemory(content="a", dimensions=["identity"], memory_type="persona",
+                     priority=80, time_velocity="static"),
+            GtMemory(content="完全不同的内容", dimensions=["skills"],
+                     memory_type="episodic", priority=50, time_velocity="dynamic"),
+        ])
+        from eval.metrics import _match_memories, compute_subsidiary_acc
+        matched, _, _ = _match_memories(preds, gt.memories)
+        mt_acc, tv_acc, pri_mae, n_gt, n_pri = compute_subsidiary_acc(preds, gt, matched)
+        assert n_gt == 2
+        assert mt_acc == 0.5   # 1 对 1 错，分母 2
+        assert n_pri == 1
+        assert abs(pri_mae) < 1e-9
+
+    def test_subsidiary_missing_priority_skipped(self):
+        """预测缺 priority → 该对不进 MAE（旧实现静默补 50，伪装成预测值）。"""
+        preds = [{"content": "a", "memory_type": "persona", "time_velocity": "static"}]
+        gt = L1GroundTruth(memories=[
+            GtMemory(content="a", dimensions=["identity"], memory_type="persona",
+                     priority=85, time_velocity="static"),
+        ])
+        from eval.metrics import _match_memories, compute_subsidiary_acc
+        matched, _, _ = _match_memories(preds, gt.memories)
+        mt_acc, tv_acc, pri_mae, n_gt, n_pri = compute_subsidiary_acc(preds, gt, matched)
+        assert pri_mae is None   # 不是 |50-85| = 35
+        assert n_pri == 0
 
 
 class TestL2Metrics:
@@ -416,6 +464,32 @@ class TestAggregation:
         # micro P = 14/20 = 0.7, micro R = 14/20 = 0.7, F1 = 0.7
         assert abs(agg.dimension_micro_f1 - 0.7) < 0.01
         assert abs(agg.strict_match_rate - 0.5) < 0.01
+
+    def test_aggregate_subsidiary_weighted_by_denominator(self):
+        """辅助指标按分母加权（等价全局 Σ正确 / Σ分母），None 跳过（T-443）。"""
+        m1 = L1Metrics(
+            memory_type_accuracy=1.0, time_velocity_accuracy=1.0, priority_mae=5.0,
+            subsidiary_gt_count=3, priority_pair_count=1,
+        )
+        m2 = L1Metrics(
+            memory_type_accuracy=0.0, time_velocity_accuracy=1.0, priority_mae=None,
+            subsidiary_gt_count=1, priority_pair_count=0,
+        )
+        agg = metrics.aggregate_l1_metrics([m1, m2])
+        assert abs(agg.memory_type_accuracy - 0.75) < 1e-9   # (1.0×3 + 0.0×1) / 4
+        assert abs(agg.time_velocity_accuracy - 1.0) < 1e-9
+        assert abs(agg.priority_mae - 5.0) < 1e-9            # 只有 m1 有数据
+        assert agg.subsidiary_gt_count == 4
+        assert agg.priority_pair_count == 1
+
+    def test_aggregate_subsidiary_all_none_stays_none(self):
+        """全部无可用数据 → None，绝不回落成 0.0（否则失败样本会被洗成完美）。"""
+        agg = metrics.aggregate_l1_metrics([L1Metrics(), L1Metrics()])
+        assert agg.memory_type_accuracy is None
+        assert agg.time_velocity_accuracy is None
+        assert agg.priority_mae is None
+        assert agg.subsidiary_gt_count == 0
+        assert agg.priority_pair_count == 0
 
 
 # ═══════════════════════════════════════════════════

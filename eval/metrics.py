@@ -226,8 +226,8 @@ def compute_l1_f1(
     # ⑤ Strict Match
     strict_match = compute_l1_strict_match(predictions, ground_truth)
 
-    # ⑥ 辅助指标（仅对匹配对计算）
-    mt_acc, tv_acc, pri_mae = compute_subsidiary_acc(
+    # ⑥ 辅助指标（分母 = GT 记忆总数；无可用数据为 None，T-443）
+    mt_acc, tv_acc, pri_mae, sup_gt, pri_pairs = compute_subsidiary_acc(
         predictions, ground_truth, matched_pairs,
     )
 
@@ -237,9 +237,11 @@ def compute_l1_f1(
         dimension_micro_recall=round(micro_recall, 4),
         per_dimension_f1=per_dim_f1,
         strict_match_rate=1.0 if strict_match else 0.0,
-        memory_type_accuracy=round(mt_acc, 4),
-        time_velocity_accuracy=round(tv_acc, 4),
-        priority_mae=round(pri_mae, 4),
+        memory_type_accuracy=_round_or_none(mt_acc),
+        time_velocity_accuracy=_round_or_none(tv_acc),
+        priority_mae=_round_or_none(pri_mae),
+        subsidiary_gt_count=sup_gt,
+        priority_pair_count=pri_pairs,
         total_tp=total_tp,
         total_fp=total_fp,
         total_fn=total_fn,
@@ -282,35 +284,96 @@ def compute_l1_strict_match(
     return True
 
 
+def _round_or_none(value: float | None) -> float | None:
+    """None 原样透传，其余四舍五入到 4 位（辅助指标专用）。"""
+    return None if value is None else round(value, 4)
+
+
+def _weighted_mean_or_none(
+    values: list[float | None],
+    weights: list[int],
+) -> float | None:
+    """按权重求加权平均（T-443）。
+
+    辅助指标的聚合必须按「分母」加权，而不是逐案算术平均：
+      - memory_type / time_velocity 的分母是 GT 记忆数 → 权重取 subsidiary_gt_count
+      - priority MAE 的分母是参与计算的匹配对数 → 权重取 priority_pair_count
+    这样聚合结果等价于「全局 Σ正确/Σ分母」，与 PRD §4.2 的定义一致。
+    权重为 0 或值为 None 的用例被跳过；全无可用数据时返回 None。
+    """
+    pairs = [
+        (v, w) for v, w in zip(values, weights)
+        if v is not None and w > 0
+    ]
+    if not pairs:
+        return None
+    total_w = sum(w for _v, w in pairs)
+    return round(sum(v * w for v, w in pairs) / total_w, 4)
+
+
 def compute_subsidiary_acc(
     predictions: list[dict],
     ground_truth: L1GroundTruth,
     matched_pairs: list[tuple[int, int]],
-) -> tuple[float, float, float]:
+) -> tuple[float | None, float | None, float | None, int, int]:
     """计算辅助指标：memory_type Accuracy, time_velocity Accuracy, priority MAE。
 
-    仅对已匹配的记忆对计算。返回 (mt_acc, tv_acc, pri_mae)。
-    """
-    if not matched_pairs:
-        return 0.0, 0.0, 0.0
+    口径（PRD §4.2，2026-11-23 修正，T-443）：
+      - memory_type / time_velocity Accuracy 的分母 = **GT 记忆总数**；
+        未被任何预测匹配上的 GT 记忆按「判错」计入（漏抽不免罚）。
+        旧实现只除匹配对数，等于把漏抽的记忆从分母里摘掉，系统性高估准确率。
+      - priority MAE 只在「预测确实给出了 priority」的匹配对上算，
+        分母 = 该匹配对数；不给 priority 的对**跳过**。
+        旧实现用 pred.get("priority", 50) 静默补 50，缺失字段被伪装成预测值。
+      - 无可用数据 → 返回 None，**绝不返回 0.0**（0.0 在聚合与判级时会被当成完美，
+        把空输出 / JSON 截断的失败样本洗成零误差）。
+      - 整个用例没有任何一条预测带该字段（如 v026 提示词明令不输出
+        memory_type / priority）→ 该指标记 None（不适用），不判 0 分，
+        更不由 harness 编一个常量顶上。
 
+    返回 (mt_acc, tv_acc, pri_mae, n_gt, n_pri)：
+      n_gt = GT 记忆总数（mt / tv 的分母），n_pri = 参与 MAE 的匹配对数。
+    """
     gt_memories = ground_truth.memories
+    n_gt = len(gt_memories)
+    if n_gt == 0:
+        return None, None, None, 0, 0
+
     mt_correct = 0
     tv_correct = 0
     pri_sum = 0.0
+    n_pri = 0
+    mt_scored = 0
+    tv_scored = 0
 
     for pred_i, gt_j in matched_pairs:
         pred = predictions[pred_i]
         gt = gt_memories[gt_j]
 
-        if pred.get("memory_type") == gt.memory_type:
-            mt_correct += 1
-        if pred.get("time_velocity") == gt.time_velocity:
-            tv_correct += 1
-        pri_sum += abs(int(pred.get("priority", 50)) - gt.priority)
+        pred_mt = pred.get("memory_type")
+        if pred_mt is not None:
+            mt_scored += 1
+            if pred_mt == gt.memory_type:
+                mt_correct += 1
 
-    n = len(matched_pairs)
-    return mt_correct / n, tv_correct / n, pri_sum / n
+        pred_tv = pred.get("time_velocity")
+        if pred_tv is not None:
+            tv_scored += 1
+            if pred_tv == gt.time_velocity:
+                tv_correct += 1
+
+        priority = pred.get("priority")
+        if priority is not None:
+            pri_sum += abs(int(priority) - gt.priority)
+            n_pri += 1
+
+    # 整个用例没有任何一条预测带该字段 → 该指标不适用（None），而不是判 0 分。
+    # 典型场景：v026 提示词明令「不要输出 memory_type / priority」——此时任何数字
+    # 都只能由 harness 常量编出来（旧实现正是这么干的：persona / 85）。
+    mt_acc = (mt_correct / n_gt) if mt_scored > 0 else None
+    tv_acc = (tv_correct / n_gt) if tv_scored > 0 else None
+    pri_mae = (pri_sum / n_pri) if n_pri > 0 else None
+    return mt_acc, tv_acc, pri_mae, n_gt, n_pri
 
 
 # ── L2 指标 ──
@@ -487,10 +550,20 @@ def aggregate_l1_metrics(per_case_results: list[L1Metrics]) -> L1Metrics:
     strict_matches = sum(1 for m in per_case_results if m.strict_match_rate > 0.5)
     strict_rate = strict_matches / n if n > 0 else 0.0
 
-    # 加权平均辅助指标
-    mt_acc = sum(m.memory_type_accuracy for m in per_case_results) / n if n > 0 else 0.0
-    tv_acc = sum(m.time_velocity_accuracy for m in per_case_results) / n if n > 0 else 0.0
-    pri_mae = sum(m.priority_mae for m in per_case_results) / n if n > 0 else 0.0
+    # 辅助指标：按分母加权（等价全局 Σ正确/Σ分母），None 跳过（T-443）
+    # 旧实现逐案算术平均 + 空匹配记 0，会让失败用例反而贡献「零误差」。
+    mt_acc = _weighted_mean_or_none(
+        [m.memory_type_accuracy for m in per_case_results],
+        [m.subsidiary_gt_count for m in per_case_results],
+    )
+    tv_acc = _weighted_mean_or_none(
+        [m.time_velocity_accuracy for m in per_case_results],
+        [m.subsidiary_gt_count for m in per_case_results],
+    )
+    pri_mae = _weighted_mean_or_none(
+        [m.priority_mae for m in per_case_results],
+        [m.priority_pair_count for m in per_case_results],
+    )
 
     return L1Metrics(
         dimension_micro_f1=round(micro_f1, 4),
@@ -498,9 +571,11 @@ def aggregate_l1_metrics(per_case_results: list[L1Metrics]) -> L1Metrics:
         dimension_micro_recall=round(micro_recall, 4),
         per_dimension_f1=per_dim_f1,
         strict_match_rate=round(strict_rate, 4),
-        memory_type_accuracy=round(mt_acc, 4),
-        time_velocity_accuracy=round(tv_acc, 4),
-        priority_mae=round(pri_mae, 4),
+        memory_type_accuracy=mt_acc,
+        time_velocity_accuracy=tv_acc,
+        priority_mae=pri_mae,
+        subsidiary_gt_count=sum(m.subsidiary_gt_count for m in per_case_results),
+        priority_pair_count=sum(m.priority_pair_count for m in per_case_results),
         total_tp=total_tp,
         total_fp=total_fp,
         total_fn=total_fn,

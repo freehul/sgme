@@ -81,9 +81,18 @@ def _label_of(report: str | Path | dict) -> str:
 
 
 def _diff_l1(l1_a: dict, l1_b: dict) -> dict:
-    """计算 L1 指标差分。"""
+    """计算 L1 指标差分。
 
-    def _delta(a_val: float, b_val: float) -> float:
+    辅助指标可能是 None（无可用数据，T-443）：此时 a / b / delta 全部保持 None，
+    不做 float(None) 强转，也不把 None 当 0 参与差分。
+    """
+
+    def _num(raw: Any) -> float | None:
+        return None if raw is None else float(raw)
+
+    def _delta(a_val: float | None, b_val: float | None) -> float | None:
+        if a_val is None or b_val is None:
+            return None
         return round(b_val - a_val, 4)
 
     fields = [
@@ -98,8 +107,8 @@ def _diff_l1(l1_a: dict, l1_b: dict) -> dict:
 
     diff: dict[str, Any] = {}
     for field in fields:
-        a_val = float(l1_a.get(field, 0))
-        b_val = float(l1_b.get(field, 0))
+        a_val = _num(l1_a.get(field))
+        b_val = _num(l1_b.get(field))
         diff[field] = {
             "a": a_val,
             "b": b_val,
@@ -187,9 +196,16 @@ def format_diff_markdown(diff: dict) -> str:
         a_val = d.get("a", "-")
         b_val = d.get("b", "-")
         delta = d.get("delta", "-")
+        a_str = "—" if a_val is None else a_val
+        b_str = "—" if b_val is None else b_val
         sign = "+" if isinstance(delta, (int, float)) and delta > 0 else ""
-        delta_str = f"{sign}{delta}" if isinstance(delta, (int, float)) else str(delta)
-        lines.append(f"| {label} | {a_val} | {b_val} | {delta_str} |")
+        if isinstance(delta, (int, float)):
+            delta_str = f"{sign}{delta}"
+        elif delta is None:
+            delta_str = "—"
+        else:
+            delta_str = str(delta)
+        lines.append(f"| {label} | {a_str} | {b_str} | {delta_str} |")
 
     lines.append("")
 
@@ -212,9 +228,16 @@ def format_diff_markdown(diff: dict) -> str:
         a_val = d.get("a", "-")
         b_val = d.get("b", "-")
         delta = d.get("delta", "-")
+        a_str = "—" if a_val is None else a_val
+        b_str = "—" if b_val is None else b_val
         sign = "+" if isinstance(delta, (int, float)) and delta > 0 else ""
-        delta_str = f"{sign}{delta}" if isinstance(delta, (int, float)) else str(delta)
-        lines.append(f"| {label} | {a_val} | {b_val} | {delta_str} |")
+        if isinstance(delta, (int, float)):
+            delta_str = f"{sign}{delta}"
+        elif delta is None:
+            delta_str = "—"
+        else:
+            delta_str = str(delta)
+        lines.append(f"| {label} | {a_str} | {b_str} | {delta_str} |")
 
     lines.append("")
     lines.append("---")

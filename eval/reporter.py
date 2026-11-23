@@ -213,7 +213,7 @@ def _build_markdown_report(result: EvalResult) -> list[str]:
         ]
         for label, val, target in overview_rows:
             status = _status_emoji(val, target)
-            lines.append(f"| {label} | {val:.4f} | {target} | {status} |")
+            lines.append(f"| {label} | {_fmt_num(val)} | {target} | {status} |")
 
     if scene_aggregate:
         overview_rows_l2 = [
@@ -236,9 +236,9 @@ def _build_markdown_report(result: EvalResult) -> list[str]:
         lines.append(f"| 微平均 Recall | {l2_extraction.dimension_micro_recall:.4f} |")
         lines.append(f"| 微平均 F1 | {l2_extraction.dimension_micro_f1:.4f} |")
         lines.append(f"| Strict Match Rate | {l2_extraction.strict_match_rate:.4f} |")
-        lines.append(f"| memory_type Accuracy | {l2_extraction.memory_type_accuracy:.4f} |")
-        lines.append(f"| time_velocity Accuracy | {l2_extraction.time_velocity_accuracy:.4f} |")
-        lines.append(f"| priority MAE | {l2_extraction.priority_mae:.4f} |")
+        lines.append(f"| memory_type Accuracy | {_fmt_num(l2_extraction.memory_type_accuracy)} |")
+        lines.append(f"| time_velocity Accuracy | {_fmt_num(l2_extraction.time_velocity_accuracy)} |")
+        lines.append(f"| priority MAE | {_fmt_num(l2_extraction.priority_mae)} |")
         lines.append(f"| TP / FP / FN | {l2_extraction.total_tp} / {l2_extraction.total_fp} / {l2_extraction.total_fn} |")
         lines.append("")
 
@@ -620,8 +620,15 @@ def _build_rrf_section(rrf: RRFMetrics) -> list[str]:
     return lines
 
 
-def _status_emoji(value: float, target: float) -> str:
-    """根据值 vs 目标返回状态 emoji。"""
+def _fmt_num(value: float | None) -> str:
+    """格式化为 4 位小数；None = 无可用数据，显示破折号（T-443）。"""
+    return "—" if value is None else f"{value:.4f}"
+
+
+def _status_emoji(value: float | None, target: float) -> str:
+    """根据值 vs 目标返回状态 emoji；None（无可用数据）单独标记。"""
+    if value is None:
+        return "⚪ 无数据"
     if value >= target:
         return "🟢 达标"
     elif value >= target * 0.75:
