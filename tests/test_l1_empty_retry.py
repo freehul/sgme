@@ -81,6 +81,28 @@ def test_empty_twice_returns_empty_without_raise(cfg):
     assert memories == []
 
 
+def test_empty_content_is_retryable_not_parse_error(cfg):
+    """T-442：提供商空 content → 立即按可重试错误处理，外层块级重试后成功。"""
+    cli, calls = _client_seq(["", _MEM_BODY])
+    memories, _, _ = l1_mod.extract_memories(
+        _LONG_CONV, cfg["dimensions"], cfg["llm"], client=cli,
+        chunk_retry_times=1, chunk_retry_backoff_s=0,
+    )
+    assert len(calls) == 2, f"空 content 应触发一次块级重试，实际调用 {len(calls)} 次"
+    assert len(memories) == 1
+
+
+def test_empty_content_exhausts_chunk_retries(cfg):
+    """T-442：持续空 content → 用尽块级重试后抛 RefineError（不吞成空块）。"""
+    cli, calls = _client_seq(["", "", ""])
+    with pytest.raises(l1_mod.RefineError):
+        l1_mod.extract_memories(
+            _LONG_CONV, cfg["dimensions"], cfg["llm"], client=cli,
+            chunk_retry_times=1, chunk_retry_backoff_s=0,
+        )
+    assert len(calls) == 2, f"空 content 不再叠加解析重试（1+1 次），实际 {len(calls)} 次"
+
+
 def test_nonempty_no_extra_call(cfg):
     """首次就有记忆 → 不重试。"""
     cli, calls = _client_seq([_MEM_BODY])

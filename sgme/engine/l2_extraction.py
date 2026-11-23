@@ -1224,6 +1224,16 @@ def _extract_memories_chunk(
                 _finish_run("error", 0, _truncated_counts(truncated), str(e))
                 raise RefineError(f"LLM 全链失败: {e}") from e
 
+            # T-442（2026-11-23）：提供商空响应（content 为空串）不是 JSON 语法问题。
+            # 旧路径把它当「解析失败」，与内层 max_attempts=3 叠加外层 chunk_retry_times=2
+            # → 单块最多 9 次调用 + 5/10s 退避，文件数分钟卡在 new（实测 4e83ee2c 391s 后
+            # error）。现立即抛可重试错误：内层不再消耗解析预算，交由外层块级退避重试
+            # （默认共 3 次调用），仍失败则进 D-80 补跑队列、成功块照常提交。
+            if not str(text or "").strip():
+                last_error = RefineError("LLM 空响应（content 为空，按提供商抖动重试）")
+                logger.warning("L1 提供商空响应（attempt=%s, provider=%s）", attempt, provider_name)
+                raise last_error
+
             try:
                 memories = _parse_extraction_output(
                     text, dimensions,
