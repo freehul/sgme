@@ -49,7 +49,9 @@ def audit_case(case, by_id, alias_map):
     repairable = True
     memories = (case.get("expected_l1") or {}).get("memories") or []
     if not memories:
-        return [("hard", "expected_l1.memories 为空（无法评分）")], False
+        if case.get("expect_no_memory"):
+            return [("info", "负样本（expect_no_memory=true，memories 为空是正确标注）")], True
+        return [("hard", "expected_l1.memories 为空且未标 expect_no_memory")], False
 
     for idx, mem in enumerate(memories):
         dims = mem.get("dimensions") or []
@@ -99,7 +101,7 @@ def main(argv=None) -> int:
         hard_cases, repairable_cases = [], []
         for case in cases:
             issues, repairable = audit_case(case, by_id, alias_map)
-            if not issues:
+            if not issues or all(level == "info" for level, _msg in issues):
                 clean += 1
                 continue
             if any(level == "hard" for level, _ in issues):
