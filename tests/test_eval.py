@@ -442,6 +442,40 @@ class TestL2Metrics:
         assert metrics.compute_profile_quality(1.0, 1.0) == 1.0
 
 
+class TestNegativeCases:
+    """负样本（本该什么都不抽）需要显式 opt-in（T-446）。"""
+
+    def _write(self, tmp_path, case):
+        import yaml
+        doc = {"meta": {"version": "t", "total_cases": 1}, "cases": [case]}
+        path = tmp_path / "cases.yaml"
+        path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+        return str(path)
+
+    def _case(self, **extra):
+        base = {
+            "case_id": "eval-001", "source": "synthetic", "difficulty": "easy",
+            "conversation": "[msg#1] 2026-01-01T00:00:00Z user:\n  你好",
+            "expected_l1": {"memories": []},
+        }
+        base.update(extra)
+        return base
+
+    def test_empty_memories_without_flag_rejected(self, tmp_path):
+        from eval.loader import load_cases
+        path = self._write(tmp_path, self._case())
+        with pytest.raises(ValueError, match="expect_no_memory"):
+            load_cases(path)
+
+    def test_empty_memories_with_flag_accepted(self, tmp_path):
+        from eval.loader import load_cases
+        path = self._write(tmp_path, self._case(expect_no_memory=True))
+        cases = load_cases(path)
+        assert len(cases) == 1
+        assert cases[0].expect_no_memory is True
+        assert cases[0].expected_l1.memories == []
+
+
 class TestDimensionCoverage:
     """用例级维度覆盖（T-445）：把「记忆配对」与「维度识别」解耦。"""
 

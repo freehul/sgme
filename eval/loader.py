@@ -107,6 +107,7 @@ def _parse_case(item: dict, index: int) -> EvalCase:
         expected_l2=expected_l2,
         expected_inject=expected_inject,
         notes=str(item.get("notes", "")),
+        expect_no_memory=bool(item.get("expect_no_memory", False)),
     )
 
 
@@ -242,8 +243,11 @@ def validate_case(case: EvalCase) -> list[str]:
     if not case.conversation.strip():
         errors.append("conversation 为空")
 
-    if not case.expected_l1.memories:
-        errors.append("expected_l1.memories 为空（至少需要一条 ground truth 记忆）")
+    if not case.expected_l1.memories and not case.expect_no_memory:
+        errors.append(
+            "expected_l1.memories 为空且未标 expect_no_memory"
+            "（负样本请显式写 expect_no_memory: true）"
+        )
 
     for i, mem in enumerate(case.expected_l1.memories):
         if not mem.content.strip():

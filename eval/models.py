@@ -90,6 +90,10 @@ class EvalCase:
     expected_l2: Optional[L2GroundTruth] = None
     expected_inject: Optional[InjectGroundTruth] = None   # T-20 注入效果评测（可选）
     notes: str = ""
+    # 负样本标记（T-446）：这段对话**不该抽出任何记忆**。显式标记后允许
+    # expected_l1.memories 为空——否则框架无法表达「正确地什么都没抽到」，
+    # 也就永远测不出过度抽取（幻觉入池）。
+    expect_no_memory: bool = False
 
 
 # ── 评测结果数据结构 ──

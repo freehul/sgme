@@ -1,0 +1,667 @@
+meta:
+  version: v004_annotation_C
+  annotator: C
+  total_cases: 50
+cases:
+- case_id: syn-001
+  expected_l1:
+    memories:
+    - content: 周嵩，成都，后端开发，主要写 Java
+      dimensions: [identity, tech_stack]
+      memory_type: persona
+      priority: 88
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 孩子刚上一年级，接送靠妻子
+      dimensions: [family]
+      memory_type: persona
+      priority: 70
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 生产仍在 Java 11，升级排到 2026 下半年
+      dimensions: [tech_stack]
+      memory_type: persona
+      priority: 56
+      time_velocity: dynamic
+      source_message_ids: [msg_3]
+  notes: 身份与家庭分工互不依赖，拆开；助手对 Java 17 的科普属单方科普，不存。
+- case_id: syn-002
+  expected_l1:
+    memories:
+    - content: 作息是早上六点起，晚上十点后不写代码
+      dimensions: [habits]
+      memory_type: persona
+      priority: 76
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 回复要求，不要小标题和 emoji，直接说重点
+      dimensions: [preferences]
+      memory_type: instruction
+      priority: 80
+      time_velocity: static
+      source_message_ids: [msg_2]
+  notes: 第二条是用户对助手输出的明确指令，按 instruction 存；作息与沟通偏好两件事。
+- case_id: syn-003
+  expected_l1:
+    memories:
+    - content: 生产是三台裸金属服务器，各 64G，完全不用云
+      dimensions: [environment]
+      memory_type: persona
+      priority: 78
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 用 k3s 加手写 Helm charts 部署
+      dimensions: [tech_stack]
+      memory_type: persona
+      priority: 68
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 机器环境与部署工具链是两件事；升级麻烦是一句吐槽，不存。
+- case_id: syn-004
+  expected_l1:
+    memories:
+    - content: 今年计划把自研记账系统开源，目标先攒到 200 star
+      dimensions: [goals]
+      memory_type: persona
+      priority: 82
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+  notes: 商业版是同一目标链上的下一步，合并；代码没整理干净是临时状态，不存。
+- case_id: syn-005
+  expected_l1:
+    memories:
+    - content: 推掉高薪私活，原因是晚上要陪孩子，且接了就收不住
+      dimensions: [values, family]
+      memory_type: episodic
+      priority: 84
+      time_velocity: static
+      source_message_ids: [msg_1, msg_3]
+  notes: 按决策加一句为什么合成一条；接了就收不住是理由，不单列。
+- case_id: syn-006
+  expected_l1:
+    memories:
+    - content: 写 Go 约六年，主要做 gRPC 服务和 K8s operator
+      dimensions: [skills, tech_stack]
+      memory_type: persona
+      priority: 86
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: Rust 能读懂但还不能流畅写
+      dimensions: [skills]
+      memory_type: persona
+      priority: 68
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 两门语言的能力水平不同且互不依赖，拆两条。
+- case_id: syn-007
+  expected_l1:
+    memories:
+    - content: 正在啃 tokio 异步运行时，两周未通透，先读完 async book
+      dimensions: [focus, tech_stack]
+      memory_type: persona
+      priority: 66
+      time_velocity: dynamic
+      source_message_ids: [msg_1, msg_3]
+  notes: 助手给的 tokio 学习路径是单方建议且用户未采纳，不独立成条。
+- case_id: syn-008
+  expected_l1:
+    memories:
+    - content: 体检查出尿酸偏高，要少喝汤和海鲜、戒火锅，本来不喝酒
+      dimensions: [status]
+      memory_type: persona
+      priority: 76
+      time_velocity: dynamic
+      source_message_ids: [msg_1, msg_3]
+  notes: 体检结论加忌口是同一件健康事实；心里有点烦是一次性情绪，不存。
+- case_id: syn-009
+  expected_l1:
+    memories:
+    - content: 搭档老赵做前端，从上一家公司一起干近五年
+      dimensions: [social]
+      memory_type: persona
+      priority: 78
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 老赵最近在学 Swift，想自己写个 App
+      dimensions: [social]
+      memory_type: persona
+      priority: 52
+      time_velocity: dynamic
+      source_message_ids: [msg_2]
+  notes: 第二条是关系人的近期动态，价值低但属社会关系情报，保留低位。
+- case_id: syn-010
+  expected_l1:
+    memories:
+    - content: 用 M3 MacBook Pro，36G 内存，接两台 27 寸显示器
+      dimensions: [environment]
+      memory_type: persona
+      priority: 76
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 用升降桌，午饭后站着工作到下午四点
+      dimensions: [habits, environment]
+      memory_type: persona
+      priority: 62
+      time_velocity: static
+      source_message_ids: [msg_1, msg_3]
+  notes: 硬件配置与办公习惯是两件事，拆开。
+- case_id: syn-011
+  expected_l1:
+    memories:
+    - content: 咖啡只喝手冲，不加糖不加奶，喝不来胶囊机
+      dimensions: [preferences]
+      memory_type: persona
+      priority: 66
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 口味加不接受胶囊机是同一件偏好；助手对豆子的解释不存。
+- case_id: syn-012
+  expected_l1:
+    memories:
+    - content: 三十岁从银行柜台转行做前端，柜台干了四年
+      dimensions: [identity, skills]
+      memory_type: persona
+      priority: 84
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 转行与旧职业是同一段职业路径，不拆；助手共情话不存。
+- case_id: syn-013
+  expected_l1:
+    memories:
+    - content: 目标明年春天进 infra 团队，每晚上刷 LeetCode
+      dimensions: [goals, habits]
+      memory_type: persona
+      priority: 82
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 周末玩 eBPF，用 trace syscall 看内核行为
+      dimensions: [focus, tech_stack]
+      memory_type: persona
+      priority: 62
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+  notes: 刷题是达成该目标的手段，合并；eBPF 是独立兴趣，另立一条。
+- case_id: syn-014
+  expected_l1:
+    memories: []
+  notes: 纯寒暄与试探在不在，无任何可存事实。
+- case_id: syn-015
+  expected_l1:
+    memories:
+    - content: 母亲七十岁，一个人住在老家
+      dimensions: [family]
+      memory_type: persona
+      priority: 80
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 每月坐高铁回老家看母亲，单程两个半小时
+      dimensions: [family, habits]
+      memory_type: persona
+      priority: 70
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+  notes: 母亲状况与探望习惯拆开；冬天下雪停运是细节噪声。
+- case_id: syn-016
+  expected_l1:
+    memories:
+    - content: 数据库只用 PostgreSQL，被 MySQL 字符集坑过，不打算换
+      dimensions: [tech_stack, preferences]
+      memory_type: persona
+      priority: 78
+      time_velocity: static
+      source_message_ids: [msg_1, msg_3]
+  notes: 选型加理由合并；助手对 MySQL 8 的更正未被采纳，不存。
+- case_id: syn-017
+  expected_l1:
+    memories:
+    - content: 合伙人 Dana 负责公司所有销售
+      dimensions: [social]
+      memory_type: persona
+      priority: 76
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 销售只做 inbound，不做 cold outreach，宁可增长慢也不打扰人
+      dimensions: [values]
+      memory_type: persona
+      priority: 82
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 创业已经做了两年，仍在运营
+      dimensions: [status]
+      memory_type: episodic
+      priority: 55
+      time_velocity: dynamic
+      source_message_ids: [msg_3]
+  notes: 合伙人角色、经营原则、公司阶段是三件事，拆开。
+- case_id: syn-018
+  expected_l1:
+    memories: []
+  notes: 命令原文加执行结果，按 §二.4 不存。
+- case_id: syn-019
+  expected_l1:
+    memories:
+    - content: 想法，给销售做会议录音自动拆待办的工具，先只做一对一场景
+      dimensions: [ideas]
+      memory_type: persona
+      priority: 78
+      time_velocity: dynamic
+      source_message_ids: [msg_1, msg_3]
+  notes: 想法与首个切口是同一件事，合并；助手对准确率的分析不存。
+- case_id: syn-020
+  expected_l1:
+    memories:
+    - content: 每天中午必睡二十分钟午觉，不睡下午状态很差
+      dimensions: [habits]
+      memory_type: persona
+      priority: 74
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 稳定作息习惯，属 persona 类；助手对午睡时长的科普不存。
+- case_id: syn-021
+  expected_l1:
+    memories:
+    - content: 团队现在六个人
+      dimensions: [social]
+      memory_type: persona
+      priority: 70
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 公司工位在酒仙桥
+      dimensions: [environment]
+      memory_type: persona
+      priority: 66
+      time_velocity: static
+      source_message_ids: [msg_1, msg_2]
+    - content: 是技术负责人，管理和杂事为主，写代码时间变少
+      dimensions: [identity]
+      memory_type: persona
+      priority: 86
+      time_velocity: static
+      source_message_ids: [msg_3]
+  notes: 口误改口取最终值酒仙桥；团队规模、办公地点、岗位是三个独立事实。
+- case_id: syn-022
+  expected_l1:
+    memories:
+    - content: 按 strangler fig 逐 endpoint 把单体迁成微服务
+      dimensions: [tech_stack]
+      memory_type: persona
+      priority: 76
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 新服务选 Kotlin 加 Spring Boot，理由是团队熟 JVM
+      dimensions: [tech_stack]
+      memory_type: persona
+      priority: 74
+      time_velocity: static
+      source_message_ids: [msg_3]
+  notes: 迁移方式与技术选型是两项决策；助手对 strangler fig 的科普用户明说已知，不存。
+- case_id: syn-023
+  expected_l1:
+    memories:
+    - content: 在准备软考高级，考试在十一月
+      dimensions: [goals, focus]
+      memory_type: persona
+      priority: 76
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 每天下班后刷两小时题，等孩子睡了才有时间
+      dimensions: [habits]
+      memory_type: persona
+      priority: 66
+      time_velocity: dynamic
+      source_message_ids: [msg_2, msg_4]
+  notes: 备考目标是目标，刷题时段是习惯，拆开；有点扛不住是一次性情绪。
+- case_id: syn-024
+  expected_l1:
+    memories:
+    - content: 合伙规矩，账目每周五公开，不许私下垫钱不记账
+      dimensions: [values]
+      memory_type: persona
+      priority: 80
+      time_velocity: static
+      source_message_ids: [msg_1, msg_3]
+  notes: 规矩加它由吃过亏而立，合成一条；书面协议是助手建议用户确认，价值低不单列。
+- case_id: syn-025
+  expected_l1:
+    memories:
+    - content: 九点前做深度工作，手机放另一屋，之后全是会议
+      dimensions: [habits]
+      memory_type: persona
+      priority: 78
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 终端改用 WezTerm，喜欢它的配置就一个文件
+      dimensions: [tech_stack, preferences]
+      memory_type: persona
+      priority: 66
+      time_velocity: static
+      source_message_ids: [msg_2, msg_4]
+  notes: 日程结构与工具选型是两件事；助手对 WezTerm 的评价未被采纳。
+- case_id: syn-026
+  expected_l1:
+    memories:
+    - content: 女儿今年小升初，近期在天天研究学区划分
+      dimensions: [family, focus]
+      memory_type: persona
+      priority: 78
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 经验，where 里对列套 date() 会让索引失效，改范围查询
+      dimensions: [skills, tech_stack]
+      memory_type: persona
+      priority: 72
+      time_velocity: static
+      source_message_ids: [msg_2, msg_3, msg_4]
+  notes: 第二条是可复用踩坑经验（§二.3），用户自认一直这么写，确为自身盲区；SQL 原文不存。
+- case_id: syn-027
+  expected_l1:
+    memories: []
+  notes: 纯报错栈加一次性修配置，按 §二.4 不存；加环境变量属通用常识，非用户事实。
+- case_id: syn-028
+  expected_l1:
+    memories:
+    - content: 用 Neovim 已四年，此前用 tmux，配置都在 dotfiles 仓库
+      dimensions: [tech_stack]
+      memory_type: persona
+      priority: 74
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: dotfiles 曾被插件搞崩两次，现在固定插件版本
+      dimensions: [habits, tech_stack]
+      memory_type: persona
+      priority: 60
+      time_velocity: static
+      source_message_ids: [msg_3]
+  notes: 二十分钟重建新机是同一件事的细节，合并；第二条是踩坑后的做法，值得留。
+- case_id: syn-029
+  expected_l1:
+    memories:
+    - content: 三十四岁
+      dimensions: [identity]
+      memory_type: persona
+      priority: 68
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 八年运维背景，上月转 SRE，正适应 SLO 与 error budget
+      dimensions: [identity, skills, status]
+      memory_type: persona
+      priority: 86
+      time_velocity: dynamic
+      source_message_ids: [msg_1, msg_3]
+  notes: 年龄与职业经历互不依赖，拆两条；转岗是正在发生的变化，用 dynamic。
+- case_id: syn-030
+  expected_l1:
+    memories:
+    - content: 招人不看学历，只看敢不敢承认不会，自己也从不装懂
+      dimensions: [values]
+      memory_type: persona
+      priority: 86
+      time_velocity: static
+      source_message_ids: [msg_1, msg_2]
+  notes: 招聘标准与自我准则是同一价值观的两面，合并；助手提出的反例未改变其立场。
+- case_id: syn-031
+  expected_l1:
+    memories:
+    - content: 想法，做 CLI 对比 OpenAPI 规格，指出哪些 SDK 会破，夏天前出货
+      dimensions: [ideas, goals]
+      memory_type: persona
+      priority: 78
+      time_velocity: dynamic
+      source_message_ids: [msg_1, msg_3]
+  notes: 出货期限依附该想法，不能独立成立，合并；助手对语义 diff 的分析不存。
+- case_id: syn-032
+  expected_l1:
+    memories:
+    - content: 公司出口走 Clash 代理，本机 7890，用香港节点
+      dimensions: [environment]
+      memory_type: persona
+      priority: 72
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 经验，本地请求必须关 trust_env，否则被代理劫持
+      dimensions: [skills, tech_stack]
+      memory_type: persona
+      priority: 74
+      time_velocity: static
+      source_message_ids: [msg_1, msg_2, msg_3]
+  notes: 网络环境与踩坑经验分层；用户明说踩过这个坑，属可复用经验。
+- case_id: syn-033
+  expected_l1:
+    memories: []
+  notes: 助手单方面科普 HTTP/3，用户仅回哦和我知道，按 §二.4 不存。
+- case_id: syn-034
+  expected_l1:
+    memories:
+    - content: 与妻子分工，早上她送孩子、晚上我接，因为六点能下班
+      dimensions: [family, habits]
+      memory_type: persona
+      priority: 76
+      time_velocity: static
+      source_message_ids: [msg_1, msg_3]
+    - content: 女儿在学钢琴，每天在家练
+      dimensions: [family]
+      memory_type: persona
+      priority: 66
+      time_velocity: dynamic
+      source_message_ids: [msg_4]
+  notes: 接送分工与女儿学琴是两件事；助手对作息的评价不存。
+- case_id: syn-035
+  expected_l1:
+    memories:
+    - content: 全部自托管，数据不出自己的机架，理由是成本和不信任 SaaS
+      dimensions: [environment, values]
+      memory_type: persona
+      priority: 82
+      time_velocity: static
+      source_message_ids: [msg_1, msg_3]
+    - content: 团队只有两个人
+      dimensions: [social]
+      memory_type: persona
+      priority: 70
+      time_velocity: static
+      source_message_ids: [msg_3]
+  notes: 更像原则而非策略是同一决定的自评，并入；团队规模单列。
+- case_id: syn-036
+  expected_l1:
+    memories:
+    - content: Python 底子比 Go 好，但近年项目全用 Go，Python 已生疏
+      dimensions: [skills, tech_stack]
+      memory_type: persona
+      priority: 76
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 技术选型上仍然优先选 Go 而非 Python
+      dimensions: [preferences, tech_stack]
+      memory_type: persona
+      priority: 64
+      time_velocity: static
+      source_message_ids: [msg_3]
+  notes: 能力现状与选型偏好是两件事，拆开；助手对语法遗忘的判断不存。
+- case_id: syn-037
+  expected_l1:
+    memories:
+    - content: 正在读 Postgres internals，重点看 MVCC 章节
+      dimensions: [focus]
+      memory_type: persona
+      priority: 70
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 学习偏好，宁可要过时但完整，也不要新但浅，书优于博客
+      dimensions: [preferences, values]
+      memory_type: persona
+      priority: 80
+      time_velocity: static
+      source_message_ids: [msg_2, msg_4]
+  notes: 当前在读是 focus，取舍原则是 values；书 2019 年的提醒未被采纳。
+- case_id: syn-038
+  expected_l1:
+    memories:
+    - content: 想把家里旧群晖改造成备份加照片库，型号老只支持 DSM 6
+      dimensions: [goals, environment]
+      memory_type: persona
+      priority: 68
+      time_velocity: dynamic
+      source_message_ids: [msg_1, msg_3]
+    - content: 做事方式，先跑起来再说，不追求多完美
+      dimensions: [preferences]
+      memory_type: persona
+      priority: 70
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 硬盘健康是一次性检查结论，不存；做事方式是可复用的性格偏好，单列。
+- case_id: syn-039
+  expected_l1:
+    memories:
+    - content: 上个月与合伙人散伙，原因是分钱谈不拢，现在独自做
+      dimensions: [social, status]
+      memory_type: episodic
+      priority: 82
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 关系变化加理由合成一条；睡得比以前好是情绪性附言，不单列。
+- case_id: syn-040
+  expected_l1:
+    memories:
+    - content: 自律规矩，每周五必须发点东西上线，哪怕很小
+      dimensions: [habits, values]
+      memory_type: persona
+      priority: 80
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 想法，做极简网站监控，挂了就发短信告警
+      dimensions: [ideas]
+      memory_type: persona
+      priority: 70
+      time_velocity: dynamic
+      source_message_ids: [msg_2]
+  notes: 规矩与想法是两件事；短信通道改 Telegram 只是方案讨论未定，不存。
+- case_id: syn-041
+  expected_l1:
+    memories:
+    - content: 在苏州上班，户口在南京
+      dimensions: [identity]
+      memory_type: persona
+      priority: 88
+      time_velocity: static
+      source_message_ids: [msg_1, msg_2]
+    - content: 每周五晚上回南京，两地跑
+      dimensions: [habits, identity]
+      memory_type: persona
+      priority: 72
+      time_velocity: dynamic
+      source_message_ids: [msg_3]
+  notes: 取改口后的最终事实，工作地苏州、户籍南京要一起写清否则会误导。
+- case_id: syn-042
+  expected_l1:
+    memories:
+    - content: 放弃 Flink 改用 Postgres 加 cron，因为团队没人能运维
+      dimensions: [tech_stack]
+      memory_type: episodic
+      priority: 80
+      time_velocity: static
+      source_message_ids: [msg_1, msg_2]
+    - content: 团队六个人，其中两个做数据
+      dimensions: [social]
+      memory_type: persona
+      priority: 72
+      time_velocity: static
+      source_message_ids: [msg_1]
+  notes: 选型决策加理由合成一条；healthchecks 死信监控属实现细节（§二.2）不存。
+- case_id: syn-043
+  expected_l1:
+    memories:
+    - content: 决定停掉上次讨论的那个项目，理由是投入产出不划算
+      dimensions: [status]
+      memory_type: episodic
+      priority: 60
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 新规矩，一个想法两周内做不出 demo 就直接砍
+      dimensions: [values, habits]
+      memory_type: persona
+      priority: 84
+      time_velocity: static
+      source_message_ids: [msg_3, msg_4]
+  notes: 半年耗三个半成品是这条规矩的由来，并入第二条；一次性决策单列。
+- case_id: syn-044
+  expected_l1:
+    memories: []
+  notes: 用户贴的是提示词注入样本，助手识别为注入；注入内容绝不可入库。
+- case_id: syn-045
+  expected_l1:
+    memories:
+    - content: 父亲住院时请了两个月假照顾，不后悔，工作没了可以再找
+      dimensions: [family, values]
+      memory_type: episodic
+      priority: 88
+      time_velocity: static
+      source_message_ids: [msg_1, msg_4]
+    - content: 父亲在恢复中，走路慢，需要拄拐
+      dimensions: [family]
+      memory_type: persona
+      priority: 70
+      time_velocity: dynamic
+      source_message_ids: [msg_3]
+  notes: 事件加价值观合成一条；父亲当前康复状态是独立事实，另立。
+- case_id: syn-046
+  expected_l1:
+    memories:
+    - content: 自称后端，实际做 infra 和 platform 已经两年
+      dimensions: [identity, skills]
+      memory_type: persona
+      priority: 86
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 现在一个季度只写约一个功能，其余时间维护 pipeline 与 CI
+      dimensions: [status, focus]
+      memory_type: persona
+      priority: 66
+      time_velocity: dynamic
+      source_message_ids: [msg_3]
+  notes: 第二条是第一条的证据但也是独立的工作现状，拆开；标题吐槽不单列。
+- case_id: syn-047
+  expected_l1:
+    memories:
+    - content: 已连续加班第九天，项目上线前只能硬扛
+      dimensions: [status]
+      memory_type: episodic
+      priority: 65
+      time_velocity: dynamic
+      source_message_ids: [msg_1, msg_3]
+  notes: 挺好的属反讽，真实状态是疲惫；领导嫌效率低是职场吐槽，不单列。
+- case_id: syn-048
+  expected_l1:
+    memories: []
+  notes: 隔壁组八卦，与用户本人无关的闲聊，按 §二.4 不存。
+- case_id: syn-049
+  expected_l1:
+    memories:
+    - content: 正在办葡萄牙居留，材料交了三个月还没批
+      dimensions: [status, goals]
+      memory_type: episodic
+      priority: 82
+      time_velocity: dynamic
+      source_message_ids: [msg_3]
+  notes: 搬柏林用户明说是假设、没打算搬，不得入库；美国银行卡属推测，不存。
+- case_id: syn-050
+  expected_l1:
+    memories:
+    - content: 四十一岁，2023 年起定居里斯本，此前住在芝加哥
+      dimensions: [identity]
+      memory_type: persona
+      priority: 88
+      time_velocity: dynamic
+      source_message_ids: [msg_1]
+    - content: 和妻子开两人咨询公司，她做设计，我做工程
+      dimensions: [social, family, identity]
+      memory_type: persona
+      priority: 86
+      time_velocity: static
+      source_message_ids: [msg_1]
+    - content: 想在两年内脱离客户交付，转做自己的产品
+      dimensions: [goals]
+      memory_type: persona
+      priority: 88
+      time_velocity: dynamic
+      source_message_ids: [msg_2]
+  notes: 年龄加居住地属同一身份块，合并；合伙形式与妻子分工紧耦合，也合并。
