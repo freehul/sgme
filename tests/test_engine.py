@@ -399,7 +399,12 @@ def test_t201_short_conversation_empty_result_no_retry(cfg):
 
 
 def test_t201_long_conversation_empty_result_still_retries(cfg):
-    """长会话空结果仍重试（保住 B164 防静默漏抽的收益）。"""
+    """长会话空结果仍重试（保住 B164 防静默漏抽的收益）。
+
+    T-440（commit 5079472，2.1 施工前）把空结果重试上限提到 max_attempts=3：
+    空结果在 attempt 1/2 各加提示重试一次，attempt 3 仍空则正常返回——
+    共 3 次调用、重试 2 次。旧断言写死 2 次调用，未随 T-440 更新。
+    """
     calls = {"n": 0}
 
     def handler(req):
@@ -410,7 +415,7 @@ def test_t201_long_conversation_empty_result_still_retries(cfg):
     long_conv = "user: " + "内容" * 300  # 远超门槛
     memories, _, _ = l2_extraction.extract_memories(long_conv, cfg["dimensions"], cfg["llm"], client=cli)
     assert memories == []
-    assert calls["n"] == 2, "长会话空结果应重试 1 次"
+    assert calls["n"] == 3, "长会话空结果应重试 2 次（T-440：max_attempts=3）"
 
 
 # ---------- l2_extraction.extract_memories 测试（含重试） ----------

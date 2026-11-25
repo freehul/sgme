@@ -322,15 +322,23 @@ def normalize_memories(
         if not dim_ids:
             continue
         src_ids = rm.get("source_message_ids", [])
-        occ = None
+        # ---- 2.1 时间线（§7.4 / 附录 E-1，2026-11-25）----
+        # stated_at = 消息级陈述时刻（该记忆引用的消息时间；取不到退块级 _chunk_ts，
+        # 再取不到为 NULL）；seq = 同块内事件序（按 raw_memories 顺序单调递增）。
+        # occurred_at_source 三值：模型明确抽出时间 → extracted（本次 v026 路径
+        # 无抽出语义，先统一记 fallback；v027 激活后由 explicit/extracted 区分）。
+        occ_raw = None
         if src_ids:
             ts_list = [seq_ts[s] for s in src_ids if s in seq_ts]
             if ts_list:
-                occ = max(ts_list)
-        if not occ:
-            # 兜底链（D-26，2026-11-13 修复）：2.0 提示词无 source_message_ids →
-            # 用所在块的最大消息时间（会话时间），而不是落库时刻 created_at。
-            occ = (rm.get("_chunk_ts") or "").strip() or None
+                occ_raw = max(ts_list)
+        chunk_t = (rm.get("_chunk_ts") or "").strip() or None
+        stated_at = occ_raw or chunk_t  # 消息级 → 块级，均为「陈述时刻」语义
+        occ = occ_raw  # 2.1：occurred_at 只写「事件时间」，不再兜底写块时间
+        # 兜底链（D-26）语义迁移：chunk_ts 不再写回 occurred_at（那会把"时间不明"
+        # 污染成看似精确的假时间），改由 stated_at 承载，读时排序/展示兜底。
+        occ_source = "extracted" if occ else "fallback"
+        seq_no = len(normalized_memories) + 1  # 同会话内事件序（refine 生成，单调）
         normalized_memories.append({
             "content": rm["content"],
             "memory_type": rm["memory_type"],
@@ -338,6 +346,9 @@ def normalize_memories(
             "time_velocity": rm["time_velocity"],
             "dimension_ids": dim_ids,
             "source_message_ids": src_ids,
+            "stated_at": stated_at,
+            "seq": seq_no,
+            "_occurred_at_source": occ_source,
             "file_id": file_id,
             "occurred_at": occ,
             "supersedes": rm.get("supersedes", []),
@@ -345,6 +356,12 @@ def normalize_memories(
             **{k: rm[k] for k in (
                 "type", "subject", "certainty", "derivation", "modality", "route",
                 "feeling", "trait", "scene_key", "needs_review", "l2_facts_json",
+                # ---- 2.1 追加（2026-11-25）：双轴 + 时间线五字段 + 证据 ----
+                # 白名单四连锁之一（refine 归一化）——任一路径丢字段即红
+                # （历史上「白名单吃掉字段」已复发两次，机器锁见
+                # tests/test_l2_field_passthrough.py）
+                "type_axis", "scope", "owner_role_id", "evidence_count",
+                "occurred_at_source", "occurred_precision", "occurred_range",
                 # W01 §2（2026-11-08）：L2 单元上下文（ephemeral）必须透传到 L3 建
                 # belongs_to / causes 边——漏在这里就是「白名单吃掉字段」第 N 次复发。
                 # 它刻意**不在**落库白名单（memory_dao._EXTRA_COLUMNS）里。
@@ -536,7 +553,26 @@ def refine_file(
     from sgme.engine import prune as prune_mod
 
     prune_cfg = (cfg.get("refine", {}) or {}).get("prune")
-    incremental = prune_mod.prune_messages(incremental, prune_cfg)
+    # 2.1 §6.0-2 逐条台账（2026-11-25）：剪枝/截断明细写 l1_truncated（被动记账，
+    # 失败不阻塞主链）。台账常驻 memory.db；连不上 mem_conn 时静默降级为无台账。
+    def _prune_ledger(entry: dict) -> None:
+        try:
+            from sgme.data import l1_truncated_dao
+
+            l1_truncated_dao.record(
+                mem_conn,
+                reason=str(entry.get("reason") or "tool_output"),
+                session_key=file_id,
+                source_ref=file_id,
+                msg_seq=entry.get("seq"),
+                role=entry.get("role"),
+                original_chars=entry.get("original_chars"),
+                kept_chars=entry.get("kept_chars"),
+            )
+        except Exception:  # noqa: BLE001 - 台账是审计面，绝不阻塞提炼主链
+            logger.warning("剪枝台账落库异常（忽略）: file=%s", file_id, exc_info=True)
+
+    incremental = prune_mod.prune_messages(incremental, prune_cfg, ledger=_prune_ledger)
 
     # 剥自注入画像（见 _strip_injected_profile 注释）：不剥会让模型直接返回 []，
     # 整份会话被判「全部分块失败」（实测 186 个文件栽在这上面）
@@ -645,10 +681,13 @@ def refine_file(
         raw_memories, dimensions, mem_conn,
         file_id=file_id, seq_ts=seq_ts, sunk_refs=sunk_refs,
     )
+    # 2.1（2026-11-25）：occurred_at 已不再兜底写回——「时间不明」= NULL +
+    # occurred_at_source='fallback' 是**合法状态**，不再是需要告警的异常。
+    # 该计数只留 DEBUG 级供排查（原 WARNING 对正常 fallback 每批必发，误导排障）。
     _missing_occ = sum(1 for _m in normalized_memories if not _m.get("occurred_at"))
     if _missing_occ:
-        logger.warning("occurred_at 回退落库时间 %d/%d 条（来源消息与块时间戳均缺失，file=%s）",
-                       _missing_occ, len(normalized_memories), file_id)
+        logger.debug("occurred_at 时间不明 %d/%d 条（fallback，2.1 合法状态，file=%s）",
+                     _missing_occ, len(normalized_memories), file_id)
 
     result.memories = normalized_memories
     result.stats = batch_stats

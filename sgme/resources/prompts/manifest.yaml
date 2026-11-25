@@ -147,6 +147,12 @@ versions:
     sha256: 1b0cfc3992568f6b42b40e2aeacdef7302c0758026651874efbd9fb6118b01e7
     created_at: '2026-11-20T00:00:00Z'
     note: '同输出内去重（2026-11-20）：实测 v025 同义记忆重复涉及率 25.4%（51/219）vs v023 3.1%——跨批次重复由 L3 的 update 取代正常（当日 27 条），但同一次输出内部无任何去重机制，同一秒内同一结论被写成 2~3 条。本版新增 §2.3「同一输出内必须去重」+ §八第 11 条自检，并把「用户主动问了→memory」收紧为「且答案是关于用户自己的」。2026-11-20 已切 active（2.0.28）；小批重复率验证见 T-434。'
+  - version: v027
+    file: versions/l1_extraction/v027.txt
+    sha256: add1202729f2c0e57510cf07a6e92dab3271449359b2027ce120a98cde5c75f4
+    created_at: '2026-11-25T00:00:00Z'
+    note: 'SGME2.1 骨架配套（2026-11-25，草案未激活）：v026 + ① 新增第三节「时间怎么写」注入 {{chunk_time}} 块级时间锚（渲染缺锚 → 整块 RefineError，不静默空替换）；② 主干与 facts 各补 occurred_precision / occurred_range；③ 区间分隔符统一 `..`；④ route 枚举收窄 2.1 六值（memory/wiki/skill/project/discard/constraint，模型吐 skill_candidate/wiki_candidate 由解析层归一为 skill/wiki）；⑤ 原 三~八节顺延为四~九节。状态 candidate——激活前置：20 条人工核对年份 ≥90%（规格 §六），active 保持 v026。'
+    status: candidate
   l1_conflict:
   - version: v001
     file: versions/l1_conflict/v001.txt

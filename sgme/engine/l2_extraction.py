@@ -51,9 +51,20 @@ DOMAIN_TYPE_ALIASES = {
     "idea": "想法", "thought": "想法", "plan": "想法", "consideration": "想法",
 }
 VALID_CERTAINTY = {"confirmed", "tentative", "discussing"}
+
+# ---- 2.1 白名单九字段（2026-11-25，WP7 QA 缺陷 D1）----
+# 白名单四连锁的**第一环**：L1 输出解析必须把这些字段带进 item，否则下游
+# （refine 归一化 / L3 _extra_of / pipeline 降级直存）全链拿不到——历史上
+# 「白名单重建 dict 吃掉字段」已复发两次。四连锁机器锁：tests/test_2_1_whitelist_four_chain.py
+FIELDS_2_1: tuple[str, ...] = (
+    "type_axis", "scope", "owner_role_id", "evidence_count", "stated_at",
+    "occurred_at_source", "occurred_precision", "occurred_range", "seq",
+)
 VALID_DERIVATION = {"fact", "reconstructed", "inferred"}
 VALID_MODALITY = {"done", "planned", "wished", "quoted", "unknown"}
-VALID_ROUTES = {"memory", "skill_candidate", "wiki_candidate", "discard"}
+# 2.1（附录 E-2）：route 写侧六值冻结；2.0 存量别名经 enum_alias.route_effective
+# 归一（skill_candidate→skill / wiki_candidate→wiki），模型吐旧值不再落旧值
+VALID_ROUTES = {"memory", "wiki", "skill", "project", "discard", "constraint"}
 
 # 敏感标识符正则（D-65 数据卫生：正文不写原值；样例实测 v009 曾存原始邮箱）
 _SENSITIVE_PATTERNS = (
@@ -158,14 +169,54 @@ class RefineError(Exception):
 
 # ---------- prompt 渲染 ----------
 
-def render_extraction(conversation: str, dimensions: list[dict], ctx: BucketCtx | None = None) -> str:
+def render_extraction(conversation: str, dimensions: list[dict], ctx: BucketCtx | None = None,
+                     chunk_time: str | None = None) -> str:
     """渲染 L1 提取 prompt（模板经 PromptStore 读取，支持 A/B 与钉版）。
 
     - {{dimensions}} = 注册表 active 维度的 "id：display_name" 列表（动态生成）
     - {{conversation}} = 会话文本
+    - {{chunk_time}} = 块级时间锚（2.1 §7.4 / 附录 E-1，UTC ISO8601）；
+      模板含该占位而 chunk_time 缺失时**直接报错**（不许静默空替换——
+      空锚会让模型用训练数据里的"现在"猜时间，比失败更危险）
     """
     template = PromptStore().get("l1_extraction", ctx).text
-    return _render_extraction_text(template, conversation, dimensions)
+    return _render_extraction_text(template, conversation, dimensions, chunk_time=chunk_time)
+
+
+def _to_utc_z(ts: str | None) -> str | None:
+    """块时间归一为 UTC ISO8601（...Z）。
+
+    - 已带偏移（+08:00 / -05:00 / Z）→ 转 UTC 后输出 ``...Z``；
+    - 无偏移（naive）→ 视作已是 UTC（**不猜本地时区**——猜错比不归一更糟）；
+    - 解析失败 → 原样返回（strip 后非空才用），归一层不做数据守门。
+    """
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    from datetime import datetime, timezone
+
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return s
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _norm_route(route) -> str | None:
+    """route 写侧归一（2.1 六值）：2.0 别名 → 新值；未知值 → None（进记忆池）。
+
+    A2 口径（技能整改 §七-A2）：LLM 仍吐 ``skill_candidate`` 时不静默丢语义，
+    归一为 ``skill``；真正非法的值归 None（= memory 池），计数由上层 refine 统计。
+    """
+    v = str(route or "").strip()
+    if not v:
+        return None
+    from sgme.data.enum_alias import route_effective
+
+    eff = route_effective(v)
+    return eff if eff in VALID_ROUTES else None
 
 
 def _render_extraction_text(
@@ -173,6 +224,7 @@ def _render_extraction_text(
     conversation: str,
     dimensions: list[dict],
     sunk_refs_text: str = "",
+    chunk_time: str | None = None,
 ) -> str:
     """渲染已读出的模板文本（{{dimensions}} + {{conversation}}）。
 
@@ -189,6 +241,17 @@ def _render_extraction_text(
             dim_lines.append(line)
     dim_text = "\n".join(dim_lines) if dim_lines else "- (无可用维度)"
     out = template.replace("{{dimensions}}", dim_text).replace("{{conversation}}", conversation)
+    # 块级时间锚（2.1 §7.4 / 附录 E-1）：模板含 {{chunk_time}}（v027+）时必填，
+    # 缺失即 RefineError——空替换 = 模型拿训练数据猜时间（规格 §四「系统侧配套」）
+    if "{{chunk_time}}" in out:
+        ct = _to_utc_z(chunk_time)
+        if not ct:
+            raise RefineError(
+                "chunk_time 缺失：当前提示词模板含 {{chunk_time}} 占位（v027+），"
+                "但不允许空替换（缺锚会让模型用训练数据里的『现在』猜事件时间，"
+                "比整块失败更危险）。请检查该块是否有可用消息时间戳。"
+            )
+        out = out.replace("{{chunk_time}}", ct)
     # 沉淀清单（2026-10-31）：模型据此知道「这些主题已有详情页」，对它们只写摘要不写细节
     if "{{sunk_refs}}" in out:
         out = out.replace(
@@ -539,13 +602,16 @@ def _validate_item(item: Any, dimensions: list[dict]) -> dict | None:
         "certainty": _normalize_enum(item.get("certainty"), VALID_CERTAINTY, "confirmed"),
         "derivation": _normalize_enum(item.get("derivation"), VALID_DERIVATION, "fact"),
         "modality": _normalize_enum(item.get("modality"), VALID_MODALITY, "unknown"),
-        "route": item.get("route") if item.get("route") in VALID_ROUTES else None,
+        # 2.1：先别名归一（skill_candidate→skill 等），不在六值内 → None（落 memory 池）
+        "route": _norm_route(item.get("route")),
         "occurred_at": item.get("occurred_at") if isinstance(item.get("occurred_at"), str) else None,
         # D-68：遗忘请求的「忘了什么」必须可回溯——正文刻意不带 topic（写进正文会在
         # 检索/注入时重新浮现被忘内容），故 topic/kind 单独落列，别再丢在内存里。
         "forget": forget,
         "forget_topic": (forget or {}).get("topic"),
         "forget_kind": (forget or {}).get("kind"),
+        # ---- 2.1 白名单九字段透传（D1：缺省键不产，None 语义字段保持 None）----
+        **{k: item.get(k) for k in FIELDS_2_1 if item.get(k) is not None},
     }
 
 
@@ -854,6 +920,7 @@ def _extract_chunk_with_retry(
     cache_enabled: bool = False,
     cache_store_empty: bool = False,
     chunk_index: int = 0,
+    chunk_time: str | None = None,
 ):
     """单块提炼 + 退避重试（2026-11-03）。
 
@@ -933,6 +1000,8 @@ def extract_memories(
     if overlap is None:
         overlap = 1500
     retry_times = max(0, int(chunk_retry_times))
+    # 2.1 §7.4：块级时间锚（UTC 归一后逐块透传给提示词渲染；C8：重试路径同样带锚）
+    chunk_times = [_to_utc_z(t) for t in (chunk_ts or [])]
 
     if isinstance(conversation, list):
         # 预分块模式：调用方已按语义回合分块，直接逐块提炼
@@ -952,6 +1021,7 @@ def extract_memories(
             cache_enabled=cache_enabled,
             cache_store_empty=cache_store_empty,
             chunk_index=0,
+            chunk_time=chunk_times[0] if chunk_times else None,
         )
         _tag_chunk_ts(memories, chunk_ts[0] if chunk_ts else None)
         return memories, provider, meta
@@ -976,6 +1046,7 @@ def extract_memories(
                 cache_enabled=cache_enabled,
                 cache_store_empty=cache_store_empty,
                 chunk_index=idx,
+                chunk_time=chunk_times[idx] if idx < len(chunk_times) else None,
             )
             chunk_metas.append(meta)
         except RefineError as e:
@@ -1121,6 +1192,7 @@ def _extract_memories_chunk(
     cache_enabled: bool = False,
     cache_store_empty: bool = False,
     chunk_index: int = 0,
+    chunk_time: str | None = None,
 ) -> tuple[list[dict], str, dict]:
     """单块 L1 提取（PromptStore 版本 + refine_run 逐块记录）。
 
@@ -1130,11 +1202,15 @@ def _extract_memories_chunk(
     `provider` 在 start 时尚未知（要走完降级链才知道命中哪家），故起手写
     `"pending"`，由 finish 的 provider 形参回填（COALESCE 语义，老调用点零影响）。
     异常路径由 try/finally 兜底，不留悬挂 running 行。
+
+    ``chunk_time``（2.1 §7.4 / E-1）：块级 UTC 时间锚，透传给提示词渲染的
+    ``{{chunk_time}}``；模板含占位而缺锚 → RefineError（不许静默空替换）。
+    重试路径（解析失败/空结果/语言漂移）同样带锚——C8 回归锁的对应实现。
     """
     from sgme.data.refine_dao import RefineRunRecorder
 
     pv = PromptStore().get("l1_extraction", bucket_ctx)
-    prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text)
+    prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time)
     # D-80（2026-11-06）：块级缓存——同 (prompt 全文 + 模型链) 直接复用，零 LLM 调用。
     # 背景：失败重跑把同一批块反复重发（实测平均 3.7 次、最坏 23 轮），全是白付。
     chunk_hash = chunk_sha(conversation)
@@ -1244,7 +1320,7 @@ def _extract_memories_chunk(
                 logger.warning("L1 输出解析失败 (attempt=%s): %s", attempt, e)
                 # 重试时 prompt 加提示
                 if attempt < max_attempts:
-                    prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text) + \
+                    prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time) + \
                         "\n\n# 注意\n上次输出无法解析为 JSON 数组，请只输出纯 JSON 数组，无其他文字。"
                 continue
 
@@ -1257,7 +1333,7 @@ def _extract_memories_chunk(
             )
             if not memories and attempt < max_attempts and conv_chars >= EMPTY_RETRY_MIN_CONV_CHARS:
                 logger.warning("L1 空结果 (attempt=%s)，加提示重试", attempt)
-                prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text) + \
+                prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time) + \
                     "\n\n# 注意\n上次输出为空数组 []，但对话中可能仍有值得长期保存的记忆。" \
                     "请逐条复查对话内容，确保不遗漏任何用户事实（尤其数字、时长、地点、偏好等细节）。" \
                     "若确实没有可提炼的记忆，再输出 []。"
@@ -1270,7 +1346,7 @@ def _extract_memories_chunk(
             if lang_retries < max_lang_retries and _lang_mismatch(conversation, memories):
                 lang_retries += 1
                 logger.warning("L1 语言漂移（英文会话→中文记忆，attempt=%s），加语言提示重试", attempt)
-                prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text) + \
+                prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time) + \
                     "\n\n# 注意\n上次输出把会话内容翻译成了中文，这会破坏检索。必须使用**与会话原文相同的语言**输出：" \
                     "英文会话 → 英文记忆（逐条改写为英文，专名/数字/术语保持原样，不要意译）；中文会话 → 中文记忆。"
                 continue

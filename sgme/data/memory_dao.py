@@ -239,18 +239,29 @@ _EXTRA_COLUMNS: tuple[str, ...] = (
     "surprise",
     # D-68 软遗忘：正文不带 topic，靠这两列回溯「忘了什么」
     "forget_topic", "forget_kind",
+    # ---- 2.1 追加（2026-11-25）：双轴 + 时间线五字段 + 证据 ----
+    # 列名 `type_axis`（不用 mem_type，避免与 memory_type 拼错——memory_type 已有
+    # 20+ 处读者）；certainty 复用旧列（enum_alias.certainty_effective 读侧归一）
+    "type_axis", "scope", "owner_role_id",
+    "evidence_count", "stated_at",
+    "occurred_at_source", "occurred_precision", "occurred_range", "seq",
 )
 
 
 def _extra_values(extra: dict | None) -> tuple:
-    """把 2.0 元数据字典摊成 INSERT 参数元组（缺省按列默认值）。"""
+    """把 2.0/2.1 元数据字典摊成 INSERT 参数元组（缺省按列默认值）。"""
     data = extra or {}
     vals: list = []
     for col in _EXTRA_COLUMNS:
         v = data.get(col)
         if col == "needs_review":
             v = int(v or 0)
-        elif col == "l2_facts_json" and isinstance(v, (dict, list)):
+        elif col == "evidence_count":
+            # 2.1：CONFIRM 累计，NOT NULL DEFAULT 0——None 必须落 0 而不是 NULL
+            v = int(v or 0)
+        elif col == "seq":
+            v = int(v) if v is not None else None
+        elif col in ("l2_facts_json",) and isinstance(v, (dict, list)):
             v = json.dumps(v, ensure_ascii=False)
         vals.append(v)
     return tuple(vals)
@@ -289,7 +300,11 @@ def insert_memory(
     - content_seg：同一事务内写 `segment(content)`（中文检索分词 v0.3 闭环，
       触发器只同步、不分词——写路径由 data 层填 content_seg）
     - occurred_at（v0.5，2026-08-06）：会话事件的真实发生时刻
-      （vs created_at=提炼落库时刻）；缺省 None 时回退为 created_at
+      （vs created_at=提炼落库时刻）
+    - occurred_at **不再兜底写回**（2.1 §7.4 规范 2，2026-11-25）：调用方传 None
+      就落 NULL——「时间不明」写成「入库时刻」会把存量污染成看似精确的假时间；
+      时间不明的表达 = ``occurred_at IS NULL`` + ``occurred_at_source='fallback'``，
+      读时排序/展示用 ``stated_at``/``chunk_time`` 兜底，不动字段
     - facts（T-136，2026-08-31）：原子事实三元组列表
       [{"subject":..., "predicate":..., "object":...}, ...]，序列化为 JSON 写 facts_json 列
     - valid_from/valid_to（T-138，2026-08-31）：有效期间（事实何时开始/失效）；
@@ -303,7 +318,7 @@ def insert_memory(
     mid = memory_id or _uuid()
     c_at = created_at or _now_iso()
     u_at = updated_at or c_at
-    o_at = occurred_at or c_at
+    o_at = occurred_at  # 2.1：不再 `or c_at` 兜底写回（docstring 口径）
     # 维度标签可能是生成器：先固化，下面 scene_key 计算与标签写入都要用
     dimension_ids = list(dimension_ids)
     # D-53（2026-11-04）：scene_key = 主维度 : 来源类，在**落库同一事务前**算好写入。
@@ -814,7 +829,7 @@ def list_memories_by_dimension(
         sql += " AND COALESCE(m.needs_review, 0) = 0"
     if routes:
         rt = tuple(routes)
-        sql += f" AND COALESCE(m.route, 'memory') IN ({','.join('?' * len(rt))})"
+        sql += f" AND COALESCE(NULLIF(m.route, ''), 'memory') IN ({','.join('?' * len(rt))})"  # 2.1 D2：'' 同 NULL
         params.extend(rt)
     if exclude_memory_types:
         # D-68：遗忘请求保留可回溯但不主动提（注入/人格证据一律排除）
@@ -879,7 +894,7 @@ def list_memories_by_route(
     Returns:
         记忆字典列表，含 ``tags`` 与 ``dimensions`` 别名。
     """
-    sql = "SELECT * FROM memories WHERE COALESCE(route, 'memory') = ?"
+    sql = "SELECT * FROM memories WHERE COALESCE(NULLIF(route, ''), 'memory') = ?"  # 2.1 D2
     params: list = [route]
     if not include_rejected:
         sql += " AND status != 'rejected'"
@@ -902,7 +917,7 @@ def count_memories_by_route(conn: sqlite3.Connection, route: str) -> int:
     """统计某个 route 下未拒绝的记忆数（候选池总量口径）。"""
     row = conn.execute(
         "SELECT COUNT(*) AS n FROM memories "
-        "WHERE COALESCE(route, 'memory') = ? AND status != 'rejected'",
+        "WHERE COALESCE(NULLIF(route, ''), 'memory') = ? AND status != 'rejected'",  # 2.1 D2
         (route,),
     ).fetchone()
     return int(row["n"])

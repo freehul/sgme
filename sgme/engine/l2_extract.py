@@ -8,14 +8,14 @@
       "causes": [{"from": "...", "to": "..."}],
       "trait": "只给原文不给域",
       "dimensions": {"primary": "preferences", "secondary": ["habits"]},
-      "route": "memory|skill_candidate|wiki_candidate|discard"
+      "route": "memory|wiki|skill|project|discard|constraint"（2.1 六值；模型吐 skill_candidate/wiki_candidate 会被归一为 skill/wiki）
     }
 
 本模块负责：
 1. **形状归一**：2.0 结构 → 内部记忆记录列表（每个拆出的侧面各一条）；
 2. **拆条**：按 D-21/D-22 规则（`l2_split.decide_split`）决定侧面拆不拆——
    **不交给 LLM**；
-3. **路由分流**：`discard` 整条丢弃；`wiki_candidate` / `skill_candidate` 保留但带
+3. **路由分流**：`discard` 整条丢弃；`wiki` / `skill` 保留但带
    路由标记，由落库侧决定去处（D-31：route 承担价值判断，不另设分数）；
 4. **降级**：字段缺失/结构不明的单元不静默丢——主干仍入库并打 `needs_review=1`
    （D-23 二轮修订 P1-2：宁可漏注入不可错断言）。
@@ -32,6 +32,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sgme.data.enum_alias import route_effective
 from sgme.engine import l2_extraction
 # W01 §2：单元内上下文元数据（ephemeral）的键名真源在 l2_edges.UNIT_META_KEY：
 # {unit_key, role, main_content, causes}。只在 L2 解析 → L3 落库之间传递，**绝不落库**
@@ -44,7 +45,8 @@ WISHED_WINDOW_DAYS = 90
 
 logger = logging.getLogger(__name__)
 
-VALID_ROUTES = {"memory", "skill_candidate", "wiki_candidate", "discard"}
+# 2.1（附录 E-2）：route 六值；2.0 别名经 route_effective 归一（不落旧值）
+VALID_ROUTES = {"memory", "wiki", "skill", "project", "discard", "constraint"}
 # D-23 长度上限（提示词层声明，解析层兜底截断；超长只告警不丢条）
 MAIN_MAX_CHARS = 200
 FACT_MAX_CHARS = 100
@@ -137,7 +139,8 @@ def _base_record(
         "dimensions": dims,
         "memory_type": memory_type,
         "priority": DEFAULT_PRIORITY,
-        "route": route if route in VALID_ROUTES else None,
+        # 2.1：别名归一（skill_candidate→skill / wiki_candidate→wiki），非法 → None
+        "route": (route_effective(route) if route_effective(route) in VALID_ROUTES else None),
         # v0.3 S6：分流置信度与依据（只给分流判定用，不落 memories 表）
         "route_confidence": route_confidence,
         "route_reason": (
@@ -148,6 +151,27 @@ def _base_record(
         "valid_to": valid_to,
         "extra": extra,
     }
+
+
+def _collect_21_fields(src: dict) -> dict:
+    """从单元/事实 dict 收集 2.1 白名单九字段（WP7 QA 缺陷 D1 的解析侧收口）。
+
+    白名单四连锁第一环的配套：模型（v027+）把 2.1 字段挂在 main_event / facts
+    上，拆条重建 record 时**必须**收进 extra，否则 records_to_items 无从透传。
+    evidence_count / seq 做 int 归一；None 字段不产键（None 语义由下游兜）。
+    """
+    out: dict = {}
+    for k in l2_extraction.FIELDS_2_1:
+        v = (src or {}).get(k)
+        if v is None:
+            continue
+        if k in ("evidence_count", "seq"):
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+        out[k] = v
+    return out
 
 
 def _flatten_unit(
@@ -246,6 +270,8 @@ def _flatten_unit(
                     fact.get("modality"), l2_extraction.VALID_MODALITY, "unknown"),
                 "needs_review": 0,
                 "split_reason": decision.reason,
+                # 2.1 白名单九字段（D1）：事实级字段随拆条走
+                **_collect_21_fields(fact),
             },
             route_confidence=unit_confidence,
         ))
@@ -284,6 +310,8 @@ def _flatten_unit(
                 {"facts": kept_facts, "causes": causes}, ensure_ascii=False
             ) if (kept_facts or causes) else None,
             "_route_reason": unit_reason,
+            # 2.1 白名单九字段（D1）：主干字段随主干走（v027 挂在 main_event 上）
+            **_collect_21_fields(main),
         },
         route_confidence=unit_confidence,
     )
@@ -420,6 +448,12 @@ def records_to_items(
         for key in ("type", "subject", "certainty", "derivation", "modality"):
             if extra.get(key) is not None:
                 item[key] = extra[key]
+        # 2.1 白名单九字段（D1）：extra（拆条收集）或记录级 → item；
+        # 必须在校验**前**入 item，_validate_item 才能透传到 validated
+        for k in l2_extraction.FIELDS_2_1:
+            v = extra.get(k) if extra.get(k) is not None else rec.get(k)
+            if v is not None:
+                item[k] = v
         validated = l2_extraction._validate_item(item, dimensions)
         if validated is None:
             continue

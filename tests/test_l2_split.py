@@ -27,9 +27,12 @@ def test_status_stays_in_main():
 
 
 def test_experience_routes_to_skill():
+    """2.1 D-34（2026-11-25）：停 L1 自动提名——经验进记忆池，不再指定
+    route=skill_candidate；技能改由调用端显式提名（adopt）。"""
     d = decide_split({"type": "经验", "content": "先分段摘要再总装，绝不直接分析长视频"}, MAIN)
     assert d.split is True
-    assert d.route == "skill_candidate"
+    assert d.route is None, "D-34：经验不再自动提名技能（route 必须为 None）"
+    assert "记忆池" in d.reason and "显式提名" in d.reason
 
 
 def test_fact_with_own_anchor_splits_as_event():

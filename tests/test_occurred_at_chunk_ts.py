@@ -100,7 +100,13 @@ def test_normalize_falls_back_to_chunk_ts(cfg, mem_conn):
     normalized, _ = refine_mod.normalize_memories(
         raw, cfg["dimensions"], mem_conn, file_id="f1", seq_ts={}, sunk_refs=[],
     )
-    assert normalized[0]["occurred_at"] == "2026-10-01T10:00:00Z"
+    # ---- 2.1 §7.4 规范 2（2026-11-25）：块时间不再写回 occurred_at ----
+    # 「时间不明」= occurred_at IS NULL + occurred_at_source='fallback'；
+    # 块时间改由 stated_at 承载（消息级 → 块级），读时排序/展示兜底。
+    assert normalized[0]["occurred_at"] is None
+    assert normalized[0]["stated_at"] == "2026-10-01T10:00:00Z"
+    assert normalized[0]["_occurred_at_source"] == "fallback"
+    assert normalized[0]["seq"] == 1, "seq 由 refine 生成（同会话单调）"
 
 
 def test_source_message_ids_win_over_chunk_ts(cfg, mem_conn):
@@ -109,16 +115,30 @@ def test_source_message_ids_win_over_chunk_ts(cfg, mem_conn):
         raw, cfg["dimensions"], mem_conn, file_id="f1",
         seq_ts={5: "2026-09-01T08:00:00Z"}, sunk_refs=[],
     )
+    # 精确消息时间 = 事件时间（extracted），块时间退居 stated_at
     assert normalized[0]["occurred_at"] == "2026-09-01T08:00:00Z"
+    assert normalized[0]["stated_at"] == "2026-09-01T08:00:00Z"
+    assert normalized[0]["_occurred_at_source"] == "extracted"
 
 
 def test_no_chunk_ts_leaves_none(cfg, mem_conn):
-    """两者都缺才允许 None（落库兜底 created_at 是最后一道，不是主路径）。"""
+    """两者都缺 → occurred_at/stated_at 全 None，source=fallback（2.1 口径）。"""
     raw = [_mem()]
     normalized, _ = refine_mod.normalize_memories(
         raw, cfg["dimensions"], mem_conn, file_id="f1", seq_ts={}, sunk_refs=[],
     )
     assert normalized[0]["occurred_at"] is None
+    assert normalized[0]["stated_at"] is None
+    assert normalized[0]["_occurred_at_source"] == "fallback"
+
+
+def test_seq_monotonic_within_session(cfg, mem_conn):
+    raw = [_mem("第一条"), _mem("第二条"), _mem("第三条")]
+    normalized, _ = refine_mod.normalize_memories(
+        raw, cfg["dimensions"], mem_conn, file_id="f1", seq_ts={}, sunk_refs=[],
+    )
+    seqs = [m["seq"] for m in normalized]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs), "seq 同会话内严格单调"
 
 
 # ---------------------------------------------------------------- 提取层打标
@@ -158,4 +178,6 @@ def test_refine_file_uses_message_time_not_wall_clock(
     result = refine_mod.refine_file(fid, mem_conn, session_conn, cfg)
     assert result.status == "refined", result.error
     assert result.memories, "未产出记忆，测试前提不成立"
-    assert result.memories[0]["occurred_at"] == "2026-11-05T10:01:00Z"
+    # 2.1：无 source_message_ids → occurred_at 保持 None；消息时间进 stated_at
+    assert result.memories[0]["occurred_at"] is None
+    assert result.memories[0]["stated_at"] == "2026-11-05T10:01:00Z"

@@ -1110,6 +1110,11 @@ def _record_l3_rules_run(
 _EXTRA_KEYS = (
     "type", "subject", "certainty", "derivation", "modality", "route",
     "feeling", "trait", "scene_key", "needs_review", "l2_facts_json",
+    # ---- 2.1 追加（2026-11-25）：双轴 + 时间线五字段 + 证据 ----
+    # 白名单四连锁之二（L3 落库 extra）——`_extra_of` 只取非 None 值，
+    # 字段名拼错会**静默丢**（不报错），靠 tests/test_l2_field_passthrough.py 锁
+    "type_axis", "scope", "owner_role_id", "evidence_count",
+    "stated_at", "occurred_at_source", "occurred_precision", "occurred_range", "seq",
 )
 
 

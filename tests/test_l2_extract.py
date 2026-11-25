@@ -74,10 +74,23 @@ def test_discard_route_drops_whole_unit():
 
 
 def test_experience_routes_to_skill():
+    """2.1 D-34：经验进记忆池（route=None），不再自动提名 skill_candidate。"""
     unit = _unit(facts=[{"type": "经验", "content": "先分段摘要再总装"}])
     recs = parse_scene_output(json.dumps(unit, ensure_ascii=False), DIMS)
     side = [r for r in recs if r["extra"].get("type") == "经验"][0]
-    assert side["route"] == "skill_candidate"
+    assert side["route"] in (None, "memory"), \
+        "D-34：经验不再自动提名技能；默认落记忆池"
+
+
+def test_legacy_route_aliases_normalized():
+    """2.1 附录 E-2：模型吐 2.0 旧值时归一为新值，不再落旧值。"""
+    unit = _unit(route="skill_candidate")
+    recs = parse_scene_output(json.dumps(unit, ensure_ascii=False), DIMS)
+    assert all(r["route"] == "skill" for r in recs if r.get("route") is not None) or \
+        all((r.get("extra") or {}).get("route") in (None, "skill") for r in recs)
+    unit2 = _unit(route="wiki_candidate")
+    recs2 = parse_scene_output(json.dumps(unit2, ensure_ascii=False), DIMS)
+    assert all((r.get("extra") or {}).get("route") in (None, "wiki") for r in recs2)
 
 
 def test_missing_main_content_falls_back_and_flags_review():

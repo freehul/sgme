@@ -19,8 +19,10 @@ from typing import Any
 # facts.type 七值（D-66）：约束 / 习惯 / 偏好 / 状态 / 事实 / 经验 / 想法
 LONG_LIVED_TYPES = frozenset({"约束", "偏好"})
 SHORT_LIVED_TYPES = frozenset({"状态"})
-# 经验按 D-23 分流技能库，不进记忆池
-SKILL_ROUTE_TYPES = frozenset({"经验"})
+# 2.1 D-34（2026-11-25）：**停止 L1 自动提名技能**——「经验」不再分流技能库，
+# 进记忆池当 episodic；技能改由调用端显式提名（adopt），SGME 只校验落库。
+# 存量 route=skill_candidate 的消费分支（engine/routing.py）保留到排空完成。
+SKILL_ROUTE_TYPES: frozenset = frozenset()  # 保留常量名防外部引用炸，恒空
 
 
 @dataclass(frozen=True)
@@ -52,8 +54,12 @@ def decide_split(fact: dict[str, Any], main_event: dict[str, Any] | None = None)
     ftype = str(fact.get("type") or "").strip()
     if ftype in LONG_LIVED_TYPES:
         return SplitDecision(True, f"{ftype}·生命周期长于主干事件（D-22 必拆）")
-    if ftype in SKILL_ROUTE_TYPES:
-        return SplitDecision(True, "经验类分流技能库，不进记忆池（D-23）", route="skill_candidate")
+    if ftype in SKILL_ROUTE_TYPES:  # 恒空（2.1 D-34 停自动提名）；保留分支位防误删
+        pass
+    if ftype == "经验":
+        # 2.1 D-34：经验进记忆池（episodic），不再指定 route=skill_candidate——
+        # 技能由调用端显式提名（adopt），不再由 L2 自动建候选。
+        return SplitDecision(True, "经验类进记忆池，技能由调用端显式提名（D-34）")
     if ftype in SHORT_LIVED_TYPES:
         return SplitDecision(False, "状态留主干字段，短周期不独立成记忆（D-22 必不拆）")
     if ftype == "习惯":

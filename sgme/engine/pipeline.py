@@ -325,7 +325,13 @@ def _fallback_direct_store(
             extra={k: m[k] for k in ("type", "subject", "certainty", "derivation",
                                     "modality", "route", "feeling", "trait", "scene_key",
                                     "needs_review", "l2_facts_json",
-                                    "forget_topic", "forget_kind") if m.get(k) is not None},
+                                    "forget_topic", "forget_kind",
+                                    # ---- 2.1 追加（2026-11-25）：白名单四连锁之三
+                                    # （L1.5 降级直存）——最易漏的一处，手写清单
+                                    "type_axis", "scope", "owner_role_id",
+                                    "evidence_count", "stated_at",
+                                    "occurred_at_source", "occurred_precision",
+                                    "occurred_range", "seq") if m.get(k) is not None},
             # 记忆 → 知识页/技能 关联（降级直存路径同样要挂，否则 L1.5 失败时索引全丢）
             sunk_refs=m.get("_sunk_refs"),
             # D-55 阶段 2：双写灰度（关闭时 2.0 新字段不落库）
