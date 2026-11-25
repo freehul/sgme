@@ -505,6 +505,20 @@ L2 提炼对低置信度产物打 `needs_review=1`：**不进主注入块、不�
 
 鉴权：`require_agent_key`（角色卡是用户级资产，与记忆同权限级）。演化层是「角色经历」，不是记忆池——不要用 `append` 混写。
 
+### 8.5.4 时间线与 2.1 管理队列（2.1 新增）
+
+> 2.1 新增的管理面 HTTP 入口（管理操作**不设 MCP 工具**，走 HTTP 既有先例——同 skill_candidate_* / purge 的口径）。地址同 `{base}`，均带 `X-API-Key`。
+
+| 端点 | 鉴权 | 要点 |
+|---|---|---|
+| `GET /v1/timeline` | Agent Key | 时间线视图（2.1 §7.4）：记忆侧 + wiki 侧事件按 `occurred_at` 归并排序；参数 `scope=user\|agent`、`owner_role_id`（scope=agent 时**必填**，缺 → 422）、`from`/`to`、`limit`/`offset`；`occurred_at` 缺失条目恒排末尾并标 `time_unknown=true`；`occurred_precision=approx` 条目带 `occurred_display="约 YYYY"` |
+| `GET /v1/admin/skill-nominations` | Admin Key | 提名指针队列（D-36）：pending 列表（含 `age_days`）+ `by_status` 计数；查询时惰性清理（默认 30 天未采纳自动过期，`skills.nominations_retention_days` 可调） |
+| `POST /v1/admin/skill-candidates/adopt` | Admin Key | **body 双形态分流**：`{"nomination_id": "...", "content": "<SKILL.md 全文>"}` → 提名指针采纳（D-36，幂等键 nomination_id，scripts 禁声明 + gates 门禁在服务端强制）；`{"memory_id": "...", ...}` → D-67 旧通道（skill_candidate 记忆转候选池）。缺字段 → 422 统一错误信封 |
+| `GET /v1/admin/pending-route` | Admin Key | PENDING_ROUTE 人工分类队列（F-4）分页列表；与既有低置信兜底队列 `GET /v1/admin/inbox` 互不可见 |
+| `POST /v1/admin/pending-route/{entry_id}/resolve` | Admin Key | 人工收尾一条 PENDING_ROUTE：body `{"resolved_to": "memory\|wiki\|skill\|project\|discard\|constraint"}`（必填，可带 `"reviewer"` 留痕）；已处理 → 400，不属于本队列 → 404 |
+
+**route 六值口径**（2.1 附录 E-2）：`resolved_to` 写侧只接受六值 `memory / wiki / skill / project / discard / constraint`；2.0 存量旧值（`skill_candidate` / `wiki_candidate`）**仍在数据里属合法存量**，读侧由 `sgme/data/enum_alias.py` 归一展示（旧值显示为归一后的六值），不要把旧值当脏数据清除或判非法。
+
 ## 9. 常见坑
 
 | 坑 | 症状 | 对策 |

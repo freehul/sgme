@@ -2615,6 +2615,7 @@ def build_mcp_server():
                 "recall": "search(query) 混合检索带溯源；inject(mode='daily') 注入当日画像",
                 "credentials": "凭据库（第四模块，宿主启用时）：credential_list() 看键名（不含值，按 scope 过滤）；程序取用走 sgme-cred run -- <命令> 注入（值不落盘不进对话）；写/删/恢复仅 admin（WebUI「凭证管理」或 POST /v1/credentials）",
                 "manage": "memory_reject 纠错；stats/health 看引擎状态；config_get/config_update 读写配置",
+                "admin_http_2_1": "2.1 管理面 HTTP 入口（管理操作不设 MCP 工具，走 HTTP 既有先例；均带 X-API-Key）：时间线 GET /v1/timeline（agent key；scope=agent 时 owner_role_id 必填）；提名队列 GET /v1/admin/skill-nominations（admin key）；提名采纳 POST /v1/admin/skill-candidates/adopt（admin key；body 双形态分流：{nomination_id, content} 提名指针采纳 / {memory_id} 记忆转候选）；人工分类队列 GET /v1/admin/pending-route + POST /v1/admin/pending-route/{id}/resolve（admin key；body {\"resolved_to\": \"memory|wiki|skill|project|discard|constraint\"} 六值必填）",
                 "adapters": "官方适配器（hermes/dsh/doubao/mimo/workbuddy/zcode/codex）经技能库自助获取：skill_search('adapter') 或 skill_search('<宿主名> 适配器') → skill_get → 同机 skill_materialize(name='adapter-<host>', dest_dir=...) 落盘完整包后按包内说明安装（落盘在服务端文件系统，dest_dir/path 均为服务端视角）；跨机（agent 在本地、SGME 在远端）用 HTTP 包通道下载完整包：GET /v1/skills/{name}/package（agent key）取 tar.gz，按归档根 MANIFEST.sha256 校验后解包；或 skill_get 取正文自行写盘；codex 为动态 MCP stdio 代理；无宿主适配器时写入 self_config 模板走 MCP 通用接入",
             },
             "self_config": {
