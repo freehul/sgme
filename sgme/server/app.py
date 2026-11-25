@@ -63,6 +63,12 @@ ERROR_CODES = {
     "ERR_DUPLICATE_SKILL": 409,
     "ERR_NAME_CONFLICT": 409,
     "ERR_REFERENCED_BY_USES": 409,
+    # 2.1 WP3/WP6：技能提名采纳（skill_nomination_dao.adopt）+ 写侧冻结 + wiki 出处
+    "ERR_SKILL_FROZEN": 409,                      # WP4 写侧总闸 write_enabled=false
+    "ERR_SKILL_SCRIPTS_FORBIDDEN": 400,           # DS-B-3：采纳正文 frontmatter 禁 scripts
+    "ERR_SKILL_NOMINATION_NOT_PENDING": 409,      # 指针非 pending（expired/已流转）
+    "ERR_SKILL_NOMINATION_MISMATCH": 400,         # content 与提名摘录无句子重合（§七-A5）
+    "ERR_WIKI_ORIGIN_REQUIRED": 422,              # §5.3.1：没有出处不许建页（WP5b）
 }
 
 

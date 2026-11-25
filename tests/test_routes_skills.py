@@ -227,6 +227,10 @@ def app_disabled(tmp_path, monkeypatch, raw_dir):
 
     cfg = sgme_config.load_config()
     cfg["skills_hub"] = {"enabled": False}
+    # 2.1 B0-7（WP6）：GET /v1/admin/skills 主口径改读 skills.db——「未启用 → 400」
+    # 的判据是 skills 模块整体关闭（skills_conn=None → hub 回落也失败），
+    # 仅关 skills_hub 不再构成 400（库可用即列表可用）。
+    cfg["skills"] = {"enabled": False, "source_dirs": []}
 
     mem_conn, session_conn, wiki_conn = db_mod.init_databases(tmp_path / "data")
     memory_dao.import_registry(mem_conn, cfg["dimensions"], cfg["aliases"])

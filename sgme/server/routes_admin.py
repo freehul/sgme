@@ -9,8 +9,11 @@
 - GET    /v1/admin/scenes            场景分页列表（0.8 T-15 / 契约 §5.4）
 - GET    /v1/admin/skill-candidates  技能候选池列表（2.0 D-67）
 - GET    /v1/admin/skill-candidates/pending  未消费的 skill_candidate 记忆（D-67）
-- POST   /v1/admin/skill-candidates/adopt    记忆 → 技能候选（D-67，幂等）
+- POST   /v1/admin/skill-candidates/adopt    记忆→候选（D-67）/ 提名指针采纳（2.1 D-36，按 body 分流）
 - PATCH  /v1/admin/skill-candidates/{memory_id} 候选审核 accepted/ignored（D-67，幂等）
+- GET    /v1/admin/skill-nominations  提名指针队列（2.1 D-36，惰性过期清理）
+- GET    /v1/admin/pending-route  PENDING_ROUTE 人工分类队列（2.1 F-4）
+- POST   /v1/admin/pending-route/{entry_id}/resolve  人工判定落点（2.1 F-4）
 - GET    /v1/admin/refine_runs       提炼记录分页（0.8 T-15 / 契约 §5.5）
 - GET    /v1/admin/sessions          L0 会话列表（0.8 T-15 / 契约 §5.6.1）
 - GET    /v1/admin/sessions/{file_id} L0 会话原文（0.8 T-15 / 契约 §5.6.2）
@@ -1386,12 +1389,24 @@ def skills_sync(
 # ---------- D-67：技能候选池（route=skill_candidate 消费端） ----------
 
 class SkillCandidateAdoptRequest(BaseModel):
-    """把一条 skill_candidate 记忆转入候选池。"""
+    """把一条 skill_candidate 记忆转入候选池（D-67 旧通道）。"""
 
     memory_id: str
     status: str | None = None
     note: str | None = None
     dedupe: bool = True
+
+
+class NominationAdoptRequest(BaseModel):
+    """2.1 D-36：凭提名指针提交正文采纳（整改 §七-A5 / DS-B-3）。
+
+    与 D-67 旧通道共用 ``POST /v1/admin/skill-candidates/adopt``——按 body 形态
+    分流：``{nomination_id, content}`` → 提名指针采纳；``{memory_id, ...}`` →
+    旧候选池通道。两模型字段均必填，Pydantic Union 校验不匹配 → 422。
+    """
+
+    nomination_id: str
+    content: str
 
 
 class SkillCandidateReviewRequest(BaseModel):
@@ -1471,13 +1486,78 @@ def admin_skill_candidates_pending(
     return r.data
 
 
+def _nomination_gates_check(skills_conn: sqlite3.Connection | None):
+    """构造提名采纳的门禁回调（``content -> violations``，复用 skills 写侧同一套）。
+
+    与 operations/skill_workspace._lint_violations 同源：parse_skill_md 解析 →
+    ``sgme.skills.gates.lint_skill``（frontmatter 必填 / pattern 枚举 / 8K 上限 /
+    kebab-case / uses 合法性）。``reject_scripts_declaration`` 已在
+    ``skill_nomination_dao.adopt`` 内部强制（DS-B-3 最高优先级），此处不重复。
+    existing_names 取 skills.db 全量技能名（全库唯一性判据；库不可用时退空集，
+    仅放弃重名检查，其余格式门禁照常生效）。
+    """
+    from sgme.skills.gates import lint_skill
+    from sgme.skills.indexer import parse_skill_md
+
+    existing: set[str] = set()
+    if skills_conn is not None:
+        try:
+            from sgme.data import skills_dao
+
+            existing = {
+                str(r["name"]) for r in skills_dao.list_skills(skills_conn)
+            }
+        except Exception:  # noqa: BLE001——库读失败不阻断格式门禁
+            existing = set()
+
+    def _check(content: str) -> list[str]:
+        parsed = parse_skill_md(content) or {}
+        meta = parsed.get("meta") or {}
+        name = str(meta.get("name") or "")
+        return lint_skill(meta, parsed.get("body") or content, name, existing)
+
+    return _check
+
+
 @router.post("/v1/admin/skill-candidates/adopt")
 def admin_skill_candidate_adopt(
-    payload: SkillCandidateAdoptRequest,
+    payload: SkillCandidateAdoptRequest | NominationAdoptRequest,
     request: Request,
     _: str = Depends(require_admin_key),
 ):
-    """把一条 skill_candidate 记忆转成技能候选（幂等，重复调用 created=false）。"""
+    """采纳入口（按 body 形态分流，缺字段 → 422 统一错误信封）。
+
+    - ``{nomination_id, content}``（2.1 D-36 提名采纳）：调
+      ``skill_nomination_dao.adopt``（幂等键 = nomination_id；scripts 禁声明 /
+      gates 门禁 / 句子重合约束均在 DAO 内强制）；采纳成功只落指针状态
+      （skill_name 从正文 frontmatter 解析返回，技能落库由既有 store/gates 流程承担）。
+    - ``{memory_id, ...}``（D-67 旧通道）：把一条 skill_candidate 记忆转成技能候选
+      （幂等，重复调用 created=false）。
+    """
+    # ---- 2.1 D-36：提名指针采纳通道 ----
+    if isinstance(payload, NominationAdoptRequest):
+        from sgme.data import skill_nomination_dao as nom_dao
+
+        skills_conn = getattr(request.app.state, "skills_conn", None)
+        res = nom_dao.adopt(
+            request.app.state.mem_conn,
+            payload.nomination_id.strip(),
+            payload.content,
+            gates_check=_nomination_gates_check(skills_conn),
+        )
+        if not res.get("ok"):
+            # 错误码 → HTTP 状态映射见 app.py::ERROR_CODES
+            # （ERR_NOT_FOUND→404 / ERR_SKILL_SCRIPTS_FORBIDDEN→400 /
+            #   ERR_SKILL_NOMINATION_NOT_PENDING→409 / MISMATCH→400 /
+            #   ERR_INVALID_ARGS→400 / ERR_TOO_LARGE→413）
+            raise api_error(
+                str(res.get("error_code") or "ERR_INTERNAL"),
+                str(res.get("message") or "采纳失败"),
+                res.get("details"),
+            )
+        return res
+
+    # ---- D-67 旧通道：skill_candidate 记忆 → 候选池 ----
     from sgme.operations import skill_candidates as sc
 
     r = sc.adopt_skill_candidate(
@@ -1582,11 +1662,29 @@ def skills_list(
     request: Request,
     _: str = Depends(require_admin_key),
 ):
-    """列出技能仓库全部技能名（只读，复用 SkillsHub.list_skills）。
+    """列出技能仓库全部技能名（只读）。
 
-    返回：``{"enabled": true, "mode": "map", "path": "...", "total": n,
-    "skills": ["name", ...]}``。skills_hub 未启用 → 400。
+    2.1 技能整改 B0-7：**主口径改读 skills.db**——与 ``GET /v1/skills`` 同源
+    （``skills_dao.list_skills`` / ``count_skills``），结束「hub 目录统计 vs
+    库统计」两套口径并存（1,627 vs 1,612 分裂）。``total`` 精确等于
+    ``SELECT COUNT(*) FROM skills WHERE COALESCE(status,'active')!='tombstone'``。
+
+    兼容回落：技能模块未启用（skills_conn=None，如旧 hub map 模式部署）时按
+    既有 hub 契约返回（enabled/mode/path），不摔碎存量客户端与旧契约测试。
     """
+    skills_conn = getattr(request.app.state, "skills_conn", None)
+    if skills_conn is not None:
+        from sgme.data import skills_dao
+
+        total = skills_dao.count_skills(skills_conn)  # 默认排除墓碑（B0-7 口径）
+        rows = skills_dao.list_skills(skills_conn)
+        return {
+            "enabled": True,
+            "source": "skills.db",
+            "total": total,
+            "skills": [str(r["name"]) for r in rows],
+        }
+    # 技能模块未启用 → hub 旧契约回落（同旧行为：未启用 → 400）
     hub = _get_skills_hub(request)
     names = hub.list_skills()
     return {
@@ -1990,3 +2088,98 @@ def security_status(
     snapshot["available"] = True
     snapshot["generated_at"] = _now_iso()
     return snapshot
+
+
+# ---------- 2.1 WP6：提名指针队列 + PENDING_ROUTE 人工分类队列 ----------
+#
+# 提名指针（route=skill 的 D-36 停靠形态）：GET 列 pending（含 age_days）+
+# 全量状态计数；采纳走 POST /v1/admin/skill-candidates/adopt（body 带
+# nomination_id 时分流，见上方 admin_skill_candidate_adopt）。
+# PENDING_ROUTE（pending_kind='route'，F-4 人工分类队列）：透传 WP3 的
+# list_pending_route / resolve_route——业务与校验全在 operations 层，本节零逻辑。
+#
+# 路由注册顺序说明：本节路径均为静态段（/v1/admin/skill-nominations、
+# /v1/admin/pending-route...），与既有动态路由 /v1/admin/skills/{name} 等无
+# 前缀重叠（"skill-nominations" ≠ "skills/<name>"），注册在文件尾部不吞不被吞
+# （同 /v1/admin/skills/usage 先例结论）。
+
+
+@router.get("/v1/admin/skill-nominations")
+def admin_skill_nominations(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+    _: str = Depends(require_admin_key),
+):
+    """提名指针队列（D-36）：pending 列表（含 age_days，先来先处理）+ 状态计数。
+
+    查询时惰性清理：响应前顺手调 ``expire_older_than(conn,
+    cfg.skills.nominations_retention_days)``（默认 30 天未采纳自动过期，
+    D-36）——不引后台任务，看过一次队列即完成一次清理。
+    """
+    from sgme.data import skill_nomination_dao as nom_dao
+
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    cfg = request.app.state.cfg or {}
+    try:
+        retention_days = int(
+            (cfg.get("skills") or {}).get("nominations_retention_days") or 30
+        )
+    except (TypeError, ValueError):
+        retention_days = 30
+    expired = 0
+    try:
+        expired = nom_dao.expire_older_than(mem_conn, retention_days)
+    except Exception:  # noqa: BLE001——清理是旁路，失败不阻塞列表
+        logger.warning("提名指针惰性过期清理失败", exc_info=True)
+    items = nom_dao.list_pending(mem_conn, limit=limit)
+    return {
+        "items": items,
+        "count": len(items),
+        "by_status": nom_dao.count_by_status(mem_conn),
+        "expired_this_call": expired,
+        "retention_days": retention_days,
+    }
+
+
+@router.get("/v1/admin/pending-route")
+def admin_pending_route(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: str = Depends(require_admin_key),
+):
+    """PENDING_ROUTE 人工分类队列分页列表（2.1 F-4，WP3 队列的管理面出口）。
+
+    与既有低置信兜底队列（GET /v1/admin/inbox）互不可见（F-4）——evidence 类
+    条目不出现在本列表，反之亦然。
+    """
+    from sgme.operations.routing_inbox import list_pending_route as list_pending_route_op
+
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    return run_operation(list_pending_route_op, mem_conn, limit=limit, offset=offset)
+
+
+@router.post("/v1/admin/pending-route/{entry_id}/resolve")
+def admin_pending_route_resolve(
+    entry_id: int,
+    request: Request,
+    payload: dict | None = None,
+    _: str = Depends(require_admin_key),
+):
+    """人工收尾一条 PENDING_ROUTE：判定落点。
+
+    Body：``{"resolved_to": "memory|wiki|skill|project|discard|constraint|<去向>"}``
+    （必填，缺省 → operations 层 ERR_INVALID_ARGS → 400）；可选
+    ``{"reviewer": "..."}`` 留痕 resolved_by。已处理/不属于本队列 → 400 / 404。
+    """
+    from sgme.operations.routing_inbox import resolve_route as resolve_route_op
+
+    body = payload or {}
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    return run_operation(
+        resolve_route_op,
+        mem_conn,
+        entry_id,
+        body.get("resolved_to"),
+        reviewer=body.get("reviewer"),
+    )

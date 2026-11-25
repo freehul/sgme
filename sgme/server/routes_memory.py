@@ -5,6 +5,7 @@
 - POST /v1/search    检索（Agent Key）
 - GET  /v1/memory/{memory_id}  单条记忆 + 溯源（Agent Key）
 - GET  /v1/sessions/{file_id}  L0 原文读取（Agent Key，0.8 ST-9）
+- GET  /v1/timeline   时间线视图（Agent Key，2.1 §7.4 / WP6）
 - GET  /v1/health    健康检查（Bearer 即可，不强制 X-API-Key）
 """
 from __future__ import annotations
@@ -15,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("sgme.server.routes_memory")
@@ -369,6 +370,58 @@ def get_session_raw(
         session_conn,
         file_id,
         sgme_config.RAW_DIR,
+    )
+
+
+# ---------- GET /v1/timeline（2.1 §7.4 时间线视图，WP6） ----------
+
+@router.get("/v1/timeline")
+def list_timeline_view(
+    request: Request,
+    scope: str = "user",
+    owner_role_id: str | None = None,
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    limit: str | None = None,
+    offset: str | None = None,
+    _: str = Depends(require_agent_key),
+):
+    """时间线视图：记忆侧 + wiki 侧事件按 occurred_at 归并排序（2.1 §7.4 / 附录 E-4）。
+
+    - 查询参数 ``scope/owner_role_id/from/to/limit/offset``；``from`` 是 Python
+      保留字，以 ``Query(alias="from")`` 映射（同 /v1/admin/stats/detail 先例）；
+    - ``scope=agent`` 时 ``owner_role_id`` **必填**：这里在入口层先做 422 预检
+      （§9 / E-4「不返回空列表装作没数据」；operations 层同口径校验给
+      ERR_INVALID_ARGS，供 MCP 等无 HTTP 状态码语义的入口消费——HTTP 侧的
+      422 语义由本预检保证，ERROR_CODES 无 422 映射属既有事实，不改）；
+    - ``occurred_at IS NULL`` 的条目恒排末尾并标 ``time_unknown=true``；
+    - ``occurred_precision=approx`` 的条目带 ``occurred_display="约 YYYY"``（P-4）。
+    """
+    # 入口预检：agent 视角缺归属 → 422（统一 error 信封，ST-22④ 结构）
+    if (scope or "").strip() == "agent" and not (owner_role_id or "").strip():
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": {
+                    "code": "ERR_INVALID_ARGS",
+                    "message": "scope=agent 时 owner_role_id 必填（角色基线只返回该角色的条目）",
+                }
+            },
+        )
+    from sgme.operations.timeline import list_timeline as list_timeline_operation
+
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    wiki_conn: sqlite3.Connection | None = getattr(request.app.state, "wiki_conn", None)
+    return run_operation(
+        list_timeline_operation,
+        mem_conn,
+        wiki_conn,
+        scope=scope,
+        owner_role_id=owner_role_id,
+        from_ts=from_,
+        to_ts=to,
+        limit=limit,
+        offset=offset,
     )
 
 

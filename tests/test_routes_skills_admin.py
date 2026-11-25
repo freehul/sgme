@@ -340,3 +340,150 @@ class TestLintSkill:
             "GET", f"{BASE}/lint-a/lint",
             json={"content": valid_content("lint-a")}, headers=AGENT_HEADERS,
         ).status_code == 403
+
+
+# ---------- 2.1 D-36：提名指针采纳（POST /v1/admin/skill-candidates/adopt 按 body 分流） ----------
+
+ADOPT_URL = "/v1/admin/skill-candidates/adopt"
+
+
+def _nomination_excerpt() -> str:
+    """提名摘录（句子重合校验基准，§七-A5：≥10 字完整句子）。"""
+    return "部署 SGME 前必须先检查磁盘余量。确认无残留进程。"
+
+
+def _seed_nomination(conn, source_ref: str = "raw:seg-1") -> str:
+    from sgme.data import skill_nomination_dao as nom
+
+    return nom.create(
+        conn,
+        source_ref=source_ref,
+        chunk_id="chunk-1",
+        content_hash=nom.normalize_content_hash("部署 SGME 前必须先检查磁盘余量。"),
+        content_excerpt=_nomination_excerpt(),
+    )
+
+
+def _nomination_skill_md(
+    body: str = "部署 SGME 前必须先检查磁盘余量。确认无残留进程后再继续迁移。",
+    name: str = "deploy-check",
+) -> str:
+    """最小合法 SKILL.md（frontmatter name/description/category 齐全，无 scripts）。"""
+    return (
+        "---\n"
+        f"name: {name}\n"
+        "description: 部署前检查磁盘余量\n"
+        "category: ops\n"
+        "---\n\n"
+        f"# 部署前检查\n\n{body}\n"
+    )
+
+
+class TestNominationAdopt:
+    def test_adopt_ok_pointer_adopted(self, client, app):
+        nid = _seed_nomination(app.state.mem_conn)
+        r = client.post(ADOPT_URL, headers=ADMIN_HEADERS,
+                        json={"nomination_id": nid, "content": _nomination_skill_md()})
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["ok"] is True
+        assert data["nomination_id"] == nid
+        assert data["skill_name"] == "deploy-check"
+        assert data["already_adopted"] is False
+        assert data["adopted_at"]
+        # 指针落库为 adopted
+        row = app.state.mem_conn.execute(
+            "SELECT status, adopted_at FROM skill_nominations WHERE nomination_id=?",
+            (nid,),
+        ).fetchone()
+        assert row["status"] == "adopted" and row["adopted_at"]
+
+    def test_adopt_idempotent(self, client, app):
+        nid = _seed_nomination(app.state.mem_conn)
+        body = {"nomination_id": nid, "content": _nomination_skill_md()}
+        assert client.post(ADOPT_URL, headers=ADMIN_HEADERS, json=body).status_code == 200
+        r2 = client.post(ADOPT_URL, headers=ADMIN_HEADERS, json=body)
+        assert r2.status_code == 200
+        assert r2.json()["already_adopted"] is True
+
+    def test_adopt_missing_fields_422(self, client):
+        """body 校验缺失 → 422（Union 两模型均不匹配 → 统一错误信封）。"""
+        for bad in ({"nomination_id": "nom-x"}, {"content": "正文"}, {}):
+            r = client.post(ADOPT_URL, headers=ADMIN_HEADERS, json=bad)
+            assert r.status_code == 422, f"body={bad}: {r.text}"
+            assert r.json()["error"]["code"] == "ERR_INVALID_ARGS"
+
+    def test_adopt_scripts_declaration_400(self, client, app):
+        """DS-B-3：采纳正文 frontmatter 声明 scripts → 400 ERR_SKILL_SCRIPTS_FORBIDDEN。"""
+        nid = _seed_nomination(app.state.mem_conn)
+        content = _nomination_skill_md().replace(
+            "category: ops\n", "category: ops\nscripts:\n  - run.py\n"
+        )
+        r = client.post(ADOPT_URL, headers=ADMIN_HEADERS,
+                        json={"nomination_id": nid, "content": content})
+        assert r.status_code == 400, r.text
+        assert r.json()["error"]["code"] == "ERR_SKILL_SCRIPTS_FORBIDDEN"
+        # 指针保持 pending（不落 adopted）
+        row = app.state.mem_conn.execute(
+            "SELECT status FROM skill_nominations WHERE nomination_id=?", (nid,)
+        ).fetchone()
+        assert row["status"] == "pending"
+
+    def test_adopt_not_found_404(self, client):
+        r = client.post(ADOPT_URL, headers=ADMIN_HEADERS,
+                        json={"nomination_id": "nom-nope",
+                              "content": _nomination_skill_md()})
+        assert r.status_code == 404
+        assert r.json()["error"]["code"] == "ERR_NOT_FOUND"
+
+    def test_adopt_gate_violation_400(self, client, app):
+        """gates 门禁（kebab-case 非法名）→ 400 ERR_INVALID_ARGS + violations。"""
+        nid = _seed_nomination(app.state.mem_conn)
+        r = client.post(ADOPT_URL, headers=ADMIN_HEADERS,
+                        json={"nomination_id": nid,
+                              "content": _nomination_skill_md(name="Bad_Name")})
+        assert r.status_code == 400
+        err = r.json()["error"]
+        assert err["code"] == "ERR_INVALID_ARGS"
+        assert any("kebab" in v for v in err["details"]["violations"])
+
+    def test_legacy_candidate_adopt_body_still_accepted(self, client):
+        """D-67 旧通道 {memory_id} 不被分流破坏：缺记忆 → 404（而非 422）。"""
+        r = client.post(ADOPT_URL, headers=ADMIN_HEADERS, json={"memory_id": "nope"})
+        assert r.status_code == 404
+
+
+# ---------- 2.1 B0-7：GET /v1/admin/skills 改读库（total 与 SQL 计数同源） ----------
+
+
+class TestSkillsListDb:
+    def test_total_matches_sql_count(self, client, app):
+        client.put(f"{BASE}/db-count-a", json={"content": valid_content("db-count-a")},
+                   headers=ADMIN_HEADERS)
+        skills_conn = app.state.skills_conn
+        assert skills_conn is not None
+        # 测试内同连接直接 SQL 断言：total == 排除墓碑的库内计数
+        expected = skills_conn.execute(
+            "SELECT COUNT(*) FROM skills WHERE COALESCE(status,'active')!='tombstone'"
+        ).fetchone()[0]
+        r = client.get(BASE, headers=ADMIN_HEADERS)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["source"] == "skills.db"
+        assert data["total"] == expected
+        assert "db-count-a" in data["skills"]
+        names = data["skills"]
+        assert names == sorted(names)  # list_skills 按名字典序
+
+    def test_list_excludes_tombstone(self, client, app):
+        client.put(f"{BASE}/db-count-b", json={"content": valid_content("db-count-b")},
+                   headers=ADMIN_HEADERS)
+        assert client.delete(f"{BASE}/db-count-b?hard=true&force=true",
+                             headers=ADMIN_HEADERS).status_code == 200
+        r = client.get(BASE, headers=ADMIN_HEADERS)
+        data = r.json()
+        assert "db-count-b" not in data["skills"]
+        expected = app.state.skills_conn.execute(
+            "SELECT COUNT(*) FROM skills WHERE COALESCE(status,'active')!='tombstone'"
+        ).fetchone()[0]
+        assert data["total"] == expected
