@@ -796,7 +796,8 @@ def _filter_by_route(
         r[0]
         for r in mem_conn.execute(
             f"SELECT memory_id FROM memories WHERE memory_id IN ({ph}) "
-            "AND COALESCE(route, 'memory') = 'memory'",
+            # 2.1 D2：'' 空串与 NULL 同按 memory（route_effective 口径）
+            "AND COALESCE(NULLIF(route, ''), 'memory') = 'memory'",
             (*ids,),
         )
     }

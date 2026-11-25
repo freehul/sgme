@@ -121,8 +121,11 @@ def test_list_returns_builtin_templates_with_content(tpl_dir, dimensions):
     assert daily["builtin"] is True
     assert daily["valid"] is True
     assert daily["error"] is None
-    # content 为原始 YAML 全文（编辑回填用）
-    assert daily["content"].startswith("name: daily")
+    # content 为原始 YAML 全文（编辑回填用）。
+    # 2.1（方案 V2.2 D-31，WP5a）：内置模板文件头部新增 deprecation 注释行——
+    # 「mode 模板将降级为维度白名单；I1/I2/I3 注入路径不读本文件」，故断言从
+    # startswith("name: daily") 放宽为「正文含 name: daily 且 YAML 解析语义不变」。
+    assert "name: daily" in daily["content"]
     assert yaml.safe_load(daily["content"])["name"] == "daily"
 
 

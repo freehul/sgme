@@ -1,3 +1,4 @@
+# 2.1（SGME2.1 改造方案 V2.2 D-31）：mode 模板将降级为维度白名单（D-31）；I1/I2/I3 注入路径不读本文件。
 name: coding
 display_name: 编码模式
 memory_types: [tech_stack, skills, preferences]  # T-203 G2：style 并入 preferences

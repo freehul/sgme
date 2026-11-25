@@ -45,16 +45,47 @@ E7（2026-11-05，去重计量）：跨 section 去重 _dedupe_sections 的丢�
 投影函数说明：HTTP 与 MCP 两端对注入响应的历史契约形态**本就一致**
 （路由原样返回 response，MCP 直接 json.dumps(response)），因此按
 operations/__init__.py 约定**不写** http_payload / mcp_payload，两端直接使用 ``data``。
+
+2.1 注入分层 I1/I2/I3（方案 V2.2 §7.1-7.3，WP5a）
+--------------------------------------------------
+``inject()`` 新增**可选** ``profile="i1i2i3"`` 形参，走三段拼装新路径：
+
+- **I1 常驻**（``engine/i1_gen.generate_i1``，零 LLM + LRU 缓存）：**先扣预算、
+  不可截尾**（G-P4——按需检索永远不能把 I1 挤出预算）；
+- **I2 信号**：focus 维度取 ``updated_at ≥ now - memory.inject.i2_focus_days``、
+  status 维度取 ``i2_status_days`` 内（窗口基准 COALESCE(ttl_renewed_at,
+  updated_at)，与 TTL 起算列对齐，G-S2）；剩余预算按候选序（updated_at DESC）
+  装填，装不下截尾；
+- **I3 按需**：``custom_filter``（调用方显式传）结果，剩余预算 RRF/优先级序截尾。
+- 预算：总预算沿用既有 ``max_tokens`` 机制；I1 软上限
+  ``memory.inject.i1_budget_tokens``（缺省 300，超出如实记
+  ``stats.i1_over_budget``，不硬裁）。
+- **route 过滤（§7.3 C-4）**：I2/I3 查询同样只取
+  ``route_effective(route)=='memory'``（含 2.0 别名 skill_candidate/
+  wiki_candidate 排除）。
+- role 缺失（无 active 角色）：I1 不含角色基线行，``stats["role_missing"]=true``
+  （N-7）；``role_id`` 形参显式传入优先，否则回落 active_role 运行数据。
+- stats 输出 ``profile`` / ``i1_tokens`` / ``budget_left_after_i1`` /
+  ``i2_count`` / ``i3_count`` / ``i3_deduped`` / ``i1_cache_key`` / ``role_missing``。
+- **跨段去重（QA 建议：I3 让位 I2）**：I2/I3 装填后按 ``memory_id``（无则
+  归一化正文首句/前 40 字）跨段去重，I2 先扣预算故优先级高，撞键的 I3 条目
+  剔除并记 ``stats.i3_deduped``；I1 短句摘要不参与。
+
+**D-31 签名兼容期**：``mode`` 模板路径与 ``custom_filter`` 旧路径本轮**原样保留
+（已标 deprecated）**——mode 移除是契约面破坏性变更，待 2.1 收尾再删；
+旧路径行为与接线前逐字段一致。
 """
 from __future__ import annotations
 
 import logging
 import re
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sgme.data import memory_dao
-from sgme.engine import conversation_state
+from sgme.data.enum_alias import route_effective
+from sgme.engine import conversation_state, i1_gen
 from sgme.operations.errors import ERR_INTERNAL, ERR_INVALID_ARGS, OperationResult
 from sgme.operations.memory_usage import record_memory_usage
 from sgme.profile import core_cards as core_cards_mod
@@ -64,7 +95,303 @@ from sgme.profile import template as template_mod
 # mode 缺省回落目标（T-120：2026-08-30 接入实测定，daily 为最常用画像注入模式）
 DEFAULT_INJECT_MODE = "daily"
 
+# —— 2.1 注入分层 I1/I2/I3（WP5a）——
+
+# 2.1 profile 唯一合法取值（D-31 签名兼容期只加新路径，未知值显式报错自解释）
+I1I2I3_PROFILE = "i1i2i3"
+
+# I2 单维度候选上限（无预算时也封顶，防 focus/status 洪泛占满注入）
+I2_SEGMENT_LIMIT = 10
+
+# I2/I3 块标题（调用方/测试据此识别三段块）
+I2_BLOCK_TITLE = "近期信号（I2）"
+I3_BLOCK_TITLE = "按需检索（I3）"
+
 logger = logging.getLogger("sgme.operations.inject")
+
+
+def _resolve_active_role_id() -> str | None:
+    """解析当前 active 角色 id（N-7）：读运行数据 active_role.json，失败按无角色。"""
+    try:
+        from sgme import config as sgme_config
+        from sgme.care.roles import get_active_role
+
+        return get_active_role(sgme_config.DATA_DIR) or None
+    except Exception as e:  # noqa: BLE001——角色缺失按 None 降级，不拖垮注入
+        logger.warning("active role 解析失败（按无角色处理）: %s", e)
+        return None
+
+
+def _query_i2_dimension(
+    mem_conn: sqlite3.Connection,
+    dimension_id: str,
+    days: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """I2 单维度窗口查询（纯 SQL 零 LLM）：updated_at（TTL 起算列对齐）≥ now-days。
+
+    - 窗口基准 ``COALESCE(ttl_renewed_at, updated_at)``——与 D-52 TTL 到期判定
+      同一基准列（G-S2：status 窗口与 TTL 对齐，续期不缩窗口）
+    - 可见性谓词与画像注入同口径：active / 生命周期未归档 / 非待审 / 非锚点
+    - **route 过滤（§7.3 C-4）在 Python 侧走 route_effective**——归一语义
+      （含 2.0 别名排除）由 enum_alias 单点维护，不复制进 SQL
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    try:
+        rows = mem_conn.execute(
+            """
+            SELECT m.* FROM memories m
+            WHERE m.status = 'active'
+              AND (m.lifecycle IS NULL OR m.lifecycle = 'active')
+              AND COALESCE(m.needs_review, 0) = 0
+              AND COALESCE(m.inject_tier, 'full') != 'anchor'
+              AND COALESCE(COALESCE(m.ttl_renewed_at, m.updated_at), '') >= ?
+              AND m.memory_id IN (
+                  SELECT memory_id FROM memory_tags WHERE dimension_id = ?
+              )
+            ORDER BY m.updated_at DESC
+            LIMIT ?
+            """,
+            (cutoff, dimension_id, limit),
+        ).fetchall()
+    except sqlite3.Error as e:
+        logger.warning("I2 维度查询失败（dimension=%s，该段空）: %s", dimension_id, e)
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        d = dict(row)
+        if route_effective(d.get("route")) != "memory":
+            continue
+        out.append(d)
+    return out
+
+
+def _budget_fill(
+    rows: list[dict[str, Any]], token_left: int | None
+) -> tuple[list[dict[str, Any]], int]:
+    """预算内按候选序装填（I2/I3 侧）：装不下即截尾。
+
+    候选序即优先级序（I2 = updated_at DESC；I3 = 调用方查询序 = RRF/优先级），
+    从尾部丢弃——「剩余预算 RRF/优先级截尾」（§7.3）。被截条数由调用方以
+    len(rows) - len(items) 记账（D-47：不许静默省略）。
+    """
+    per_item = template_mod.AVG_ITEM_TOKENS
+    items: list[dict[str, Any]] = []
+    tokens = 0
+    for r in rows:
+        if token_left is not None and tokens + per_item > token_left:
+            break
+        items.append({
+            "content": str(r.get("content") or ""),
+            "memory_id": r.get("memory_id"),
+        })
+        tokens += per_item
+    return items, tokens
+
+
+def _mk_block(title: str, kind: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """构造三段注入块（带 kind 标记，调用方/预算记账据此识别段落）。"""
+    return {"title": title, "items": items, "present": bool(items), "kind": kind}
+
+
+def _segment_key(item: dict[str, Any]) -> str:
+    """跨段去重键：有 memory_id 用 ``mid:{id}``，否则归一化正文首句（前 40 字）。
+
+    I1 是短句摘要（无 memory_id），不参与 I2/I3 跨段去重，本函数只被 I2/I3
+    条目调用。无正文且无 memory_id 的条目返回空串（去重层跳过空键）。
+    """
+    memory_id = item.get("memory_id")
+    if memory_id:
+        return f"mid:{memory_id}"
+    text = str(item.get("content") or "")
+    # 首句：按中英句读/换行切第一段，再截 40 字（去重键不需要完整语义）
+    first_sentence = re.split(r"[。！？!?\n.；;，,]", text, maxsplit=1)[0]
+    return _content_key(first_sentence[:40])
+
+
+def _dedupe_i3_against_i2(
+    i2_items: list[dict[str, Any]],
+    i3_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """I2/I3 跨段去重（QA 建议：I3 让位 I2）。
+
+    - 键 = ``_segment_key``（memory_id 优先，无则归一化正文首句/前 40 字）；
+    - I2 先扣预算故优先级高：I2 命中的键直接注册，I3 撞键即剔除（**I3 优先
+      让位**）；I3 段内同键同理（后出现让位，保序）；
+    - 返回 (去重后的 I3 候选行, 被剔除数)。剔除发生在预算装填**之前**，
+      i3_count / i3_tokens 天然与去重后口径一致，无需重算。
+    """
+    seen = {_segment_key(it) for it in i2_items if _segment_key(it)}
+    pool: list[dict[str, Any]] = []
+    deduped = 0
+    for r in i3_rows:
+        key = _segment_key(r)
+        if key and key in seen:
+            deduped += 1
+            continue
+        if key:
+            seen.add(key)
+        pool.append(r)
+    return pool, deduped
+
+
+def _inject_i1i2i3(
+    mem_conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    dimensions: list[dict[str, Any]],
+    *,
+    custom_filter: dict[str, Any] | None,
+    caller: str | None,
+    max_tokens: int | None,
+    role_id: str | None,
+) -> OperationResult:
+    """``profile="i1i2i3"`` 三段拼装（方案 V2.2 §7.1-7.3，WP5a）。
+
+    预算扣除顺序（G-P4）：I1（先扣、不可截尾）→ I2（剩余预算装）→
+    I3（再剩余装）。I1 软上限 ``memory.inject.i1_budget_tokens`` 超出时
+    如实记 ``stats.i1_over_budget`` 但不硬裁——按需检索永远不能把 I1 挤出预算。
+    """
+    try:
+        mi = ((cfg.get("memory") or {}).get("inject") or {})
+
+        def _int_cfg(key: str, default: int) -> int:
+            try:
+                return int(mi.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        i1_budget = _int_cfg("i1_budget_tokens", 300)
+        i2_focus_days = _int_cfg("i2_focus_days", 30)
+        i2_status_days = _int_cfg("i2_status_days", 7)
+        i1_max_chars = _int_cfg("i1_max_chars_per_line", 40)
+
+        # N-7：role 缺失（无 active 角色）→ I1 不含角色基线行 + stats.role_missing
+        if role_id is None:
+            role_id = _resolve_active_role_id()
+        role_missing = role_id is None
+
+        # ---------- I1 常驻（零 LLM + LRU 缓存；先扣预算、不可截尾） ----------
+        try:
+            from sgme import config as sgme_config
+
+            roles_dir = getattr(sgme_config, "ROLES_DIR", None)
+        except Exception:  # noqa: BLE001——配置不可读 → 不读角色基线（零配置降级）
+            roles_dir = None
+        try:
+            i1 = i1_gen.generate_i1(
+                mem_conn,
+                role_id=role_id,
+                max_chars_per_line=i1_max_chars,
+                roles_dir=roles_dir,
+            )
+        except Exception as e:  # noqa: BLE001——I1 失败降级为空段，不拖垮注入
+            logger.warning("I1 生成失败（该段空）: %s", e)
+            i1 = {"blocks": [], "cache_key": None, "tokens_est": 0}
+        i1_tokens = int(i1.get("tokens_est") or 0)
+        blocks: list[dict[str, Any]] = []
+        for b in i1.get("blocks") or []:
+            blocks.append({
+                "title": b.get("title") or "常驻身份（I1）",
+                "items": [{"content": line} for line in b.get("lines") or []],
+                "present": bool(b.get("lines")),
+                "kind": "i1",
+            })
+
+        total_budget = None if max_tokens is None else max(0, int(max_tokens))
+        budget_left = (
+            None if total_budget is None else max(0, total_budget - i1_tokens)
+        )
+
+        # ---------- I2 信号（focus/status 双窗口；剩余预算装，装不下截尾） ----------
+        focus_rows = _query_i2_dimension(mem_conn, "focus", i2_focus_days, I2_SEGMENT_LIMIT)
+        status_rows = _query_i2_dimension(mem_conn, "status", i2_status_days, I2_SEGMENT_LIMIT)
+        i2_candidates = focus_rows + status_rows
+        i2_items, i2_tokens = _budget_fill(i2_candidates, budget_left)
+        if i2_items:
+            blocks.append(_mk_block(I2_BLOCK_TITLE, "i2", i2_items))
+
+        # ---------- I3 按需（custom_filter 显式传入；剩余预算 RRF/优先级截尾） ----------
+        i3_rows: list[dict[str, Any]] = []
+        if custom_filter:
+            cf = custom_filter
+            dims = cf.get("dimensions") or cf.get("memory_types") or []
+            if not dims:
+                return OperationResult.fail(
+                    ERR_INVALID_ARGS, "custom_filter 需指定 dimensions",
+                )
+            registered = {d["id"] for d in dimensions}
+            for d in dims:
+                if d not in registered:
+                    return OperationResult.fail(
+                        ERR_INVALID_ARGS, f"未注册的维度 id: {d}",
+                    )
+            match = cf.get("match", "any")
+            limit = cf.get("limit", 10)
+            rf = _read_filters(cfg)
+            rows = memory_dao.list_memories_by_dimension(
+                mem_conn, dims, match=match, limit=limit,
+                include_expired=not rf["exclude_valid_expired"],
+                lifecycle_active=rf["lifecycle_active"],
+            )
+            # §7.3 C-4：I3 同样只取「用户自己的记忆」（route_effective 归一）
+            i3_rows = [
+                r for r in rows if route_effective(r.get("route")) == "memory"
+            ]
+        # 跨段去重（I3 让位 I2，见 _dedupe_i3_against_i2）：在预算装填前剔除，
+        # i3_count / i3_tokens 自动取去重后口径；I1 短句摘要不参与。
+        i3_pool, i3_deduped = _dedupe_i3_against_i2(i2_items, i3_rows)
+        remaining = None if budget_left is None else max(0, budget_left - i2_tokens)
+        i3_items, i3_tokens = _budget_fill(i3_pool, remaining)
+        if i3_items:
+            blocks.append(_mk_block(I3_BLOCK_TITLE, "i3", i3_items))
+
+        # T-252 记忆调用统计 + 既有注入计数（均 best-effort，失败不影响注入）
+        used_ids = [
+            it["memory_id"] for it in i2_items + i3_items if it.get("memory_id")
+        ]
+        record_memory_usage(mem_conn, used_ids, "inject", caller)
+        try:
+            from sgme.data.memory_stats_dao import record_inject
+
+            for it in i2_items + i3_items:
+                if it.get("memory_id"):
+                    record_inject(mem_conn, it["memory_id"])
+        except Exception:  # noqa: BLE001——统计旁路失败静默（A2 政策口径）
+            pass
+
+        tokens_total = i1_tokens + i2_tokens + i3_tokens
+        stats: dict[str, Any] = {
+            "profile": I1I2I3_PROFILE,
+            "mode": None,
+            "queries": 2 + (1 if custom_filter else 0),
+            "tokens_est": tokens_total,
+            "i1_tokens": i1_tokens,
+            "i1_budget_tokens": i1_budget,
+            "i1_over_budget": bool(i1_budget and i1_tokens > i1_budget),
+            "budget_left_after_i1": budget_left,
+            "i2_count": len(i2_items),
+            "i3_count": len(i3_items),
+            # 跨段去重（I3 让位 I2）：被剔除的 I3 条数（0 也记，口径恒定便于观察）
+            "i3_deduped": i3_deduped,
+            "role_missing": role_missing,
+            "i1_cache_key": i1.get("cache_key"),
+            "dedupe_dropped": 0,
+        }
+        if total_budget is not None:
+            dropped_total = (len(i2_candidates) - len(i2_items)) + (
+                len(i3_pool) - len(i3_items)
+            )
+            stats["budget_max_tokens"] = total_budget
+            stats["budget_trimmed"] = bool(dropped_total)
+            stats["dropped_items"] = dropped_total
+            stats["budget_unmet"] = tokens_total > total_budget
+        response: dict[str, Any] = {"blocks": blocks, "stats": stats}
+        response = _attach_key_missing_note(_attach_empty_note(response), cfg)
+        return OperationResult.succeed(response)
+    except Exception as e:
+        return OperationResult.fail(ERR_INTERNAL, f"注入失败: {e}")
 
 
 def _content_key(text: str | None) -> str:
@@ -362,48 +689,78 @@ def inject(
     history: list[dict[str, Any]] | None = None,
     already_repaired: bool = False,
     max_tokens: int | None = None,
+    profile: str | None = None,
+    role_id: str | None = None,
 ) -> OperationResult:
-    """记忆注入：mode 模板查询 或 custom_filter 自定义查询 → blocks。
+    """记忆注入：profile="i1i2i3" 三段注入（2.1 新路径）**或** 旧路径
+    （mode 模板查询 / custom_filter 自定义查询 → blocks，deprecated）。
 
     签名刻意**只收业务依赖**：operations 层不认识 ``request.app.state``
     或 mcp 的 ``_app_state``（那是入口层的协议细节），由入口层取出后显式传入。
-    mode 与 custom_filter 二选一，mode 优先（照 v0.6 路由的判断顺序）。
+    旧路径内 mode 与 custom_filter 二选一，mode 优先（照 v0.6 路由的判断顺序）。
+
+    ⚠️ D-31 签名兼容期（2026-11-25，WP5a）：``mode`` 模板路径已标
+    **deprecated**——2.1 注入分层（I1/I2/I3）落地后，mode 模板将降级为维度
+    白名单（D-31）；本轮只加 ``profile`` 新路径、**不删旧路径**，旧路径行为
+    与接线前逐字段一致。传 ``profile="i1i2i3"`` 不需要 mode/custom_filter
+    （I3 仍可用 custom_filter 显式提供）；未知 profile → ERR_INVALID_ARGS。
 
     Args:
         mem_conn: memory.db 连接（只读查询）。
-        cfg: 运行时配置（``dimensions`` 维度注册表）。
-        mode: 模式模板名（``templates/{mode}.yaml``，不含扩展名）。
+        cfg: 运行时配置（``dimensions`` 维度注册表；``memory.inject`` 分层预算段）。
+        mode: （deprecated）模式模板名（``templates/{mode}.yaml``，不含扩展名）。
         custom_filter: 自定义过滤条件 dict，可含
             ``dimensions``/``memory_types``（二选一）、``match``（默认 any）、
-            ``limit``（默认 10）。
+            ``limit``（默认 10）。旧路径独立生效；``profile="i1i2i3"`` 下作为
+            I3 按需段的数据源（显式传入才启用 I3）。
         caller: 调用方标识（T-252；入口层按鉴权 key 反查 agent_id），仅供
             记忆调用统计（source='inject'）记录使用，None → ``unknown``。
         history: D-72 会话历史（时间正序 ``{role, content}``）。传入时判冷场，
             冷场且未修补过则额外附加一条 ``kind="coldstart_repair"`` 的修复提示块。
-            不传（None/空）→ 行为与接线前完全一致。
+            不传（None/空）→ 行为与接线前完全一致（仅旧路径消费）。
         already_repaired: D-72 修补闸入参——调用方已消费过本次冷场修复提示时传 True，
-            避免同一信号重复占预算。
-        max_tokens: D-49 注入预算（token 口径见 profile.inject.estimate_tokens）。
-            显式传入且超限时按 core > 模板 section > persona_block 裁剪：core 永不裁，
-            persona 先整块丢，section 从最后一个块尾部逐条丢 item；None（缺省）→
-            不裁剪，行为与接线前完全一致（向后兼容）。非正数按 0 处理（只保留 core）。
+            避免同一信号重复占预算（仅旧路径消费）。
+        max_tokens: 注入总预算（token 口径见 profile.inject.estimate_tokens）。
+            旧路径：超限按 core > 模板 section > persona_block 裁剪（D-49）。
+            ``profile="i1i2i3"``：总预算按 I1 → I2 → I3 顺序扣除，I1 不可截尾
+            （G-P4）。None（缺省）→ 不限总预算。
+        profile: 2.1 注入路径选择（D-31）。``"i1i2i3"`` → 三段拼装（I1 常驻 /
+            I2 信号 / I3 按需）；None → 旧路径（行为完全不变）；未知值 →
+            ERR_INVALID_ARGS。
+        role_id: 当前角色 id（N-7）。显式传入优先；None → 回落 active_role
+            运行数据；仍无 → I1 不含角色基线行，``stats["role_missing"]=true``。
 
     Returns:
         OperationResult(ok=True)，``data`` 为注入响应（HTTP/MCP 共用形态）：
-        - blocks: 注入块列表（core 记忆卡块排最前，随后各 section 块，含 present 标注）
-        - stats: {mode, queries, tokens_est, core_present, dedupe_dropped, ...}
-          （传 max_tokens 时另有 budget_max_tokens / budget_tokens_before /
-          budget_trimmed / persona_dropped / dropped_items / budget_unmet）
+        - blocks: 注入块列表。旧路径：core 记忆卡块排最前 + 各 section 块；
+          ``profile="i1i2i3"``：I1 → I2 → I3 三段块（各带 ``kind`` 标记）
+        - stats: 旧路径 {mode, queries, tokens_est, core_present, dedupe_dropped, ...}；
+          ``profile="i1i2i3"``：{profile, mode=None, queries, tokens_est,
+          i1_tokens, i1_budget_tokens, i1_over_budget, budget_left_after_i1,
+          i2_count, i3_count, role_missing, i1_cache_key, dedupe_dropped, ...}
         - （Tier0 摘要字段已于 D-79 砍除，2026-11-05）
 
         失败态（错误码与文案照 v0.6 路由）：
-        - 模板加载失败（TemplateError）→ ERR_INVALID_ARGS「模板加载失败: {e}」
+        - 未知 profile / 模板加载失败（TemplateError）→ ERR_INVALID_ARGS
         - custom_filter 缺 dimensions / 含未注册维度 → ERR_INVALID_ARGS
-        - 均未指定 mode 与 custom_filter → 回落 DEFAULT_INJECT_MODE（T-120，
-          ``stats.note`` 注明回落与可用模板清单）；显式传空值仍 → ERR_INVALID_ARGS
+        - （仅旧路径）均未指定 mode 与 custom_filter → 回落 DEFAULT_INJECT_MODE
+          （T-120，``stats.note`` 注明回落与可用模板清单）；显式传空值仍 →
+          ERR_INVALID_ARGS
         - 其余意外异常（pipeline/DAO 层）→ ERR_INTERNAL
     """
     dimensions: list[dict[str, Any]] = cfg["dimensions"]
+    # —— 2.1（D-31 签名兼容期）：profile 新路径入口（先于旧路径回落逻辑） ——
+    if profile is not None:
+        if profile != I1I2I3_PROFILE:
+            return OperationResult.fail(
+                ERR_INVALID_ARGS, f"未知的注入 profile: {profile}"
+            )
+        return _inject_i1i2i3(
+            mem_conn, cfg, dimensions,
+            custom_filter=custom_filter, caller=caller,
+            max_tokens=max_tokens, role_id=role_id,
+        )
+
     # T-120：mode 缺省回落——两者都缺省（None，非显式空值）时回落默认模式，
     # 显式传入 custom_filter（哪怕空 dict）时行为完全不变
     fallback_mode: str | None = None
@@ -412,7 +769,8 @@ def inject(
         mode = fallback_mode
 
     try:
-        # ---------- 分支 1：mode 模板注入 ----------
+        # ---------- 分支 1：mode 模板注入（deprecated，D-31：2.1 将降级为维度白名单；
+        # I1/I2/I3 注入路径不读模板文件，本分支保留至 2.1 收尾再移除） ----------
         if mode:
             try:
                 tmpl = template_mod.load_template(mode, dimensions)

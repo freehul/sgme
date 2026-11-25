@@ -54,6 +54,23 @@ W06（2026-11-08，契约《SGME2.0-上下文归属与因果边》§5）记忆�
 本模块以常量 ``META_RRF_K`` 保留该行为，保证响应逐字节等价；
 统一为 cfg 取值属 v0.8 议题，届时删除本常量即可。
 
+2.1 三源并检（方案 V2.2 §7.0 / §7.3 C-4，WP5a）
+--------------------------------------------------
+- 调用方**未显式传 scopes** 时，默认源列表取 ``cfg["search"]["default_sources"]``
+  （缺省 ``["memory","wiki","skills"]``）；缺键 / 空列表 / 类型不对 → 保持既有
+  行为（``DEFAULT_SCOPES = ["memory","skills"]``，零回归）。
+- 三源并检路径的分层封顶：wiki 只取**页面摘要 ≤5**（title/content 截断，
+  不取全文）；skills 只取**元信息 ≤8**（name/description/category，本就不带
+  content）。三源合计条数受 ``budget`` 形参约束（缺省 20）。
+- **RRF 只做 memory 层内的融合排序；分数不可跨源比较**——wiki 的 rank 与
+  skills 的 score 与 memory 的 RRF 分数量纲不同，跨源条数配额只能按源拼装
+  顺序（memory → wiki → skills）分配，不做全局重排。
+- **route 过滤（§7.3 C-4）**：memory 源只保留「用户自己的记忆」——
+  ``route_effective(COALESCE(route,'memory')) == 'memory'``（2.0 别名
+  skill_candidate / wiki_candidate 与 2.1 新值 skill / wiki 一并排除；
+  route NULL/空串按 memory 对待，1.x 存量不因缺标记而消失）。
+  显式传 scopes 的调用方同样生效（C-4 是检索契约，不随 scopes 走）。
+
 异常翻译（与入口层 run_operation / _op_json 配合）
 --------------------------------------------------
 - 参数校验不通过（query 非字符串 / scopes 非字符串列表）→ 抛 ``InvalidArgs``
@@ -82,6 +99,7 @@ import httpx
 
 from sgme.data import search as search_mod
 from sgme.data import session_dao
+from sgme.data.enum_alias import route_effective
 from sgme.operations.errors import ERR_INTERNAL, InvalidArgs, OperationResult
 from sgme.operations.llm import model_keys_notice
 from sgme.operations.memory_usage import record_memory_usage
@@ -99,6 +117,15 @@ META_RRF_K: int = 60
 # 是 best-effort 读盘 + FTS，纳入默认会让每次 search 都读盘（开销↑），且 L0
 # 原文（未提炼流水）混入常规检索会稀释注入质量；按需显式 scopes=["sessions"]。
 DEFAULT_SCOPES: list[str] = ["memory", "skills"]
+
+# —— 2.1 三源并检常量（§7.0，WP5a）——
+# 仅作用于「调用方未显式传 scopes、由 cfg default_sources 驱动」的三源并检路径；
+# 显式传 scopes 的调用方保持既有逐层 limit 行为（零回归）。
+WIKI_SUMMARY_LIMIT: int = 5       # wiki 层只取页面摘要 ≤5 条
+SKILLS_META_LIMIT: int = 8       # skills 层只取元信息 ≤8 条（本就不带 content）
+DEFAULT_SOURCE_BUDGET: int = 20  # 三源合计条数缺省预算（budget 形参缺省值）
+WIKI_TITLE_MAX_CHARS: int = 60   # 三源并检下 wiki title 截断
+WIKI_SUMMARY_MAX_CHARS: int = 160  # 三源并检下 wiki 摘要截断（不取全文）
 
 # T-143②：搜索空结果的通用可行动引导（HTTP meta.note 用；缺失模型 Key 时
 # 由 _search_empty_note 叠加 model_keys_notice 申键说明，同 inject 的追加语义）。
@@ -399,6 +426,59 @@ def _search_skills_layer(
     return out
 
 
+def _filter_memory_route(
+    mem_conn: sqlite3.Connection, results: list[dict]
+) -> list[dict]:
+    """§7.3 C-4（2.1，WP5a）：memory 源只保留「用户自己的记忆」。
+
+    过滤条件 = ``route_effective(route) == 'memory'``（归一走
+    ``sgme.data.enum_alias.route_effective``）：route 为 NULL / 空串按 memory
+    对待（1.x 存量不因缺标记而消失）；2.0 别名 skill_candidate /
+    wiki_candidate 与 2.1 新值 skill / wiki / project / discard / constraint
+    一并排除（旧值与新值同口径，锁别名归一）。未知的未来枚举值
+    route_effective 原样返回 ≠ memory → 排除（守门在写链，读侧尽力对齐）。
+
+    放在 operations 层做一处统一过滤（对齐 data/search._filter_by_route 的
+    站位思路）：召回有 BM25/向量/图/LIKE 四条路，逐条改 SQL 必有漏网。
+    route 列缺失（极老库）→ 降级不过滤，不拖累检索。
+    """
+    if not results:
+        return results
+    ids = [r["memory_id"] for r in results if r.get("memory_id")]
+    if not ids:
+        return results
+    try:
+        ph = ",".join("?" * len(ids))
+        rows = mem_conn.execute(
+            f"SELECT memory_id, route FROM memories WHERE memory_id IN ({ph})",
+            ids,
+        ).fetchall()
+    except sqlite3.Error as e:
+        logger.warning("route 过滤查询失败（降级不过滤）: %s", e)
+        return results
+    keep = {
+        r["memory_id"] for r in rows if route_effective(r["route"]) == "memory"
+    }
+    return [
+        r for r in results if not r.get("memory_id") or r["memory_id"] in keep
+    ]
+
+
+def _trim_wiki_summary(rows: list[dict]) -> list[dict]:
+    """2.1 三源并检：wiki 层只取页面摘要——title/content 截断，不取全文。"""
+    out: list[dict] = []
+    for r in rows:
+        r = dict(r)
+        title = str(r.get("title") or "")
+        content = str(r.get("content") or "")
+        if len(title) > WIKI_TITLE_MAX_CHARS:
+            r["title"] = title[:WIKI_TITLE_MAX_CHARS] + "…"
+        if len(content) > WIKI_SUMMARY_MAX_CHARS:
+            r["content"] = content[:WIKI_SUMMARY_MAX_CHARS] + "…"
+        out.append(r)
+    return out
+
+
 def _validate_time_bound(name: str, value: Any) -> str | None:
     """校验 occurred_at 绝对时间边界（D-26 / T6）。
 
@@ -432,6 +512,7 @@ def search(
     dimensions: list[str] | None = None,
     match: str = "any",
     limit: int = 10,
+    budget: int | None = None,
     include_sources: bool = True,
     since: str | None = None,
     until: str | None = None,
@@ -464,6 +545,11 @@ def search(
         dimensions: 维度标签过滤（可选）。
         match: "any"=命中任一维度 / "all"=全部命中，缺省 any。
         limit: 每层结果上限。
+        budget: 2.1 三源并检的**合计条数预算**（缺省 None → 三源并检模式用
+            DEFAULT_SOURCE_BUDGET=20，显式传值优先）。仅在三源并检模式
+            （scopes 未显式传、由 cfg default_sources 驱动）或显式传入时生效；
+            截断按源拼装顺序（memory → wiki → skills）——RRF 分数不可跨源
+            比较，跨源配额只能按源顺序分配（见模块 docstring）。
         include_sources: 是否展开溯源 trace。
         since / until: 记忆层 occurred_at 绝对时间窗（D-26 / T6）。只接受 ISO8601
             绝对时间；只作用于 memory 层（occurred_at 是记忆的时间锚点），
@@ -489,8 +575,19 @@ def search(
     # —— 参数校验（镜像 v0.6 pydantic 校验语义；空 query 除外：v0.6 返回空结果） ——
     if not isinstance(query, str):
         raise InvalidArgs("query 必须为字符串")
+    # 2.1（§7.0 三源并检）：调用方未显式传 scopes 时，默认源列表取
+    # cfg["search"]["default_sources"]（缺省 ["memory","wiki","skills"]）；
+    # 缺键 / 空列表 / 类型不对 → 保持既有行为（DEFAULT_SCOPES，零回归）。
+    three_source_mode = False
     if scopes is None:
-        scopes = DEFAULT_SCOPES
+        sources = (cfg.get("search") or {}).get("default_sources")
+        if isinstance(sources, list) and sources and all(
+            isinstance(s, str) for s in sources
+        ):
+            scopes = list(sources)
+            three_source_mode = True
+        else:
+            scopes = DEFAULT_SCOPES
     if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
         raise InvalidArgs("scopes 必须为字符串列表")
     since = _validate_time_bound("since", since)
@@ -518,6 +615,9 @@ def search(
                 since=since,  # T6 / D-26：occurred_at 绝对时间窗
                 until=until,
             )
+            # 2.1 §7.3 C-4：memory 源只保留「用户自己的记忆」
+            # （route_effective 归一，含 2.0 别名 skill_candidate/wiki_candidate 排除）
+            memory_layer = _filter_memory_route(mem_conn, memory_layer)
             results.extend(memory_layer)
             # T-252：记忆调用统计（双源之一：检索命中）——A2 政策放宽**仅限本表**
             # （2026-10-10 用户批）：search 链路可写 memory_usage_daily；
@@ -537,7 +637,12 @@ def search(
         # 不拖累 memory 层（wiki 扩展不可用≠整体搜索失败）。
         include_pages = "wiki_pages" in scopes or "wiki" in scopes
         if include_pages:
-            results.extend(_search_wiki_pages(wiki_conn, query, limit))
+            # 2.1 三源并检：wiki 只取页面摘要 ≤5（title/摘要截断，不取全文）
+            wiki_limit = min(limit, WIKI_SUMMARY_LIMIT) if three_source_mode else limit
+            wiki_rows = _search_wiki_pages(wiki_conn, query, wiki_limit)
+            if three_source_mode:
+                wiki_rows = _trim_wiki_summary(wiki_rows)
+            results.extend(wiki_rows)
         # 层 4：L0 原始层会话（raw_files 索引，ST-33 新增）
         # 容错隔离（对称 wiki_pages 层）：session_conn 为 None 或检索失败
         # → 该层空结果 + WARNING，不拖累 memory / wiki 层。正文摘要读盘
@@ -549,11 +654,21 @@ def search(
         # 容错隔离（镜像 wiki_pages / sessions 层）：skills 未配置/禁用或
         # 该层失败 → 空结果 + WARNING，不拖累其他层。
         if "skills" in scopes:
-            results.extend(_search_skills_layer(cfg, query, limit, skills_conn))
+            # 2.1 三源并检：skills 只取元信息 ≤8（name/description/category，无 content）
+            skills_limit = min(limit, SKILLS_META_LIMIT) if three_source_mode else limit
+            results.extend(_search_skills_layer(cfg, query, skills_limit, skills_conn))
     except Exception as e:
         # 检索内部错误 → ERR_INTERNAL（v0.6 由全局异常处理器兜底为 500，
         # 状态码不变；错误码统一收敛到 operations 层）
         return OperationResult.fail(ERR_INTERNAL, f"检索失败: {e}")
+
+    # —— 2.1 三源合计预算（§7.0）：budget 显式传入或三源并检模式时生效 ——
+    # 按拼装顺序（memory → wiki → skills）截到预算条数；RRF 分数不可跨源
+    # 比较，跨源条数配额只能按源顺序分配（见模块 docstring）。
+    if three_source_mode or budget is not None:
+        budget_val = budget if budget is not None else DEFAULT_SOURCE_BUDGET
+        if budget_val >= 0 and len(results) > budget_val:
+            results = results[:budget_val]
 
     # —— 聚合实际命中的 routes（取并集、保序——v0.6 路由逐行等价） ——
     routes_seen: list[str] = []
