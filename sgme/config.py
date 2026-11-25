@@ -210,18 +210,44 @@ def _apply_skills_hub_env_overrides(cfg: dict) -> dict:
 
 # ST-36 M1：skills 管理模块段解析（缺失兜底全默认；取值非法降级告警不阻断启动）
 def _parse_skills_section(user_cfg) -> dict:
-    """解析 skills 段（委托 parse_skills_config，转回 dict 并透传写侧扩展键）。"""
+    """解析 skills 段（委托 parse_skills_config，转回 dict 并透传写侧扩展键）。
+
+    2.1（WP1，2026-11-25）新增三键，默认值一律等于旧行为：
+    - ``write_enabled``：写侧总闸（WP4 消费），默认 True = 不冻结；
+    - ``hot_names``：L0 常驻热度名单（WP4 消费），默认 [] = 纯 budget 截断；
+    - ``nominations_retention_days``：提名指针保留期（WP3 消费），默认 30 天。
+      该键是纯计数，不进 ``SkillsConfig``（dataclass 只管模块开关与索引行为）；
+      非法值降级为默认 + 告警——与 skills 段既有「不阻断启动」口径一致。
+    """
     import logging
 
-    from sgme.skills.config import DEFAULT_SKILLS_CONFIG, parse_skills_config
+    from sgme.skills.config import (
+        DEFAULT_NOMINATIONS_RETENTION_DAYS,
+        DEFAULT_SKILLS_CONFIG,
+        parse_skills_config,
+    )
 
     try:
         sc = parse_skills_config({"skills": user_cfg} if isinstance(user_cfg, dict) else {})
+        # 提名保留期：正整数才接受，其余（含 bool / 0 / 负数 / 字符串）降级默认值
+        raw_days = user_cfg.get("nominations_retention_days") if isinstance(user_cfg, dict) else None
+        if isinstance(raw_days, bool) or not isinstance(raw_days, int) or raw_days <= 0:
+            if raw_days is not None:
+                logging.getLogger("sgme.config").warning(
+                    "skills.nominations_retention_days 必须为正整数，已兜底默认 %s（当前: %r）",
+                    DEFAULT_NOMINATIONS_RETENTION_DAYS, raw_days,
+                )
+            retention_days = DEFAULT_NOMINATIONS_RETENTION_DAYS
+        else:
+            retention_days = raw_days
         parsed = {
             "enabled": sc.enabled,
             "source_dirs": list(sc.source_dirs),
             "budget": sc.budget,
             "vector_cache_policy": sc.vector_cache_policy,
+            "write_enabled": sc.write_enabled,
+            "hot_names": list(sc.hot_names),
+            "nominations_retention_days": retention_days,
         }
         if isinstance(user_cfg, dict):
             for k, v in user_cfg.items():
@@ -377,7 +403,66 @@ DEFAULT_SEARCH_CONFIG = {
     "routing": {
         "enabled": False,
     },
+    # 2.1（方案 V2.2 §7.3 C-4，WP1 2026-11-25）：默认三源并检。
+    # 顺序 = 拼装顺序（memory 先、wiki 次、skills 末），预算共享由 WP5a 实现。
+    # 默认值即三源全开（= 2.1 目标行为）；需要回退单源时显式配 ["memory"]。
+    "default_sources": ["memory", "wiki", "skills"],
 }
+
+# ---------- 2.1 新增配置段（方案 V2.2 §6.0 / §7.1，WP1 2026-11-25） ----------
+# prune 段：L1 剪枝的两处新行为（§6.0「新方案必须改两处」）。
+# 默认值 = 现行实现口径（tool 保留 300 字符、逐条记账开启），保证不配也零回归。
+DEFAULT_PRUNE_CONFIG = {
+    # tool 消息保留的调用参数/输出头部字符数（只丢输出正文，不再连调用参数一起丢）
+    "tool_keep_chars": 300,
+    # 是否逐条写 l1_truncated 台账（D-47「不许静默省略」）；False = 退回只计数
+    "record_truncation": True,
+}
+
+# memory 段：注入分层三档的预算/窗口（§7.1 注入 I1-I3；WP5a 消费）。
+# 刻意放在 memory.inject 而不是复用顶层 inject 段：顶层 inject 装的是 D-70 记忆回指
+# 与 D-52 锚点块（呈现细节），此处是**注入分层预算**（读路径骨架），语义不同不混段。
+DEFAULT_MEMORY_CONFIG = {
+    "inject": {
+        # I1 常驻预算（token）：画像/铁律等「每轮都在」的内容上限
+        "i1_budget_tokens": 300,
+        # I2 focus 窗口（天）：近期关注类记忆的候选窗口
+        "i2_focus_days": 30,
+        # I2 status 窗口（天）：状态类记忆时效更短（状态会过期）
+        "i2_status_days": 7,
+    },
+}
+
+
+def _merge_prune_config(user_cfg: dict | None) -> dict:
+    """合并 prune 段默认值与用户配置（只认已知键，未知键不落到运行期）。"""
+    base = dict(DEFAULT_PRUNE_CONFIG)
+    if not isinstance(user_cfg, dict):
+        return base
+    keep = user_cfg.get("tool_keep_chars")
+    if isinstance(keep, int) and not isinstance(keep, bool) and keep >= 0:
+        base["tool_keep_chars"] = keep
+    rec = user_cfg.get("record_truncation")
+    if isinstance(rec, bool):
+        base["record_truncation"] = rec
+    return base
+
+
+def _merge_memory_config(user_cfg: dict | None) -> dict:
+    """合并 memory 段默认值与用户配置（当前只有 inject 子段，逐键校验）。"""
+    base = {"inject": dict(DEFAULT_MEMORY_CONFIG["inject"])}
+    if not isinstance(user_cfg, dict):
+        return base
+    inject = user_cfg.get("inject")
+    if isinstance(inject, dict):
+        for key in ("i1_budget_tokens", "i2_focus_days", "i2_status_days"):
+            val = inject.get(key)
+            if isinstance(val, bool):
+                continue
+            if isinstance(val, int) and val > 0:
+                base["inject"][key] = val
+    return base
+
 
 # 数据目录（T-23：未设 SGME_HOME = 项目根，零回归；设置后跟随 $SGME_HOME）
 DATA_DIR = _USER_ROOT / "data"
@@ -1267,6 +1352,9 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
             "update_check": dict(DEFAULT_UPDATE_CHECK_CONFIG),
             "scene_gc": _merge_scene_gc_config(None),
             "credentials": _merge_credentials_config(None),
+            # 2.1（WP1）：剪枝参数与注入分层预算（缺省 = 现行口径，零回归）
+            "prune": _merge_prune_config(None),
+            "memory": _merge_memory_config(None),
         }
     raw = _read_yaml(cfg_path)
     if not isinstance(raw, dict):
@@ -1304,6 +1392,9 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
     raw["scene_gc"] = _merge_scene_gc_config(raw.get("scene_gc"))
     # credentials 段合并默认值（EP-11 凭据模块）
     raw["credentials"] = _merge_credentials_config(raw.get("credentials"))
+    # 2.1（WP1，2026-11-25）：prune 段（剪枝两处新行为）与 memory 段（注入分层预算）
+    raw["prune"] = _merge_prune_config(raw.get("prune"))
+    raw["memory"] = _merge_memory_config(raw.get("memory"))
     return raw
 
 
@@ -1371,6 +1462,8 @@ def _merge_search_config(user_cfg: dict | None) -> dict:
         "rrf": dict(DEFAULT_SEARCH_CONFIG["rrf"]),
         "graph": dict(DEFAULT_SEARCH_CONFIG["graph"]),
         "routing": dict(DEFAULT_SEARCH_CONFIG["routing"]),
+        # 2.1（§7.3 C-4）：默认三源并检（memory/wiki/skills），顺序即拼装顺序
+        "default_sources": list(DEFAULT_SEARCH_CONFIG["default_sources"]),
     }
     if not isinstance(user_cfg, dict):
         user_cfg = {}
@@ -1382,6 +1475,12 @@ def _merge_search_config(user_cfg: dict | None) -> dict:
         base["graph"].update(user_cfg["graph"])
     if isinstance(user_cfg.get("routing"), dict):
         base["routing"].update(user_cfg["routing"])
+    # default_sources：非空字符串列表才接受；空列表/类型错 → 保持默认（三源全开）
+    sources = user_cfg.get("default_sources")
+    if isinstance(sources, list) and sources and all(isinstance(s, str) for s in sources):
+        base["default_sources"] = [s.strip() for s in sources if s.strip()] or list(
+            DEFAULT_SEARCH_CONFIG["default_sources"]
+        )
     # embedding 段兜底（providers.yaml）：search.vector.provider 引用优先，
     # 否则缺连接字段时取默认（volc-plan）补
     if not base["vector"].get("base_url") or not base["vector"].get("api_key_env"):
@@ -1870,6 +1969,11 @@ def load_config(
         "skills_hub": _merge_skills_hub_config(sgme_cfg.get("skills_hub")),
         # ST-36 M1：skills 管理模块配置（parse_skills_config 缺失/类型错误兜底全默认）
         "skills": _parse_skills_section(sgme_cfg.get("skills")),
+        # 2.1（WP1，2026-11-25）：L1 剪枝参数（WP2 消费）与注入分层预算（WP5a 消费）。
+        # 走 _merge_* 而非 sgme_cfg.get(...)：即使 yaml 缺段也必须拿到默认值，
+        # 且新键默认值 = 现行口径（不配即零行为变化）。
+        "prune": _merge_prune_config(sgme_cfg.get("prune")),
+        "memory": _merge_memory_config(sgme_cfg.get("memory")),
         "logging": sgme_cfg.get("logging", dict(DEFAULT_LOGGING_CONFIG)),
         "paths": {
             "project_root": str(PROJECT_ROOT),

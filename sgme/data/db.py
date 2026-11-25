@@ -41,6 +41,57 @@ logger = logging.getLogger("sgme.data.db")
 # 口径见 docs/design/SGME2.0-设计方案-V1.0.md §9.2 阶段 1。
 SCHEMA_VERSION = 6
 
+# ---------- SGME 2.1 新增三表（方案 V2.2 §6.0 / §10.4 + 整改 §七-B0，WP1 2026-11-25） ----------
+# 独立常量 + 拼进 MEMORY_DDL + 独立迁移函数 `_migrate_2_1_tables`：
+# 与 routing_inbox 同款「单一 SQL 真源、两处调用」模式——新库由 MEMORY_DDL 建，
+# 老库（schema_versions 已登记 memory_v4）由迁移函数补齐，不重抄第二份 SQL。
+#
+#   l1_truncated           L1 剪枝「不许静默截断」的逐条台账（§6.0 第 2 条 / 附录 E-1）
+#                          + chunk_time 缺失账（reason=chunk_time_missing，E-1 统一口径）
+#   route_migration_log    存量 route 批量迁移的批次台账，支撑按 batch_id 整批回退（§10.4）
+#   skill_nominations      route=skill 的「提名指针」（D-36：只记指针，不建候选；§5.4）
+MEMORY_2_1_TABLES_DDL = """
+CREATE TABLE IF NOT EXISTS l1_truncated (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_key TEXT,              -- 会话键（raw_files.session_key）
+  source_ref TEXT,               -- 原始捕获引用（file_id / raw 段）
+  msg_seq INTEGER,               -- 块内消息序（对着 [msg#N] 头）
+  role TEXT,                     -- user / assistant / tool / system
+  -- max_msg_chars（单条超长）/ tool_output（工具输出剪枝）/ chunk_time_missing（缺时间锚整块失败）
+  reason TEXT NOT NULL,
+  original_chars INTEGER,        -- 剪前字符数
+  kept_chars INTEGER,            -- 剪后字符数
+  ts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_l1_truncated_session ON l1_truncated(session_key);
+CREATE INDEX IF NOT EXISTS idx_l1_truncated_ts ON l1_truncated(ts);
+
+CREATE TABLE IF NOT EXISTS route_migration_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  memory_id TEXT NOT NULL,
+  old_route TEXT,
+  new_route TEXT,
+  old_dims TEXT,                 -- 迁移前 dimensions 原样快照（回退时写回）
+  batch_id TEXT NOT NULL,        -- 每批一个，按批回退的锚点
+  reason TEXT,
+  ts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_route_mig_batch ON route_migration_log(batch_id, ts);
+CREATE INDEX IF NOT EXISTS idx_route_mig_memory ON route_migration_log(memory_id);
+
+CREATE TABLE IF NOT EXISTS skill_nominations (
+  nomination_id TEXT PRIMARY KEY,
+  source_ref TEXT NOT NULL,      -- 提名来源（raw 段落引用），必填
+  chunk_id TEXT,
+  content_hash TEXT,             -- 去重/幂等锚点（同内容不重复提名）
+  status TEXT NOT NULL DEFAULT 'pending'
+         CHECK (status IN ('pending', 'adopted', 'expired')),
+  created_at TEXT NOT NULL,
+  adopted_at TEXT,
+  content_excerpt TEXT);        -- 正文摘录（前 400 字符；adopt 句子重合校验的比对基准，WP3）
+CREATE INDEX IF NOT EXISTS idx_skill_nom_source ON skill_nominations(source_ref);
+CREATE INDEX IF NOT EXISTS idx_skill_nom_created ON skill_nominations(created_at);
+CREATE INDEX IF NOT EXISTS idx_skill_nom_status ON skill_nominations(status);
+"""
+
 # memory.db 建表 DDL（v1 基础六表 + v2 向量/信号表 + v3 refine_runs/prompt_version + v4 content_seg）
 MEMORY_DDL = """
 CREATE TABLE IF NOT EXISTS dimension_registry (
@@ -69,7 +120,23 @@ CREATE TABLE IF NOT EXISTS memories (
   ttl_renewed_at TEXT,                  -- 上次续期时间锚（旧到期日）
   inject_tier TEXT,                     -- full / summary / anchor / none
   meaning_anchor REAL,                  -- D-50 意义锚 M（NULL = 未计算，存量不编造分数）
-  superseded_by TEXT);                  -- D-56（schema v6）：替代指针；2.0 起 supersession 走 lifecycle='archived' + 本列，不再写 status='rejected'
+  superseded_by TEXT,                   -- D-56（schema v6）：替代指针；2.0 起 supersession 走 lifecycle='archived' + 本列，不再写 status='rejected'
+  -- ---- 2.1 记忆单元九列（方案 V2.2 §5.1 + 架构 v1.1 修订，WP1 2026-11-25）----
+  -- 口径（v1.1 修订）：
+  --   * 类型轴用 `type_axis`，**不叫** mem_type——`memory_type`（persona/episodic/
+  --     instruction/fact/forget_request）已有 20+ 处读者，只差 2 字符的列名拼错即成跨月 bug；
+  --   * certainty **复用旧列**（confirmed/tentative/discussing 不动），新写入用 2.1 三值
+  --     inferred/reported/confirmed；读侧统一走 `enum_alias.certainty_effective()`。
+  -- 两轴并存、值域不相交：存量 NULL = unknown（E-3：P3 前豁免必填校验）。
+  type_axis TEXT,                       -- semantic / episodic / procedural / convention / state（NULL=unknown）
+  scope TEXT,                           -- user / agent / project / none
+  owner_role_id TEXT,                   -- scope=agent 时必填（校验在写链路，DB 不设 CHECK）
+  evidence_count INTEGER NOT NULL DEFAULT 0,  -- CONFIRM 累计次数
+  stated_at TEXT,                       -- 陈述时刻（消息级，UTC ISO8601）：解析「十年前」的锚
+  occurred_at_source TEXT,              -- explicit（用户明说）/ extracted（模型换算）/ fallback（时间不明）
+  occurred_precision TEXT,              -- exact / day / month / year / approx / unknown
+  occurred_range TEXT,                  -- precision=approx 时的区间，字符串 'YYYY..YYYY'
+  seq INTEGER);                         -- 同会话事件序（session_key 内单调，重提炼幂等覆盖）
 CREATE TABLE IF NOT EXISTS memory_archive (
   memory_id TEXT PRIMARY KEY, content TEXT NOT NULL, memory_type TEXT NOT NULL,
   priority INTEGER NOT NULL, time_velocity TEXT NOT NULL, ttl_days INTEGER,
@@ -78,7 +145,12 @@ CREATE TABLE IF NOT EXISTS memory_archive (
   occurred_at TEXT,
   -- 归档表同步补齐 2.0 五列（归档链要能还原全字段，口径同 memories）
   lifecycle TEXT, ttl_renew_count INTEGER NOT NULL DEFAULT 0, ttl_renewed_at TEXT,
-  inject_tier TEXT, meaning_anchor REAL);
+  inject_tier TEXT, meaning_anchor REAL,
+  -- 归档表同样补 2.1 九列：归档链是对账/回溯的唯一依据，缺列等于「归档后还原不出
+  -- 这条记忆是什么类型轴、哪个作用域、何时说的」（口径同 memories，见上方注释）
+  type_axis TEXT, scope TEXT, owner_role_id TEXT,
+  evidence_count INTEGER NOT NULL DEFAULT 0, stated_at TEXT,
+  occurred_at_source TEXT, occurred_precision TEXT, occurred_range TEXT, seq INTEGER);
 CREATE TABLE IF NOT EXISTS memory_tags (
   memory_id TEXT NOT NULL REFERENCES memories(memory_id),
   dimension_id TEXT NOT NULL REFERENCES dimension_registry(id),
@@ -216,7 +288,7 @@ CREATE TABLE IF NOT EXISTS near_dup_quarantine (
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_matched ON near_dup_quarantine(matched_memory_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON near_dup_quarantine(status);
-"""
+""" + MEMORY_2_1_TABLES_DDL
 
 # ============ SGME 2.0 迁移阶段 1：正式表与审计表 DDL（2026-11-04）============
 # 独立常量（照 DEMANDS_DDL 先例）：由 connect_memory 的 _migrate_2_0_tables 显式
@@ -383,7 +455,17 @@ CREATE TABLE IF NOT EXISTS wiki_pages (
   view_count INTEGER NOT NULL DEFAULT 0,
   dirty INTEGER NOT NULL DEFAULT 0,       -- 实体页聚合脏标记（梦境重生成驱动）
   updated_by TEXT,                        -- user / agent_<id> / system（与草稿态挂钩）
-  my_notes TEXT);                         -- 我的笔记列：重生成永不触碰
+  my_notes TEXT,                          -- 我的笔记列：重生成永不触碰
+  -- ---- 2.1 出处与元数据六列（方案 V2.2 §5.3.1 / §5.3.3，架构 v1.1 修订，WP1 2026-11-25）----
+  -- 铁律：没有出处不许建页（§5.3.1）。origin_json 是必填语义，但**DB 不设 NOT NULL**
+  -- （存量页没有出处，加 NOT NULL 会让迁移直接失败）；必填校验落在建页写链路。
+  -- ⚠️ links/backlinks 刻意**不落列**：wiki_links 表已存在，两套边会让图谱出现两个真相。
+  origin_json TEXT,                       -- {session_ids[], source_ref?, references[]}（JSON）
+  derived_from TEXT,                      -- W4 综合结论：由哪些 page_id 归纳而来（JSON 数组）
+  page_version INTEGER DEFAULT 1,         -- 页版本（出处追加时 version+1，不覆盖结论）
+  conflict_json TEXT,                     -- 冲突并存：{"a","b","reason"}（人工裁决入口）
+  occurred_at TEXT,                       -- 页面事件发生时刻（G-P1：timeline 聚合用）
+  time_kind TEXT);                        -- stated / ingested（W3=stated_at，其余=ingested）
 CREATE INDEX IF NOT EXISTS idx_wiki_pages_updated ON wiki_pages(updated_at DESC);
 -- 注意：page_type / content_hash 的索引不放这里——老库 executescript 先于迁移执行，
 -- 建索引会撞「no such column」；改由 _migrate_wiki_2_0_columns 在 ALTER 之后建。
@@ -795,6 +877,10 @@ def connect_memory(data_dir: str | Path | None = None) -> sqlite3.Connection:
     _migrate_role_life_table(conn)
     _migrate_quarantine_discard_reason(conn)
     _migrate_memory_cards_table(conn)
+    # 2.1（WP1，2026-11-25）：三张新表（L1 截断台账 / route 迁移批次台账 / 技能提名指针）。
+    # 记忆九列与索引由上面的 _migrate_memory_2_0_columns 承载（架构 v1.1 修订：
+    # 不另建 _migrate_memory_2_1_columns，避免同一份列清单两处漂移）。
+    _migrate_2_1_tables(conn)
     return conn
 
 
@@ -829,6 +915,9 @@ def connect_wiki(data_dir: str | Path | None = None) -> sqlite3.Connection:
     _ensure_schema(conn, WIKI_DDL, SCHEMA_VERSION, "wiki_v4")
     _migrate_ingest_tasks_table(conn)
     _migrate_wiki_page_columns(conn)
+    # 2.0 九列 + 2.1 六列（origin_json/derived_from/page_version/conflict_json/
+    # occurred_at/time_kind）与 idx_wiki_occurred 一并在此补齐（架构 v1.1 修订：
+    # 2.1 的 wiki 列追加进既有函数，不另建迁移函数）
     _migrate_wiki_2_0_columns(conn)
     _migrate_wiki_evolve_table(conn)
     return conn
@@ -855,6 +944,10 @@ def connect_skills(data_dir: str | Path | None = None) -> sqlite3.Connection:
     # 老库迁移（B156）：先补 name_seg 列并回填，再建 FTS/触发器
     # （外部内容表与触发器都引用 name_seg，顺序不能反）
     migrated = _migrate_skills_name_seg(conn)
+    # B0（2.1，WP1 2026-11-25）：紧跟 name_seg 之后补 raw 单一真相四列 + skill_files.mode。
+    # 位置约束：必须在 FTS 虚表/触发器之前（架构 v1.1 §④ 明确「挂在 _migrate_skills_name_seg
+    # 之后」）；纯 ALTER、不涉 FTS 索引列 → 不需要 rebuild。
+    _migrate_skills_raw_md(conn)
     # T-287：skill_vectors 补内容指纹列（存量行 NULL → 判待重嵌；不涉 FTS）
     _migrate_skill_vectors_content_sha(conn)
     # T-401 / T-402 合并：两个迁移都幂等，按序执行——先补 strength（T-401），
@@ -912,7 +1005,14 @@ CREATE TABLE IF NOT EXISTS skills (
   content_len INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT,
   synced_at TEXT,
-  status TEXT NOT NULL DEFAULT 'active');
+  status TEXT NOT NULL DEFAULT 'active',
+  -- ---- B0（2.1 技能全量入库，WP1 2026-11-25）：raw 单一真相四列 ----
+  -- 口径：raw_md = SKILL.md 完整字节（含 frontmatter 原文），是**唯一可信源**；
+  -- content 降级为「由 raw_md 解析 frontmatter 后可重建的缓存」，任何写路径先写 raw_md。
+  raw_md BLOB,
+  raw_sha256 TEXT,                      -- 对 raw_md 原字节算的指纹（缓存校验 + verified 计数锚点）
+  raw_mode INTEGER DEFAULT 420,         -- 文件权限位（420 = 0o644）；落盘时 chmod 复原
+  raw_source TEXT);                     -- file / reconstructed / drift（回填期来源标记）
 CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category);
 CREATE INDEX IF NOT EXISTS idx_skills_updated ON skills(updated_at DESC);
 
@@ -946,6 +1046,10 @@ CREATE TABLE IF NOT EXISTS skill_files (
   size       INTEGER NOT NULL,
   sha256     TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  -- B0（2.1，WP1 2026-11-25）：附属文件权限位（420 = 0o644），落盘时按它 chmod；
+  -- ⚠️ 本表结构有第二份副本（sgme/data/skill_package_dao.ensure_tables），
+  --    tests/test_skills_db.py::test_package_tables_schema_matches_dao 钉死两处必须逐列一致
+  mode       INTEGER DEFAULT 420,
   PRIMARY KEY (skill_name, rel_path));
 CREATE TABLE IF NOT EXISTS skill_revisions (
   revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1153,6 +1257,49 @@ def _migrate_skill_uses_strength(conn: sqlite3.Connection) -> bool:
     conn.execute("UPDATE skill_uses SET strength='weak' WHERE strength IS NULL OR strength=''")
     conn.commit()
     return added
+
+
+def _migrate_skills_raw_md(conn: sqlite3.Connection) -> None:
+    """老库迁移（WP1，2026-11-25）：skills 补 raw 单一真相四列 + skill_files 补 mode。
+
+    依据 `SGME2.1-技能管理整改意见-v0.1.md` §七-B0（B0-1）：
+
+    - ``skills.raw_md``（BLOB）：SKILL.md 完整字节，**单一真相**（DS-B-2 修订）；
+      ``content`` 自此降级为「由 raw_md 解析 frontmatter 后可重建的缓存」
+    - ``skills.raw_sha256``：对 raw_md 原字节算的指纹（缓存校验 + verified 计数锚点）
+    - ``skills.raw_mode``：文件权限位，默认 420（=0o644）；落盘时 chmod 复原
+    - ``skills.raw_source``：回填期来源标记（file / reconstructed / drift）
+    - ``skill_files.mode``：附属文件权限位，默认 420
+
+    只补结构不碰存量：raw_md / raw_sha256 / raw_source 留 NULL（回填脚本
+    `scripts/skills_backfill_raw_md.py` 负责，默认 dry-run）；两个 mode 列取默认 420
+    （等价 0o644，与既有落盘行为一致 → 存量技能可正常物化）。
+
+    幂等：PRAGMA 查列 → 缺才 ALTER；表不存在时安全 no-op（交给 SKILLS_DDL 建表）。
+    """
+    has_skills = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='skills'"
+    ).fetchone()
+    if has_skills:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(skills)").fetchall()]
+        for col, ddl_type in (
+            ("raw_md", "BLOB"),
+            ("raw_sha256", "TEXT"),
+            ("raw_mode", "INTEGER DEFAULT 420"),
+            ("raw_source", "TEXT"),
+        ):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE skills ADD COLUMN {col} {ddl_type}")
+    has_files = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_files'"
+    ).fetchone()
+    if has_files:
+        fcols = [r[1] for r in conn.execute("PRAGMA table_info(skill_files)").fetchall()]
+        if "mode" not in fcols:
+            conn.execute("ALTER TABLE skill_files ADD COLUMN mode INTEGER DEFAULT 420")
+    conn.commit()
+
+
 def _migrate_skills_uses_gate(conn: sqlite3.Connection) -> bool:
     """老库迁移（T-402）：skills 补 status、skill_uses 补 strength 列。
 
@@ -1715,6 +1862,20 @@ def _migrate_memory_2_0_columns(conn: sqlite3.Connection) -> None:
         # 「忘了什么」只能靠这两列回溯；NULL = 非遗忘请求
         ("forget_topic", "TEXT"),
         ("forget_kind", "TEXT"),
+        # ---- 2.1 记忆单元九列（方案 V2.2 §5.1 + 架构 v1.1 修订，WP1 2026-11-25）----
+        # 单一真源：2.1 的列只在这里登记一次，新库靠 MEMORY_DDL、老库靠本元组 ALTER。
+        # v1.1 口径：类型轴列名为 `type_axis`（不用 mem_type，避免与 memory_type 拼错）；
+        # certainty **不新增列**（复用旧列 + enum_alias.certainty_effective 归一）。
+        # 存量一律 NULL（evidence_count 取 0）＝ E-3「unknown 占位、P3 前豁免必填」。
+        ("type_axis", "TEXT"),
+        ("scope", "TEXT"),
+        ("owner_role_id", "TEXT"),
+        ("evidence_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("stated_at", "TEXT"),
+        ("occurred_at_source", "TEXT"),
+        ("occurred_precision", "TEXT"),
+        ("occurred_range", "TEXT"),
+        ("seq", "INTEGER"),
     )
     for table in ("memories", "memory_archive"):
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
@@ -1725,6 +1886,40 @@ def _migrate_memory_2_0_columns(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl_type}")
     # 场景标签索引（D-53：只有一个标签，但检索/聚合要按它过滤）
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_scene ON memories(scene_key, memory_id)")
+    # 2.1 索引（§5.1 + 附录 E-1）：时间线按 (occurred_at, seq) 排序；
+    # 作用域视角按 (scope, owner_role_id, status) 过滤（角色基线只有该角色可见）。
+    # ⚠️ 只在依赖列已就位时才建：老库精简表可能还没有 occurred_at / status
+    #    （它们由 _migrate_mem_occurred_at / _migrate_mem_status 负责），本函数不越权补列、
+    #    更不能因为缺列把整个迁移炸掉。
+    mem_cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+    if {"occurred_at", "seq"} <= mem_cols:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_timeline ON memories(occurred_at, seq)")
+    if {"scope", "owner_role_id", "status"} <= mem_cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mem_scope_role "
+            "ON memories(scope, owner_role_id, status)"
+        )
+    conn.commit()
+
+
+def _migrate_2_1_tables(conn: sqlite3.Connection) -> None:
+    """老库迁移（WP1，2026-11-25）：建 2.1 三张新表 + 索引（l1_truncated /
+    route_migration_log / skill_nominations）。
+
+    与 `_migrate_ideas_table` / `_migrate_routing_inbox_table` 同模式：独立 DDL 常量
+    （``MEMORY_2_1_TABLES_DDL``）+ 本迁移函数——老库 schema_versions 已登记 memory_v4，
+    光靠 MEMORY_DDL 重跑在**老库缺表**时虽也能建（CREATE TABLE IF NOT EXISTS），
+    但迁移台账需要点名到函数，且新库/老库必须走同一份 SQL（单一真源，不重抄）。
+
+    表职责（详见常量处注释）：L1 截断/异常台账、route 批量迁移批次台账、技能提名指针。
+    幂等：全部 CREATE ... IF NOT EXISTS，重复调用无副作用。
+    """
+    conn.executescript(MEMORY_2_1_TABLES_DDL)
+    # WP3（2026-11-25）：skill_nominations 补 content_excerpt 列——老库的该表已存在时
+    # 上面的 executescript 是 no-op，不会补列（照 _migrate_routing_inbox_table 同款幂等 ALTER）。
+    nom_cols = [r[1] for r in conn.execute("PRAGMA table_info(skill_nominations)").fetchall()]
+    if nom_cols and "content_excerpt" not in nom_cols:
+        conn.execute("ALTER TABLE skill_nominations ADD COLUMN content_excerpt TEXT")
     conn.commit()
 
 
@@ -1835,6 +2030,11 @@ def _migrate_wiki_2_0_columns(conn: sqlite3.Connection) -> None:
 
     只补结构不动存量内容：page_type 用 DDL 默认 'topic'（回填与 306 页 skill/* 划界
     属阶段 3，见 §9.2 阶段 3）；content_hash 留 NULL 由写入侧首次落库时补。
+
+    2.1 追加（架构 v1.1 修订，WP1 2026-11-25）：出处与元数据六列
+    （origin_json / derived_from / page_version / conflict_json / occurred_at / time_kind）
+    + ``idx_wiki_occurred``。刻意**不落** links/backlinks——wiki_links 表已存在，
+    两套边会让图谱出现两个真相（§5.3.2 关联由编译期写 wiki_links，不再建列）。
     """
     cols = [r[1] for r in conn.execute("PRAGMA table_info(wiki_pages)").fetchall()]
     if cols:
@@ -1849,6 +2049,14 @@ def _migrate_wiki_2_0_columns(conn: sqlite3.Connection) -> None:
             ("dirty", "INTEGER NOT NULL DEFAULT 0"),
             ("updated_by", "TEXT"),
             ("my_notes", "TEXT"),
+            # ---- 2.1 出处与元数据六列（§5.3.1 / §5.3.3，架构 v1.1 修订，WP1 2026-11-25）----
+            # links/backlinks 刻意不落列：wiki_links 表已存在，避免两套边两个真相。
+            ("origin_json", "TEXT"),          # {session_ids[], source_ref?, references[]}
+            ("derived_from", "TEXT"),         # W4 综合结论的归纳来源（page_id 数组）
+            ("page_version", "INTEGER DEFAULT 1"),
+            ("conflict_json", "TEXT"),        # 两个出处结论相反 → 并存 + 进人工
+            ("occurred_at", "TEXT"),          # G-P1：timeline 聚合用
+            ("time_kind", "TEXT"),            # stated / ingested
         )
         for col, ddl_type in new_cols:
             if col not in cols:
@@ -1862,6 +2070,11 @@ def _migrate_wiki_2_0_columns(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_wiki_pages_class "
             "ON wiki_pages(category_class, updated_at DESC)"
+        )
+        # 2.1：时间线聚合按 occurred_at 过滤（G-P1）。索引必须在 ALTER 之后建——
+        # 老库的 wiki_pages 此刻才刚有该列（与上面两个索引同一陷阱，见 WIKI_DDL 注释）。
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wiki_occurred ON wiki_pages(occurred_at)"
         )
     conn.executescript(
         """
@@ -2165,17 +2378,31 @@ CREATE TABLE IF NOT EXISTS routing_inbox (
   routed_to     TEXT,
   created_at    TEXT NOT NULL,
   resolved_at   TEXT,
-  resolved_by   TEXT);
+  resolved_by   TEXT,
+  -- ---- 2.1 两列（架构 v1.1 修订，WP1 2026-11-25）：把「停在哪一类 PENDING」说清 ----
+  -- route_reason 落在**本表**而不是 memories：它是分流动作的记账，不是记忆的属性
+  -- （架构 v1.1 明确取消 memories.route_reason；route_confidence/shadow_route 归 WP3 视需要再加）。
+  pending_kind   TEXT,          -- 停靠类别（如 pending_route / pending_evidence / idea_requires_user）
+  route_reason   TEXT);         -- 归类原因（人工分类队列的判定依据）
 CREATE INDEX IF NOT EXISTS idx_routing_inbox_status
   ON routing_inbox(status, created_at);
 """
 
 
 def _migrate_routing_inbox_table(conn: sqlite3.Connection) -> None:
-    """老库迁移：建 routing_inbox 表（v0.3 S1，2026-11-14）。幂等。
+    """老库迁移：建 routing_inbox 表 + 补 2.1 两列（v0.3 S1 2026-11-14；2.1 WP1 2026-11-25）。幂等。
 
     与 _migrate_demands_table 同模式：独立成 ROUTING_INBOX_DDL + 本迁移函数，
     老库靠这里补表（CREATE TABLE IF NOT EXISTS 重复调用无副作用）。
+
+    2.1 两列（pending_kind / route_reason）必须走 ALTER：老库的 routing_inbox
+    已存在时上面的 executescript 是 no-op，不会补列。
     """
     conn.executescript(ROUTING_INBOX_DDL)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(routing_inbox)").fetchall()]
+    if cols:
+        for col in ("pending_kind", "route_reason"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE routing_inbox ADD COLUMN {col} TEXT")
     conn.commit()
+

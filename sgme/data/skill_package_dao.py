@@ -54,6 +54,10 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
           size       INTEGER NOT NULL,
           sha256     TEXT NOT NULL,
           updated_at TEXT NOT NULL,
+          -- B0（2.1，WP1 2026-11-25）：附属文件权限位（420 = 0o644）。
+          -- ⚠️ 本处与 sgme/data/db.py::SKILLS_DDL 是同一契约的两份副本，
+          --    tests/test_skills_db.py::test_package_tables_schema_matches_dao 钉死逐列一致。
+          mode       INTEGER DEFAULT 420,
           PRIMARY KEY (skill_name, rel_path)
         )
         """
@@ -78,42 +82,70 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def put_files(conn: sqlite3.Connection, skill_name: str, files: list[dict]) -> dict:
+#: 附属文件默认权限位（0o644 = 420）；Windows 侧无 POSIX 语义时按此值落盘
+DEFAULT_FILE_MODE = 0o644
+
+
+def _norm_mode(mode: object, default: int = DEFAULT_FILE_MODE) -> int:
+    """权限位归一：只取 rwx 三位组（``& 0o777``），非法/缺失回默认。
+
+    ``mode`` 是 POSIX 权限位——**不记 owner/group**；跨平台分发时 tar 保留原值，
+    Windows 侧适配器忽略权限位（缺权限位绝不构成加载失败）。
+    """
+    try:
+        value = int(mode) & 0o777  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return value or default
+
+
+def put_files(
+    conn: sqlite3.Connection,
+    skill_name: str,
+    files: list[dict],
+    default_mode: int = DEFAULT_FILE_MODE,
+) -> dict:
     """写入/覆盖一组附属文件，返回写入统计与聚合哈希。
 
-    每个 file 形如 ``{"path": "references/api.md", "content": b"..."}``；
+    每个 file 形如 ``{"path": "references/api.md", "content": b"...", "mode": 0o755}``；
     同一 (skill_name, rel_path) 已存在则覆盖。**先全量校验（path + content
     类型）后落库**——任一成员非法即整批 ValueError，零部分写入。
+    ``mode`` 省略时取 ``default_mode``（默认 0o644）；一律 ``& 0o777`` 归一，
+    与 SKILL.md 的 ``raw_mode`` 同口径（POSIX 权限位，不记 owner/group）。
     package_sha256 = 按 path 字节序排序的 ``f"{sha}  {path}\\n"`` 拼接串的
     sha256（与 skill_package.serialize_skill_dir 同口径，跨模块对账锚点）。
     """
-    validated: list[tuple[str, bytes, str]] = []  # (rel_path, content, sha256)
+    validated: list[tuple[str, bytes, str, int]] = []  # (rel_path, content, sha256, mode)
     for f in files:
         path = f["path"]
         _validate_member_path(path)  # 复用包通道校验：../绝对路径/反斜杠/盘符/空段
         content = f["content"]
         if not isinstance(content, bytes):
             raise ValueError(f"非法文件内容（必须是 bytes）: {path!r}")
-        validated.append((path, content, __import__("hashlib").sha256(content).hexdigest()))
+        mode = _norm_mode(f.get("mode"), _norm_mode(default_mode))
+        validated.append(
+            (path, content, __import__("hashlib").sha256(content).hexdigest(), mode)
+        )
 
     import hashlib
 
-    rows = sorted(((p, sha) for p, _, sha in validated), key=lambda r: r[0].encode("utf-8"))
+    rows = sorted(((p, sha) for p, _, sha, _m in validated), key=lambda r: r[0].encode("utf-8"))
     concat = "".join(f"{sha}  {p}\n" for p, sha in rows)
     package_sha256 = hashlib.sha256(concat.encode("utf-8")).hexdigest()
-    total_bytes = sum(len(c) for _, c, _ in validated)
+    total_bytes = sum(len(c) for _, c, _, _m in validated)
 
     conn.executemany(
         """
-        INSERT INTO skill_files (skill_name, rel_path, content, size, sha256, updated_at)
-        VALUES (?,?,?,?,?,?)
+        INSERT INTO skill_files (skill_name, rel_path, content, size, sha256, updated_at, mode)
+        VALUES (?,?,?,?,?,?,?)
         ON CONFLICT(skill_name, rel_path) DO UPDATE SET
           content = excluded.content,
           size = excluded.size,
           sha256 = excluded.sha256,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          mode = excluded.mode
         """,
-        [(skill_name, p, c, len(c), sha, _now_iso()) for p, c, sha in validated],
+        [(skill_name, p, c, len(c), sha, _now_iso(), m) for p, c, sha, m in validated],
     )
     conn.commit()
     return {
@@ -124,7 +156,11 @@ def put_files(conn: sqlite3.Connection, skill_name: str, files: list[dict]) -> d
 
 
 def list_files(conn: sqlite3.Connection, skill_name: str) -> list[dict]:
-    """列出技能附属文件（按 path 排序；不含 content——列表页不拉大字段）。"""
+    """列出技能附属文件（按 path 排序；不含 content——列表页不拉大字段）。
+
+    键集是**已发布的列表契约**（``path/size/sha256/updated_at``，管理面按它渲染），
+    故不把 ``mode`` 塞进来：要权限位用显式 ``get_file_mode``，要字节+mode 用 ``iter_files``。
+    """
     return _rows_to_dicts(conn.execute(
         """
         SELECT rel_path AS path, size, sha256, updated_at
@@ -134,6 +170,36 @@ def list_files(conn: sqlite3.Connection, skill_name: str) -> list[dict]:
         """,
         (skill_name,),
     ))
+
+
+def iter_files(conn: sqlite3.Connection, skill_name: str) -> list[dict]:
+    """列出附属文件的**全部字段（含 content 字节与 mode）**，按 rel_path 排序。
+
+    材料化（L3）与包通道（MANIFEST）用它一次取全：读路径不再依赖技能文件树。
+    排序口径与 ``list_files`` / ``put_files`` 的哈希排序一致（rel_path 升序），
+    保证「库内组包序 = 字典序 = MANIFEST 行序」。
+    """
+    return _rows_to_dicts(conn.execute(
+        """
+        SELECT rel_path AS path, content, size, sha256, COALESCE(mode, 420) AS mode
+        FROM skill_files
+        WHERE skill_name = ?
+        ORDER BY rel_path
+        """,
+        (skill_name,),
+    ))
+
+
+def get_file_mode(conn: sqlite3.Connection, skill_name: str, rel_path: str) -> int:
+    """取单个文件的权限位（``& 0o777``）；无行/未记时回默认 0o644。"""
+    _validate_member_path(rel_path)
+    row = conn.execute(
+        "SELECT mode FROM skill_files WHERE skill_name = ? AND rel_path = ?",
+        (skill_name, rel_path),
+    ).fetchone()
+    if row is None:
+        return DEFAULT_FILE_MODE
+    return _norm_mode(row[0])
 
 
 def get_file(conn: sqlite3.Connection, skill_name: str, rel_path: str) -> bytes | None:
