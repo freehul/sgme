@@ -300,6 +300,13 @@ export interface WikiPage extends WikiPageSummary {
   content_seg?: string | null
 }
 
+/** wiki 出处（2.1 §5.3.1）：origin.session_ids ≥1 或 source_url/source_file 三选一。 */
+export interface WikiPageOrigin {
+  session_ids?: string[]       // 出处会话 id（≥1 个即满足铁律）
+  source_ref?: string          // 自由文本溯源（补充信息）
+  [key: string]: unknown       // 服务端后续扩展字段透传
+}
+
 /** /v1/wiki/pages/{page_id} 更新请求体（PATCH，W5 方案 v0.3 §5.5）。 */
 export interface WikiPageUpdateRequest {
   content: string
@@ -309,6 +316,10 @@ export interface WikiPageUpdateRequest {
   tags?: string[] | null
   description?: string | null
   author?: string | null
+  origin?: WikiPageOrigin | null   // 2.1 §4.3 出处追加（显式传入才生效）
+  references?: Array<Record<string, unknown>> | null  // 追加出处数组（高级）
+  occurred_at?: string | null  // 页面事件时间（ISO）
+  time_kind?: string | null    // stated / ingested
 }
 
 /** /v1/wiki/pages/{page_id} 更新响应体。 */
@@ -330,6 +341,12 @@ export interface WikiPageCreateRequest {
   author?: string | null
   status?: string | null
   supersedes?: string | null
+  // 2.1 出处铁律（§5.3.1）：origin.session_ids / source_url / source_file 三者至少其一
+  origin?: WikiPageOrigin | null
+  references?: Array<Record<string, unknown>> | null  // 追加出处数组（高级）
+  derived_from?: string[] | null   // W4：由哪些 page_id 归纳而来
+  occurred_at?: string | null  // 页面事件时间（ISO）
+  time_kind?: string | null    // stated / ingested
 }
 
 /** /v1/wiki/pages 创建响应体。 */

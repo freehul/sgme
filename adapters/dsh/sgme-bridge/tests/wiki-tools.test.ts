@@ -165,9 +165,33 @@ describe('wiki_page_update tool', () => {
       content: '追加内容',
       append: true,
       author: null,
+      origin: null,
+      occurred_at: null,
+      time_kind: null,
     })
     expect(result).toContain('已更新')
     expect(result).toContain('status=appended')
+  })
+
+  it('origin 传入时透传出处追加（2.1 §4.3）', async () => {
+    const client = makeMockClient({
+      wikiUpdatePage: vi.fn(async () => ({ page_id: 'p1', status: 'appended' })),
+    })
+    const tool = asToolLike(createWikiPageUpdateTool(client))
+    await tool.execute({
+      page_id: 'p1', content: '追加内容',
+      origin: { session_ids: ['s1'] },
+      occurred_at: '2026-11-30T10:00:00+08:00', time_kind: 'stated',
+    })
+
+    expect(client.wikiUpdatePage).toHaveBeenCalledWith('p1', {
+      content: '追加内容',
+      append: true,
+      author: null,
+      origin: { session_ids: ['s1'] },
+      occurred_at: '2026-11-30T10:00:00+08:00',
+      time_kind: 'stated',
+    })
   })
 
   it('execute 失败（返回 null）时返回失败提示', async () => {
@@ -202,10 +226,53 @@ describe('wiki_page_add tool', () => {
       tags: ['sgme', '踩坑'],
       description: null,
       author: 'test-agent',
+      origin: null,
+      source_url: null,
+      source_file: null,
+      occurred_at: null,
+      time_kind: null,
     })
     expect(result).toContain('已写入')
     expect(result).toContain('page_id=p-new-123')
     expect(result).toContain('status=created')
+  })
+
+  it('origin 传入时透传出处（2.1 §5.3.1 铁律）', async () => {
+    const client = makeMockClient({
+      wikiCreatePage: vi.fn(async () => ({ page_id: 'p3', status: 'created' })),
+    })
+    const tool = asToolLike(createWikiPageAddTool(client))
+    await tool.execute({
+      title: 'T', content: 'C',
+      origin: { session_ids: ['s1', 's2'] },
+      occurred_at: '2026-11-30T10:00:00+08:00', time_kind: 'stated',
+    })
+
+    expect(client.wikiCreatePage).toHaveBeenCalledWith({
+      title: 'T',
+      content: 'C',
+      category: null,
+      tags: null,
+      description: null,
+      author: null,
+      origin: { session_ids: ['s1', 's2'] },
+      source_url: null,
+      source_file: null,
+      occurred_at: '2026-11-30T10:00:00+08:00',
+      time_kind: 'stated',
+    })
+  })
+
+  it('source_url 传入时透传（出处三选一）', async () => {
+    const client = makeMockClient({
+      wikiCreatePage: vi.fn(async () => ({ page_id: 'p4', status: 'created' })),
+    })
+    const tool = asToolLike(createWikiPageAddTool(client))
+    await tool.execute({ title: 'T', content: 'C', source_url: 'https://example.com/a' })
+
+    expect(client.wikiCreatePage).toHaveBeenCalledWith(
+      expect.objectContaining({ source_url: 'https://example.com/a', origin: null }),
+    )
   })
 
   it('tags 未传时传 null', async () => {
@@ -222,6 +289,11 @@ describe('wiki_page_add tool', () => {
       tags: null,
       description: null,
       author: null,
+      origin: null,
+      source_url: null,
+      source_file: null,
+      occurred_at: null,
+      time_kind: null,
     })
   })
 

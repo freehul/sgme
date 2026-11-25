@@ -119,8 +119,8 @@ eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（
 - `wiki_search(query, limit)` — 查提炼后的场景知识（FTS5 BM25 + 中文分词）；
 - `wiki_pages(category, limit)` — 按 category 列知识库手册目录（如 skill/sgme），渐进式披露 L2 索引层（W5）；
 - `wiki_page(page_id)` — 按 page_id 拉取知识库手册全文（技能手册/踩坑记录），索引 skill 引导的加载通道（W5）；
-- `wiki_page_update(page_id, content, append)` — 追加/覆盖知识库手册正文（W5 回写通道）；
-- `wiki_page_add(title, content, category, tags)` — 新建知识库页面（幂等 upsert）。
+- `wiki_page_update(page_id, content, append, [origin], [occurred_at], [time_kind])` — 追加/覆盖知识库手册正文（W5 回写通道；origin 传入时出处追加，2.1 §4.3）；
+- `wiki_page_add(title, content, category, tags, origin, [source_url], [source_file], [occurred_at], [time_kind])` — 新建知识库页面（幂等 upsert；2.1 出处铁律：origin.session_ids / source_url / source_file 三者至少其一，否则 422）。
 
 **技能层（5，v0.4.0 新增，对齐 SGME 1.1.0 范式）**
 - `skill_search(query, limit)` — 检索 SGME 技能库，只返回技能名与触发描述；
