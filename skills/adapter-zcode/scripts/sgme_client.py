@@ -738,15 +738,41 @@ class SGME:
     def wiki_page(self, page_id: str):
         return self._http("GET", f"/v1/wiki/pages/{urllib.parse.quote(page_id)}")
 
-    def wiki_page_add(self, title: str, content: str, category: str | None = None):
+    def wiki_page_add(self, title: str, content: str, category: str | None = None,
+                      origin: dict | None = None, source_url: str | None = None,
+                      source_file: str | None = None,
+                      occurred_at: str | None = None, time_kind: str | None = None):
+        # 2.1 出处铁律（§5.3.1）：origin.session_ids / source_url / source_file
+        # 三者至少其一，全无则服务端 422 ERR_WIKI_ORIGIN_REQUIRED。
         body = {"title": title, "content": content}
         if category:
             body["category"] = category
+        if origin:
+            body["origin"] = origin
+        if source_url:
+            body["source_url"] = source_url
+        if source_file:
+            body["source_file"] = source_file
+        if occurred_at:
+            body["occurred_at"] = occurred_at
+        if time_kind:
+            body["time_kind"] = time_kind
         return self._http("POST", "/v1/wiki/pages", body)
 
-    def wiki_page_update(self, page_id: str, content: str):
+    def wiki_page_update(self, page_id: str, content: str,
+                         origin: dict | None = None,
+                         occurred_at: str | None = None, time_kind: str | None = None):
+        # 2.1 §4.3：origin.session_ids 传入时出处追加（references 合并去重 +
+        # page_version+1），正文按 append 语义不动；时间轴列显式传入才落。
+        body = {"content": content}
+        if origin:
+            body["origin"] = origin
+        if occurred_at:
+            body["occurred_at"] = occurred_at
+        if time_kind:
+            body["time_kind"] = time_kind
         return self._http("PATCH", f"/v1/wiki/pages/{urllib.parse.quote(page_id)}",
-                          {"content": content})
+                          body)
 
     def wiki_raw(self, file_hash: str):
         return self._http("GET", f"/v1/wiki/raw/{urllib.parse.quote(file_hash)}")
@@ -1144,6 +1170,22 @@ def _read_text_arg(inline: str | None, file_path: str | None, what: str) -> str:
     raise SGMEError(f"{what}：必须提供内容（内联参数或 --file）")
 
 
+def _origin_arg(a) -> dict | None:
+    """组 origin 出处（2.1 §5.3.1）：--origin-json 完整透传；
+    --session-ids 逗号分隔 → {"session_ids": [...]}。两者都缺返回 None
+    （出处是否齐备由服务端铁律校验兜底，客户端不判非法）。"""
+    raw = getattr(a, "origin_json", None)
+    if raw:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise SGMEError('origin-json：必须是 JSON 对象（如 {"session_ids": ["s1"]}）')
+        return parsed
+    ids = getattr(a, "session_ids", None)
+    if not ids:
+        return None
+    return {"session_ids": [s.strip() for s in ids.split(",") if s.strip()]}
+
+
 def _run_mcp_kv(c, a):
     args = _parse_kv_pairs(a.kwargs)
     if a.json_args:
@@ -1298,15 +1340,23 @@ CMD_SPECS: list[dict] = [
         "run": lambda c, a: c.wiki_page(a.page_id),
     },
     {
-        "cli": "wiki-page-add", "help": "写入知识库页面",
+        "cli": "wiki-page-add", "help": "写入知识库页面（2.1 出处铁律：--session-ids/--source-url/--source-file 至少其一）",
         "options": [
             {"dest": "title", "flag": "title", "required": True, "help": "标题"},
             {"dest": "content", "flag": "content", "help": "正文（与 --file 二选一）"},
             {"dest": "file", "flag": "file", "help": "从文件读正文"},
             {"dest": "category", "flag": "category", "help": "分类（可选）"},
+            {"dest": "session_ids", "flag": "session-ids", "help": "出处会话 id，逗号分隔（origin.session_ids）"},
+            {"dest": "source_url", "flag": "source-url", "help": "出处 URL（三选一之二）"},
+            {"dest": "source_file", "flag": "source-file", "help": "出处文件路径（三选一之三）"},
+            {"dest": "origin_json", "flag": "origin-json", "help": "完整 origin JSON（高级：覆盖 --session-ids）"},
+            {"dest": "occurred_at", "flag": "occurred-at", "help": "页面事件时间（ISO，可选）"},
+            {"dest": "time_kind", "flag": "time-kind", "help": "时间口径 stated/ingested（可选）"},
         ],
         "run": lambda c, a: c.wiki_page_add(
-            a.title, _read_text_arg(a.content, a.file, "wiki-page-add"), a.category),
+            a.title, _read_text_arg(a.content, a.file, "wiki-page-add"), a.category,
+            origin=_origin_arg(a), source_url=a.source_url, source_file=a.source_file,
+            occurred_at=a.occurred_at, time_kind=a.time_kind),
     },
     {
         "cli": "wiki-page-update", "help": "追加更新知识库页面",
@@ -1314,9 +1364,14 @@ CMD_SPECS: list[dict] = [
             {"dest": "page_id", "flag": "page-id", "required": True, "help": "页面 ID"},
             {"dest": "content", "flag": "content", "help": "追加正文（与 --file 二选一）"},
             {"dest": "file", "flag": "file", "help": "从文件读追加正文"},
+            {"dest": "session_ids", "flag": "session-ids", "help": "出处会话 id，逗号分隔（出处追加，可选）"},
+            {"dest": "origin_json", "flag": "origin-json", "help": "完整 origin JSON（出处追加，可选）"},
+            {"dest": "occurred_at", "flag": "occurred-at", "help": "页面事件时间（ISO，可选）"},
+            {"dest": "time_kind", "flag": "time-kind", "help": "时间口径 stated/ingested（可选）"},
         ],
         "run": lambda c, a: c.wiki_page_update(
-            a.page_id, _read_text_arg(a.content, a.file, "wiki-page-update")),
+            a.page_id, _read_text_arg(a.content, a.file, "wiki-page-update"),
+            origin=_origin_arg(a), occurred_at=a.occurred_at, time_kind=a.time_kind),
     },
     {
         "cli": "wiki-raw", "help": "取原始文件内容（扩展）",

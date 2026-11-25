@@ -91,8 +91,8 @@ SGME 事件三类：`care_*`（关怀）、`memory_updated`（记忆更新）、
 | 6 | wiki_search | HTTP | `sgme_client.py wiki-search "<q>"` |
 | 7 | wiki_pages | HTTP | `sgme_client.py wiki-pages [--category <c>]` |
 | 8 | wiki_page | HTTP | `sgme_client.py wiki-page <page_id>` |
-| 9 | wiki_page_add | HTTP | `sgme_client.py wiki-page-add --title "…" --content "…" [--file <path>] [--category <c>]` |
-| 10 | wiki_page_update | HTTP | `sgme_client.py wiki-page-update --page-id <id> --content "…"` |
+| 9 | wiki_page_add | HTTP | `sgme_client.py wiki-page-add --title "…" --content "…" [--file <path>] [--category <c>] --session-ids "s1,s2"`（2.1 出处铁律：--session-ids/--source-url/--source-file 至少其一） |
+| 10 | wiki_page_update | HTTP | `sgme_client.py wiki-page-update --page-id <id> --content "…" [--session-ids "s1"]`（可选出处追加） |
 | 11 | wiki_evolve_trigger | MCP | `sgme_client.py wiki-evolve-trigger [--session-key <k>] [--min-rounds 5]` |
 | 12 | memory_get | HTTP | `sgme_client.py memory-get <memory_id>` |
 | 13 | memory_reject | HTTP | `sgme_client.py memory-reject <id> --reason "……"` |

@@ -1231,7 +1231,8 @@ class SGMEProvider(MemoryProvider):
             "name": "sgme_wiki_page_add",
             "description": "创建 SGME 知识库页面（原样写入，不走 LLM 提炼；同 title+content 幂等 upsert）。"
                            "category 建议 skill/<domain>（技能手册）或 design（设计方案）。"
-                           "写入后立即可被 sgme_wiki_search 检索。需管理员 Key。",
+                           "写入后立即可被 sgme_wiki_search 检索。"
+                           "2.1 出处铁律：origin.session_ids / source_url / source_file 三者至少其一，否则 422 拒绝建页。需管理员 Key。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1241,6 +1242,11 @@ class SGMEProvider(MemoryProvider):
                     "tags": {"type": "string", "description": "标签，逗号分隔（可选，如 sgme,运维,踩坑）"},
                     "description": {"type": "string", "description": "摘要（索引用，可选）"},
                     "author": {"type": "string", "description": "作者标识（可选，如 agent 名）"},
+                    "origin": {"type": "object", "description": "出处（与 source_url/source_file 三选一）：如 {\"session_ids\": [\"s1\"]}"},
+                    "source_url": {"type": "string", "description": "出处 URL（三选一之二）"},
+                    "source_file": {"type": "string", "description": "出处文件路径（三选一之三）"},
+                    "occurred_at": {"type": "string", "description": "页面事件时间（ISO，可选；会话产物页传会话时间）"},
+                    "time_kind": {"type": "string", "description": "时间口径（可选）：stated（会话产物）/ ingested（导入聚合，缺省）"},
                 },
                 "required": ["title", "content"],
             },
@@ -1248,7 +1254,8 @@ class SGMEProvider(MemoryProvider):
         {
             "name": "sgme_wiki_page_update",
             "description": "按 page_id 更新 SGME 知识库页面（默认 append=true 追加正文，append=false 整体覆盖）。"
-                           "用于修正手册内容、追加踩坑记录或更新元数据（title/category/tags/description）。需管理员 Key。",
+                           "用于修正手册内容、追加踩坑记录或更新元数据（title/category/tags/description）。"
+                           "2.1 出处追加（可选）：origin 传入时 references 合并去重 + page_version+1，正文不动。需管理员 Key。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1260,6 +1267,9 @@ class SGMEProvider(MemoryProvider):
                     "tags": {"type": "string", "description": "新标签，逗号分隔（可选）"},
                     "description": {"type": "string", "description": "新摘要（可选）"},
                     "author": {"type": "string", "description": "作者标识（可选）"},
+                    "origin": {"type": "object", "description": "出处（可选，出处追加）：如 {\"session_ids\": [\"s1\"]}"},
+                    "occurred_at": {"type": "string", "description": "页面事件时间（ISO，可选）"},
+                    "time_kind": {"type": "string", "description": "时间口径（可选）：stated / ingested"},
                 },
                 "required": ["page_id", "content"],
             },
@@ -2147,7 +2157,12 @@ class SGMEProvider(MemoryProvider):
         return self._ok(data)
 
     def _t_wiki_page_add(self, args: Dict[str, Any]) -> str:
-        """sgme_wiki_page_add：创建知识库页面（幂等 upsert，不走 LLM）。需管理员 Key。"""
+        """sgme_wiki_page_add：创建知识库页面（幂等 upsert，不走 LLM）。需管理员 Key。
+
+        2.1 出处铁律（§5.3.1）：origin.session_ids / source_url / source_file
+        三者至少其一，全缺省时由服务端 422 ERR_WIKI_ORIGIN_REQUIRED 拒绝
+        （适配器只透传，不判非法——数据卫生纪律）。
+        """
         title = _arg_str(args, "title", 500)
         content = _arg_str(args, "content", None)
         if not title or not content:
@@ -2164,13 +2179,26 @@ class SGMEProvider(MemoryProvider):
             body["description"] = description
         author = _arg_str(args, "author") or self.agent_id
         body["author"] = author
+        # 2.1 出处透传（§5.3.1）：origin 必须是对象；字符串/数字等误传按缺省丢弃
+        origin = args.get("origin")
+        if isinstance(origin, dict) and origin:
+            body["origin"] = origin
+        for field, max_len in (("source_url", 2000), ("source_file", 1000),
+                               ("occurred_at", 64), ("time_kind", 32)):
+            value = _arg_str(args, field, max_len)
+            if value:
+                body[field] = value
         data, err = self._request("POST", "/v1/wiki/pages", key="admin", json_body=body)
         if err:
             return self._err(f"写入知识库页面失败: {err}")
         return self._ok(data if isinstance(data, dict) else {"status": "ok"})
 
     def _t_wiki_page_update(self, args: Dict[str, Any]) -> str:
-        """sgme_wiki_page_update：按 page_id 更新/追加页面正文。需管理员 Key。"""
+        """sgme_wiki_page_update：按 page_id 更新/追加页面正文。需管理员 Key。
+
+        2.1 §4.3：origin 传入时出处追加（references 合并去重 + page_version+1），
+        正文按 append 语义不动；occurred_at/time_kind 显式传入才落时间轴列。
+        """
         page_id = _arg_str(args, "page_id")
         content = _arg_str(args, "content", None)
         if not page_id or not content:
@@ -2185,6 +2213,14 @@ class SGMEProvider(MemoryProvider):
                 body[field] = value
         author = _arg_str(args, "author") or self.agent_id
         body["author"] = author
+        # 2.1 出处透传（§4.3）：origin 必须是对象；字符串/数字等误传按缺省丢弃
+        origin = args.get("origin")
+        if isinstance(origin, dict) and origin:
+            body["origin"] = origin
+        for field, max_len in (("occurred_at", 64), ("time_kind", 32)):
+            value = _arg_str(args, field, max_len)
+            if value:
+                body[field] = value
         data, err = self._request(
             "PATCH", f"/v1/wiki/pages/{_path_seg(page_id)}", key="admin", json_body=body,
         )

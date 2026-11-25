@@ -165,8 +165,8 @@ Admin tools state their requirement in their description.
 | `sgme_wiki_search` | Search wiki pages (includes skill manuals) | agent |
 | `sgme_wiki_pages` | List pages by category (progressive disclosure) | agent |
 | `sgme_wiki_page` | Fetch a page by id | agent |
-| `sgme_wiki_page_add` | Create / idempotent upsert (raw write, no LLM) | admin |
-| `sgme_wiki_page_update` | Append (default) or replace a page body + metadata | admin |
+| `sgme_wiki_page_add` | Create / idempotent upsert (raw write, no LLM); 2.1 origin required (session_ids / source_url / source_file) | admin |
+| `sgme_wiki_page_update` | Append (default) or replace a page body + metadata; optional origin → provenance append (2.1 §4.3) | admin |
 | `sgme_wiki_evolve_trigger` | Manually trigger session→wiki evolution | agent |
 
 ### Skills (progressive disclosure — nothing preloaded)

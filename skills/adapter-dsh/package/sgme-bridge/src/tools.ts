@@ -16,7 +16,7 @@
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { buildInjectionText } from './context.js'
-import type { SgmeClient } from './sgme-client.js'
+import type { SgmeClient, WikiPageOrigin } from './sgme-client.js'
 import type { SgmeEventSubscriber } from './events.js'
 import { HTTPStatusError, SkillCache } from './skill-cache.js'
 import type { SkillCacheTransport } from './skill-cache.js'
@@ -299,6 +299,7 @@ export function createWikiPageUpdateTool(client: SgmeClient) {
       '按 page_id 更新 SGME 知识库页面（PATCH，默认 append=true 追加正文）。',
       '用于修正手册内容、追加踩坑记录或更新元数据（title/category/tags/description/author）。',
       'page_id 来自 wiki_pages / wiki_search 返回结果；append=false 时整体覆盖 content。',
+      '2.1 出处追加（可选）：传 origin（会话出处）时 references 合并去重 + page_version+1，正文不动。',
     ].join(' '),
     parameters: {
       page_id: {
@@ -319,17 +320,42 @@ export function createWikiPageUpdateTool(client: SgmeClient) {
         type: 'string',
         description: '作者标识（可选，如 agent 名）',
       },
+      origin: {
+        type: 'object',
+        additionalProperties: true,
+        description: '出处（可选，2.1 §4.3 出处追加）：如 {"session_ids": ["s1"]} 或 {"source_ref": "…"}',
+      },
+      occurred_at: {
+        type: 'string',
+        description: '页面事件时间（可选，ISO；stated=会话时间）',
+      },
+      time_kind: {
+        type: 'string',
+        description: '时间口径（可选）：stated（会话产物）/ ingested（导入聚合，缺省）',
+      },
     },
     output: {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value as string }],
     },
     async execute(args, _exec) {
-      const a = args as unknown as { page_id: string; content: string; append?: boolean; author?: string }
+      const a = args as unknown as {
+        page_id: string
+        content: string
+        append?: boolean
+        author?: string
+        origin?: Record<string, unknown>
+        occurred_at?: string
+        time_kind?: string
+      }
       const resp = await client.wikiUpdatePage(a.page_id, {
         content: a.content,
         append: a.append ?? true,
         author: a.author ?? null,
+        // 2.1 出处透传（§4.3）：缺省 null —— 服务端出处追加按显式传入才生效
+        origin: (a.origin ?? null) as WikiPageOrigin | null,
+        occurred_at: a.occurred_at ?? null,
+        time_kind: a.time_kind ?? null,
       })
       if (!resp) {
         return `[wiki_page_update 失败：页面不存在或 Gateway 不可达（page_id="${a.page_id}"）]`
@@ -352,6 +378,8 @@ export function createWikiPageAddTool(client: SgmeClient) {
       '创建 SGME 知识库页面（直接写入，不走 LLM 提炼；幂等 upsert）。',
       'title/content 必填；category 用 skill/<domain>（技能/手册）或 design（设计方案）。',
       '同 title+content 重复提交命中同一 page_id 更新，不重复建页；写入后立即可被 wiki_search 检索。',
+      '2.1 出处铁律（§5.3.1）：必须提供来源——origin.session_ids 或 source_url/source_file 至少其一，否则 422 拒绝建页。',
+      '会话产物页建议补 occurred_at（会话时间）+ time_kind="stated"。',
     ].join(' '),
     parameters: {
       title: {
@@ -380,6 +408,27 @@ export function createWikiPageAddTool(client: SgmeClient) {
         type: 'string',
         description: '作者标识（可选，如 agent 名）',
       },
+      origin: {
+        type: 'object',
+        additionalProperties: true,
+        description: '出处（与 source_url/source_file 三选一）：如 {"session_ids": ["s1"]} 或 {"source_ref": "…"}',
+      },
+      source_url: {
+        type: 'string',
+        description: '出处 URL（与 origin/source_file 三选一）',
+      },
+      source_file: {
+        type: 'string',
+        description: '出处文件路径（与 origin/source_url 三选一）',
+      },
+      occurred_at: {
+        type: 'string',
+        description: '页面事件时间（可选，ISO；会话产物页传会话时间）',
+      },
+      time_kind: {
+        type: 'string',
+        description: '时间口径（可选）：stated（会话产物）/ ingested（导入聚合，缺省）',
+      },
     },
     output: {
       schema: { type: 'string' },
@@ -393,6 +442,11 @@ export function createWikiPageAddTool(client: SgmeClient) {
         tags?: string
         description?: string
         author?: string
+        origin?: Record<string, unknown>
+        source_url?: string
+        source_file?: string
+        occurred_at?: string
+        time_kind?: string
       }
       const resp = await client.wikiCreatePage({
         title: a.title,
@@ -401,6 +455,13 @@ export function createWikiPageAddTool(client: SgmeClient) {
         tags: a.tags ? a.tags.split(',').map((t) => t.trim()).filter(Boolean) : null,
         description: a.description ?? null,
         author: a.author ?? null,
+        // 2.1 出处铁律（§5.3.1）：origin/source_url/source_file 三者至少其一，
+        // 全缺省时由服务端 422 ERR_WIKI_ORIGIN_REQUIRED 拒绝（此处不判非法）。
+        origin: (a.origin ?? null) as WikiPageOrigin | null,
+        source_url: a.source_url ?? null,
+        source_file: a.source_file ?? null,
+        occurred_at: a.occurred_at ?? null,
+        time_kind: a.time_kind ?? null,
       })
       if (!resp) {
         return `[wiki_page_add 失败：Gateway 不可达或写入失败（title="${a.title}"）]`
