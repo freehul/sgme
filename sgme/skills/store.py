@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -45,6 +46,12 @@ from sgme.skills.writesync import write_critical
 
 # 墓碑登记默认路径（相对 SGME_HOME；调用方可用 cfg skills.tombstone_registry 覆盖）
 DEFAULT_TOMBSTONE_REGISTRY = "data/skills/tombstones.json"
+
+# 技能文件默认权限位（0o644）；写盘后按它 chmod（POSIX 语义，Windows 侧忽略）。
+# 与 skills.raw_mode / skill_files.mode 默认值同源（420 = 0o644）。
+DEFAULT_MODE = 0o644
+
+logger = logging.getLogger("sgme.skills.store")
 
 # git 子进程超时（秒）：本地 commit 秒级完成，超时视为环境异常
 _GIT_TIMEOUT_S = 60
@@ -290,6 +297,44 @@ def render_skill_md(meta: dict, body: str) -> str:
     return f"---\n{fm}\n---\n\n{(body or '').strip()}\n"
 
 
+def render_skill_md_bytes(meta: dict, body: str) -> bytes:
+    """render_skill_md 的字节形态——**写盘只用字节**（2.1：raw_md 单一真相）。"""
+    return render_skill_md(meta, body).encode("utf-8")
+
+
+def _chmod_or_log(path: Path, mode: int) -> int:
+    """按权限位落盘（``& 0o777``，缺省 0o644）；不可设时只记日志、不失败。
+
+    POSIX 语义只在类 Unix 生效：Windows 侧权限位缺失是**正常现象**，
+    适配器按 0o644 处理，绝不允许因此拒绝写/读技能。
+    """
+    value = int(mode) & 0o777 or DEFAULT_MODE
+    try:
+        os.chmod(path, value)
+    except OSError as e:
+        logger.info("技能文件 chmod 跳过 %s: %s", path, e)
+    return value
+
+
+def _write_skill_md(skill_dir: Path, meta: dict, body: str, mode: int = DEFAULT_MODE) -> dict:
+    """把 SKILL.md 以**字节**写盘并复原权限位，返回 raw 留痕（写路径唯一落盘点）。
+
+    Returns:
+        ``{"path": str, "raw_sha256": str, "raw_mode": int, "bytes": int}``
+        —— ``raw_sha256`` 对**写入的原字节**计算，与 DAO 的列口径一致。
+    """
+    raw = render_skill_md_bytes(meta, body)
+    path = skill_dir / SKILL_FILE
+    path.write_bytes(raw)
+    raw_mode = _chmod_or_log(path, mode)
+    return {
+        "path": str(path),
+        "raw_sha256": hashlib.sha256(raw).hexdigest(),
+        "raw_mode": raw_mode,
+        "bytes": len(raw),
+    }
+
+
 # ---------- 写入 ----------
 
 
@@ -398,9 +443,11 @@ def write_skill(
                 f"（分层重叠合法，已放行，建议人工裁决是否合并）")
 
         # 4) 落盘 <source_dir>/<name>/SKILL.md + commit（临界区内）
+        #    2.1：写盘以**字节**为单位并复原权限位——写入的 raw 就是库内 raw_md 的
+        #    单一真相来源（紧随其后的 sync_index 读回原字节落库）。
         skill_dir = target / validate_name(name)
         skill_dir.mkdir(parents=True, exist_ok=True)
-        (skill_dir / SKILL_FILE).write_text(render_skill_md(meta, body), encoding="utf-8")
+        raw_info = _write_skill_md(skill_dir, meta, body)
         _ensure_repo_identity(target)
         # ST-45：确保工作区 .gitignore 为资产白名单版（存量工作区幂等升级）
         ensure_workspace_gitignore(target)
@@ -409,7 +456,11 @@ def write_skill(
         committed = _commit_all(target, f"write {name}")
 
     return {"ok": True, "warnings": warnings, "committed": committed,
-            "path": str(skill_dir / SKILL_FILE)}
+            "path": raw_info["path"],
+            # 2.1：raw 留痕供调用方/同步对账（raw_sha256 对写盘原字节计算）
+            "raw_sha256": raw_info["raw_sha256"],
+            "raw_mode": raw_info["raw_mode"],
+            "raw_source": "file"}
 
 
 # ---------- 资产文件写入（ST-45：参考/脚本/素材随技能分发） ----------
@@ -487,7 +538,7 @@ def _validate_asset_relpath(relpath: str) -> str:
 
 def write_skill_file(name: str, relpath: str, content: str, source_dirs: list[str],
                      max_file_bytes: int = 0, max_total_bytes: int = 0,
-                     max_files: int = 0) -> dict:
+                     max_files: int = 0, mode: int | None = None) -> dict:
     """写入技能资产文件（ST-45）：路径白名单 → 配额 → 落盘 → commit。
 
     与 :func:`write_skill` 同返回口径（ok / code / violations），供
@@ -501,9 +552,11 @@ def write_skill_file(name: str, relpath: str, content: str, source_dirs: list[st
         max_file_bytes: 单文件字节上限；``<=0`` 表示不限制。
         max_total_bytes: 该技能白名单资产**合计**字节上限；``<=0`` 表示不限制。
         max_files: 该技能白名单资产文件数上限；``<=0`` 表示不限制。
+        mode: 权限位（``& 0o777``；``None`` → 0o644）。脚本类资产（``scripts/*.sh``）
+            由调用方给 0o755，落盘后即保留可执行位；Windows 侧忽略。
 
     Returns:
-        成功 ``{"ok": True, "path", "bytes", "committed"}``；
+        成功 ``{"ok": True, "path", "bytes", "mode", "committed"}``；
         失败 ``{"ok": False, "code", "violations"}``，code ∈
         ``invalid_name`` / ``invalid_path`` / ``not_found`` / ``quota_exceeded``。
     """
@@ -551,10 +604,12 @@ def write_skill_file(name: str, relpath: str, content: str, source_dirs: list[st
     _require_skill_workspace(target)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text, encoding="utf-8")
+    file_mode = _chmod_or_log(dest, DEFAULT_MODE if mode is None else mode)
 
     ensure_workspace_gitignore(target)
     committed = _commit_all(target, f"asset {safe_name}/{rel}")
-    return {"ok": True, "path": str(dest), "bytes": nbytes, "committed": committed}
+    return {"ok": True, "path": str(dest), "bytes": nbytes, "mode": file_mode,
+            "committed": committed}
 
 
 # ---------- 删除 ----------

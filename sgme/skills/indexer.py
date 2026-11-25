@@ -38,10 +38,15 @@ class SkillRecord:
         tags: 标签列表（含固定首标 "skill"，供统一搜索过滤与展示）。
         category: 分类（git 版来自 frontmatter；wiki 版取 category 段去掉 skill/ 前缀）。
         version/pattern/uses: frontmatter 直传字段（uses = 显式依赖声明，入向引用一级信号源）。
-        content: 全文（L2 直接下发；L3 物化以字节流另行读取）。
-        sha256: 内容指纹（缓存失效判据——commit SHA 的文件级等价物）。
+        content: **正文**（已剥离 frontmatter，L2 直接下发；由 raw_md 投影而来的可重建缓存）。
+        sha256: 正文指纹（缓存失效判据——commit SHA 的文件级等价物）。
         source: 来源标记（git | wiki）。
         origin_path: 来源路径（git 文件路径或 wiki page_id，溯源用）。
+        raw_md: **单一真相**——SKILL.md 完整原字节（含 frontmatter 原文）。2.1 起写路径
+            只认它：``content`` 由它解析 frontmatter 后重建，不再被直接写入。
+        raw_mode: 原文件 POSIX 权限位（``& 0o777``；缺省 0o644=420，Windows 侧忽略）。
+        raw_source: 字节来源留痕 ``file`` / ``reconstructed`` / ``drift``——
+            **仅记录产线，不参与运行时判定**（判定只看 raw_sha256 与正文投影）。
     """
 
     name: str
@@ -60,6 +65,10 @@ class SkillRecord:
     # 生命周期状态（active / deprecated / tombstone）：frontmatter 的
     # deprecated: true 或 status 字段映射而来；检索与列表默认只出 active
     status: str = "active"
+    # ---- B0（2.1）：raw 单一真相随记录携带（写路径只写它） ----
+    raw_md: bytes = b""
+    raw_mode: int = 0o644
+    raw_source: str = "file"
 
 
 def validate_name(name: str) -> str:
@@ -130,7 +139,28 @@ def _parse_uses(v) -> tuple[list[str], dict[str, str]]:
     return names, strengths
 
 
-def _record_from_meta(name: str, meta: dict, body: str, source: str, origin: str) -> SkillRecord:
+def _record_from_meta(
+    name: str,
+    meta: dict,
+    body: str,
+    source: str,
+    origin: str,
+    raw_md: bytes = b"",
+    raw_mode: int = 0o644,
+    raw_source: str = "file",
+) -> SkillRecord:
+    """frontmatter + 正文 → SkillRecord（可选携带原字节，供写路径直写 raw_md）。
+
+    Args:
+        name: 技能名。
+        meta: frontmatter dict。
+        body: 正文（已剥离 frontmatter）。
+        source: 来源标记（git / wiki）。
+        origin: 来源路径。
+        raw_md: SKILL.md **完整原字节**；为空时由调用方/DAO 按正文重建。
+        raw_mode: 原文件权限位（``& 0o777``）。
+        raw_source: 字节来源留痕（file / reconstructed / drift）。
+    """
     full = body.strip()
     uses, use_strengths = _parse_uses(meta.get("uses"))
     return SkillRecord(
@@ -147,6 +177,9 @@ def _record_from_meta(name: str, meta: dict, body: str, source: str, origin: str
         source=source,
         origin_path=origin,
         status=_status_from_meta(meta),
+        raw_md=raw_md,
+        raw_mode=raw_mode,
+        raw_source=raw_source,
     )
 
 
@@ -168,8 +201,30 @@ def _status_from_meta(meta: dict) -> str:
     return raw if raw in _VALID_STATUSES else "active"
 
 
+#: SKILL.md 默认权限位（0o644）；Windows 侧无 POSIX 语义时按此值回填，**不得**因此拒绝加载
+DEFAULT_RAW_MODE = 0o644
+#: 合法 raw_source 取值（回填期留痕；不参与运行时判定）
+RAW_SOURCES: tuple[str, ...] = ("file", "reconstructed", "drift")
+
+
+def file_mode(path: Path | str, default: int = DEFAULT_RAW_MODE) -> int:
+    """取文件 POSIX 权限位（``& 0o777``）；stat 失败/Windows 语义缺失时回默认。
+
+    权限位**只**承载 rwx 三位组，不记 owner/group——跨平台分发时 tar 保留原值，
+    Windows 侧适配器忽略它（缺权限位绝不构成加载失败的理由）。
+    """
+    try:
+        return int(Path(path).stat().st_mode) & 0o777 or default
+    except OSError:
+        return default
+
+
 def collect_from_dir(root: str | Path) -> list[SkillRecord]:
-    """扫描目录树：<root>/<name>/SKILL.md（两级分类目录也支持，取末段为名）。"""
+    """扫描目录树：<root>/<name>/SKILL.md（两级分类目录也支持，取末段为名）。
+
+    2.1 起每条记录携带 ``raw_md``（SKILL.md **完整原字节**）与 ``raw_mode``——
+    写路径据此直写 ``skills.raw_md``（单一真相），正文 ``content`` 由它投影得到。
+    """
     rootp = Path(root)
     out: list[SkillRecord] = []
     if not rootp.is_dir():
@@ -178,11 +233,16 @@ def collect_from_dir(root: str | Path) -> list[SkillRecord]:
         rel = f.relative_to(rootp)
         name = validate_name(rel.parent.name)
         try:
-            text = f.read_text(encoding="utf-8")
+            raw = f.read_bytes()
         except OSError:
             continue
+        # 非法编码不让整棵树扫描失败：原字节仍是真相，解析侧以替换符降级
+        text = raw.decode("utf-8", errors="replace")
         parsed = parse_skill_md(text)
-        rec = _record_from_meta(name, parsed["meta"], parsed["body"], "git", str(f))
+        rec = _record_from_meta(
+            name, parsed["meta"], parsed["body"], "git", str(f),
+            raw_md=raw, raw_mode=file_mode(f),
+        )
         if "skill" not in rec.tags:
             rec.tags.insert(0, "skill")
         out.append(rec)

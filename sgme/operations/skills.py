@@ -63,6 +63,32 @@ logger = logging.getLogger("sgme.operations.skills")
 W_BM25 = 0.6
 W_VEC = 0.4
 
+#: B0（2.1）原始字节指纹不一致的**拒绝服务**错误码。
+#: 口径：``raw_sha256`` 对 ``raw_md`` 重算不符，或 ``content`` 与 raw_md 的正文投影
+#: 不一致 → 拒绝返回正文（不是「标 drift 继续跑」）。入口层映射见 server/app.py。
+ERR_SKILL_RAW_DRIFT = "ERR_SKILL_RAW_DRIFT"
+
+
+class SkillRawDriftError(Exception):
+    """raw 指纹与派生缓存不一致（operations 层抛出，公开操作翻成 ERR_SKILL_RAW_DRIFT）。"""
+
+    error_code: str = ERR_SKILL_RAW_DRIFT
+
+    def __init__(self, name: str, reason: str):
+        super().__init__(f"技能原始字节校验失败: {name}——{reason}")
+        self.name = name
+        self.reason = reason
+
+
+def raw_drift_result(err: SkillRawDriftError) -> OperationResult:
+    """漂移拒绝的统一响应形态（前端/agent 可直接按 error_code 分支）。"""
+    return OperationResult.fail(
+        ERR_SKILL_RAW_DRIFT,
+        f"技能「{err.name}」原始字节与派生缓存指纹不一致，拒绝返回正文——{err.reason}；"
+        "请先跑 `python scripts/skills_backfill_raw_md.py`（默认 dry-run）复核该技能",
+        details={"skill": err.name, "reason": err.reason},
+    )
+
 
 def _norm_name(s: str) -> str:
     """技能名/查询归一：小写，空白与下划线折成中划线（adapter-workbuddy 可被精确命中）。"""
@@ -111,6 +137,8 @@ def _record_from_db(
       保证 sha 与返回的 content 恒一致（DB 列由同一正文算出，正常同步下相等）；
     - ``uses`` / ``use_strengths`` 来自 ``skill_uses`` 出边（扫盘路径解析
       frontmatter 得到）；附属表缺失时降级为空清单，不让它把整条记录判死。
+    - B0（2.1）：随记录带出 ``raw_md`` / ``raw_mode`` / ``raw_source``，让
+      materialize / package 的字节来源**库优先**（不再依赖文件树）。
 
     任何「组不出可信记录」的情形一律返回 ``None``，由调用方回退扫盘
     （冷启动空库、老库无表、API 写盘后未重建索引都靠这条兜底）：
@@ -118,13 +146,17 @@ def _record_from_db(
     - 行不存在；
     - 正文缺失（非 str 或 strip 后为空）—— 空正文技能视为脏行；
     - 生命周期为 tombstone（已改名/废弃，不该再被按名读到）。
+
+    Raises:
+        SkillRawDriftError: 行内 ``raw_sha256`` / ``content`` 与 ``raw_md`` 不符
+            （B0：**拒绝服务**，绝不返回可疑正文；调用方翻成 ERR_SKILL_RAW_DRIFT）。
     """
     if skills_conn is None:
         return None
     try:
         from sgme.data import skills_dao
 
-        row = skills_dao.get_skill(skills_conn, name)
+        row = skills_dao.get_skill_row(skills_conn, name)
     except Exception as e:  # 容错隔离：库读失败 → 回退扫盘（老库无表也走这条）
         logger.info("技能库读取失败，回退扫盘: name=%s err=%s", name, e)
         return None
@@ -132,6 +164,16 @@ def _record_from_db(
         return None
     if str(row.get("status") or "active") == "tombstone":
         return None
+    # B0：两指纹校验（不通过即拒绝服务，不"标 drift 继续跑"）
+    try:
+        from sgme.data import skills_dao as _dao
+
+        drift = _dao.raw_drift_reason_of(row)
+    except Exception as e:  # 校验本身异常不该把读侧判死（按未漂移处理并告警）
+        logger.warning("技能 raw 指纹校验异常（按未漂移处理）: name=%s err=%s", name, e)
+        drift = None
+    if drift:
+        raise SkillRawDriftError(str(row["name"]), drift)
     content = row.get("content")
     if not isinstance(content, str) or not content.strip():
         return None  # 正文缺失 = 脏行；宁可回退扫盘取真身
@@ -160,6 +202,9 @@ def _record_from_db(
     # 保证 digest/get 的 sha 与 content 恒一致（DB 列的 sha 由同一正文算出，
     # 正常同步下两者相等；手改过的脏行也不会让 sha 与正文对不上）。
     sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    raw_md = row.get("raw_md") or b""
+    if isinstance(raw_md, str):
+        raw_md = raw_md.encode("utf-8")
     return SkillRecord(
         name=str(row["name"]),
         description=str(row.get("description") or ""),
@@ -173,6 +218,9 @@ def _record_from_db(
         sha256=sha256,
         source=str(row.get("source") or "git"),
         origin_path=str(row.get("origin_path") or ""),
+        raw_md=bytes(raw_md),
+        raw_mode=int(row.get("raw_mode") or 0o644) & 0o777,
+        raw_source=str(row.get("raw_source") or ""),
     )
 
 
@@ -358,6 +406,10 @@ def list_skills(
     T-112 双写过渡：``skills_conn`` 非 None 时走库（支持 category 过滤的
     结构化查询、无需每次全量扫描目录），异常时回退内存索引路径。
 
+    B0（2.1）热名单优先：``cfg['skills']['hot_names']`` 非空时，``offset == 0``
+    的首屏先按名单顺序输出这批技能，再按名补足到 budget；配置为空 →
+    与旧行为逐条一致（零回归）。``offset > 0`` 走纯字典序分页。
+
     Raises:
         InvalidArgs: skills.enabled=false（模块禁用不该走到读侧端点）。
     """
@@ -375,6 +427,8 @@ def list_skills(
             items = skills_dao.list_skills(
                 skills_conn, offset=offset, limit=effective_limit,
                 include_deprecated=False,
+                # B0：热名单只影响首屏（offset==0），分页语义不受它干扰
+                hot_first=list(sc.hot_names),
             )
             total = skills_dao.count_skills(skills_conn, include_deprecated=False)
             return OperationResult.succeed(
@@ -417,8 +471,16 @@ def skill_digest(
 
     ``skills_conn`` 非 None 时**库优先**（与 list/search 同源）；未命中/传 None
     回退扫盘（向后兼容，冷启动路径不变）。
+
+    Raises:
+        InvalidArgs: 名字非法。
+    Returns:
+        raw 指纹与派生缓存不一致时返回 ``ERR_SKILL_RAW_DRIFT`` 失败（拒绝服务）。
     """
-    rec = _resolve_record_with_builtin(cfg, wiki_conn, name, skills_conn)
+    try:
+        rec = _resolve_record_with_builtin(cfg, wiki_conn, name, skills_conn)
+    except SkillRawDriftError as err:  # B0：指纹不一致 → 拒绝服务
+        return raw_drift_result(err)
     if rec is None:
         return not_found(name)
     return OperationResult.succeed(
@@ -450,8 +512,16 @@ def skill_get(
 
     ``skills_conn`` 非 None 时**库优先**（正文与检索/包同源）；未命中/传 None
     回退扫盘（向后兼容）。
+
+    Returns:
+        raw 指纹与派生缓存不一致时返回 ``ERR_SKILL_RAW_DRIFT`` 失败（拒绝服务，
+        **不**返回可疑正文）；这也是与「扫盘回退取真身」的分界——那适用于脏行，
+        不适用于「字节被改写」。
     """
-    rec = _resolve_record_with_builtin(cfg, wiki_conn, name, skills_conn)
+    try:
+        rec = _resolve_record_with_builtin(cfg, wiki_conn, name, skills_conn)
+    except SkillRawDriftError as err:  # B0：指纹不一致 → 拒绝服务
+        return raw_drift_result(err)
     if rec is None:
         return not_found(name)
     content = rec.content
@@ -571,6 +641,149 @@ def _copy_skill_companions(src_dir: Path, target_dir: Path) -> list[str]:
     return sorted(tops)
 
 
+# ---------- B0（2.1）：SKILL.md 字节来源与包成员装载（材料化 / 组包共用） ----------
+
+#: SKILL.md 默认权限位（0o644）；落盘 chmod 与 tar 成员 mode 都取它做兜底
+DEFAULT_RAW_MODE = 0o644
+#: 可信原始字节的 raw_source 取值——只有「真原字节」才允许优先于文件/正文
+_TRUSTED_RAW_SOURCES = frozenset({"file", "drift"})
+
+
+def _skill_md_source(rec: SkillRecord) -> tuple[bytes, int, Path | None]:
+    """技能 SKILL.md 的**字节来源**（材料化与组包共用，顺序钉死）：
+
+    1. ``raw_md``（库里存的 SKILL.md 完整原字节，``raw_source ∈ {file, drift}``）
+       —— 单一真相，**不依赖文件树**；同名文件仍在且字节一致时顺带标注
+       ``source_path``（包通道流式组包可少驻留一份内存）；
+    2. ``origin_path`` 原文件字节（迁移期兜底：老行 raw_md 还是 NULL 时用）；
+    3. ``content`` 正文编码（最后兜底：源文件缺失 / wiki 源 / 内置协议技能）。
+
+    ⚠️ 刻意**不**用 ``raw_source='reconstructed'`` 的 raw_md 做字节源：那是「由列重建」
+    的派生渲染（frontmatter 键序、空行都可能与原文不同），拿它落盘/组包会让
+    「库内正文 → 落盘字节」凭空变形；此时正文本身就是等价真身。
+
+    Returns:
+        ``(字节, 权限位 & 0o777, 盘上源路径或 None)``
+    """
+    mode = int(getattr(rec, "raw_mode", 0) or 0) & 0o777 or DEFAULT_RAW_MODE
+    raw = getattr(rec, "raw_md", b"") or b""
+    source = str(getattr(rec, "raw_source", "") or "")
+    origin = str(getattr(rec, "origin_path", "") or "")
+    origin_path = Path(origin) if origin else None
+    origin_bytes: bytes | None = None
+    if origin_path is not None:
+        try:
+            if origin_path.is_file():
+                origin_bytes = origin_path.read_bytes()
+        except OSError as e:
+            logger.warning("skill raw: origin_path 不可读已跳过 %s: %s", origin, e)
+    if raw and source in _TRUSTED_RAW_SOURCES:
+        same_as_disk = origin_bytes is not None and origin_bytes == raw
+        return bytes(raw), mode, (origin_path if same_as_disk else None)
+    if origin_bytes is not None:
+        return origin_bytes, mode, origin_path
+    return (rec.content or "").encode("utf-8"), mode, None
+
+
+def _package_member_sources(
+    rec: SkillRecord, skills_conn: sqlite3.Connection | None
+) -> list[dict[str, Any]]:
+    """附属文件成员（**不含** SKILL.md）：库内 ``skill_files`` 优先，缺行回退扫盘。
+
+    返回 ``[{path, data|None, mode, source_path|None}]``：
+    - 库内有行 → ``data`` 就地为字节（组包/落盘都不再碰文件树）；
+    - 库内无行（迁移期 / 非库路径调用）→ 走 ``iter_package_files`` 扫盘，
+      ``data=None`` + ``source_path``（保持 T-281「盘上成员只留路径」的流式口径）。
+
+    ``SKILL.md`` 一律剔除：它的字节由 :func:`_skill_md_source` 负责，避免附属表里
+    偶发的同名行覆盖真正文。
+    """
+    out: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    if skills_conn is not None:
+        try:
+            from sgme.data import skill_package_dao
+
+            rows = skill_package_dao.iter_files(skills_conn, rec.name)
+        except Exception as e:  # 老库无 skill_files 表 → 回退扫盘（不判死读路径）
+            logger.info("技能附属文件读取失败（回退扫盘）: name=%s err=%s", rec.name, e)
+            rows = []
+    for row in rows:
+        rel = str(row.get("path") or "")
+        if not rel or rel == "SKILL.md":
+            continue
+        data = row.get("content")
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        out.append(
+            {
+                "path": rel,
+                "data": bytes(data or b""),
+                "mode": int(row.get("mode") or 0) & 0o777 or DEFAULT_RAW_MODE,
+                "source_path": None,
+            }
+        )
+    if out:
+        return out
+    src_dir = _record_src_dir(rec)
+    if src_dir is None:
+        return out
+    for rel, path in iter_package_files(src_dir):
+        if rel == "SKILL.md":
+            continue
+        try:
+            mode = path.stat().st_mode & 0o777 or DEFAULT_RAW_MODE
+        except OSError as e:
+            logger.warning("skill package: 成员属性不可读已跳过 %s: %s", rel, e)
+            continue
+        out.append({"path": rel, "data": None, "mode": mode, "source_path": path})
+    return out
+
+
+def _record_src_dir(rec: SkillRecord) -> Path | None:
+    """记录对应的技能**目录**（origin_path 的父目录）；文件不在或无 origin 返回 None。"""
+    origin = str(getattr(rec, "origin_path", "") or "")
+    if not origin:
+        return None
+    p = Path(origin)
+    try:
+        return p.parent if p.is_file() else None
+    except OSError:
+        return None
+
+
+def _write_companions(
+    rec: SkillRecord,
+    skills_conn: sqlite3.Connection | None,
+    target_dir: Path,
+) -> list[str]:
+    """把附属文件按 ``mode`` 落盘（库优先、盘回退），返回顶层条目名清单。
+
+    返回形状与 :func:`_copy_skill_companions` 一致（目录带 ``/``、按名排序），
+    materialize 的 ``companions`` 字段契约不变。
+    """
+    tops: set[str] = set()
+    for member in _package_member_sources(rec, skills_conn):
+        rel = member["path"]
+        head, _, tail = rel.partition("/")
+        dest = target_dir / rel
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = member["data"]
+            if data is None and member["source_path"] is not None:
+                data = Path(member["source_path"]).read_bytes()
+            dest.write_bytes(bytes(data or b""))
+            try:
+                os.chmod(dest, int(member["mode"]) & 0o777 or DEFAULT_RAW_MODE)
+            except OSError as e:  # Windows 语义缺失不得让落盘失败
+                logger.info("附属文件 chmod 跳过 %s: %s", rel, e)
+        except OSError as e:
+            logger.warning("skill materialize companion skip %s: %s", rel, e)
+            continue
+        tops.add(f"{head}/" if tail else head)
+    return sorted(tops)
+
+
 # ---------- T-232：跨机物化语义（服务端落盘侧判别） ----------
 
 # Windows 盘符形态：单字母 + 冒号 + 斜杠（X:/ 或 X:\）或裸盘符（X:），大小写不敏感
@@ -602,17 +815,17 @@ def materialize(
     allowed_roots: list[str] | tuple[str, ...] | None = None,
     skills_conn: sqlite3.Connection | None = None,
 ) -> OperationResult:
-    """L3 物化：SKILL.md **原文件字节**写盘 dest_dir/<name>/SKILL.md（不走 LLM 转写）。
+    """L3 物化：SKILL.md 原字节写盘 dest_dir/<name>/SKILL.md（不走 LLM 转写）。
 
     - ``skills_conn`` 非 None 时**记录解析库优先**（技能身份/元数据与检索同源），
-      未命中/传 None 回退扫盘；但 **SKILL.md 字节仍优先读 origin_path 原文件**——
-      库里 ``content`` 只存正文（frontmatter 拆成列），按正文写盘会丢 frontmatter、
-      破坏 L3 字节保真铁律；源文件缺失时才回退库内正文（单文件包口径）；
-    - git 源技能直接读 origin_path 字节流（真源字节保真）；
-      wiki 源技能用索引内容（wiki_pages 本身存全文，等价保真）；
-    - **A2 分发（2026-09-28）**：git 源技能目录下的随附文件一并落盘
-      （scripts/ references/ assets/ package/ locales/ install.py README.md 等），
-      使适配器包 materialize 后可直接安装；junk（__pycache__/.env/tests 等）跳过；
+      未命中/传 None 回退扫盘；
+    - **B0（2.1）字节来源顺序（库优先，不再依赖文件树）**：
+      ``raw_md``（库内 SKILL.md 完整原字节）→ ``origin_path``（迁移期兜底）→
+      ``content``（最后兜底）。落盘后按 ``raw_mode``（缺省 0o644）``chmod``——
+      权限位只取 ``& 0o777``，Windows 侧缺失不构成失败；
+    - **A2 分发（2026-09-28）**：附属文件一并落盘，**库内 ``skill_files`` 优先**
+      （逐个按 ``mode`` 落盘，缺省 0o644），库内无行时回退技能目录拷贝；
+      junk（__pycache__/.env/tests 等）跳过；
     - **跨机语义（T-232）**：落盘发生在**服务端文件系统**——dest_dir 与返回 path
       均为服务端视角，产物不会出现在调用方机器上（成功响应记 ``landing_side="server"``）；
       非 Windows 服务端收到 Windows 盘符 dest_dir → InvalidArgs（400 / MCP error），
@@ -621,6 +834,10 @@ def materialize(
       或 ``skill_get`` 取技能正文在本地自行写盘；
     - 成功记遥测日志一条（name/sha/ts），供使用统计与排障；
     - dest_dir 必填且非空（InvalidArgs）。
+
+    Raises:
+        InvalidArgs: dest_dir 缺失 / 跨机盘符路径 / 不在 allowed_roots 白名单。
+        返回 ``ERR_SKILL_RAW_DRIFT`` 失败：raw 指纹与派生缓存不一致（拒绝服务）。
     """
     import hashlib
 
@@ -650,28 +867,26 @@ def materialize(
                 "dest_dir 不在允许落盘的白名单内（allowed_roots 由调用方声明；"
                 "Hermes 适配器固定为 $HERMES_HOME/plugin-data/sgme/skills/）"
             )
-    rec = _resolve_record(cfg, wiki_conn, name, skills_conn)
+    try:
+        rec = _resolve_record(cfg, wiki_conn, name, skills_conn)
+    except SkillRawDriftError as err:  # B0：指纹不一致 → 拒绝服务
+        return raw_drift_result(err)
     if rec is None:
         return not_found(name)
 
-    data_bytes: bytes | None = None
-    src_dir: Path | None = None
-    if rec.source == "git" and rec.origin_path:
-        p = Path(rec.origin_path)
-        if p.is_file():
-            data_bytes = p.read_bytes()
-            src_dir = p.parent
-    if data_bytes is None:
-        # wiki 源（或缺文件兜底）：索引内容即全文（wiki_pages 存的是原文）
-        data_bytes = rec.content.encode("utf-8")
+    data_bytes, raw_mode, _src = _skill_md_source(rec)
 
     sha256 = hashlib.sha256(data_bytes).hexdigest()
     target_dir = Path(dest_dir.strip()) / rec.name
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / "SKILL.md"
     target.write_bytes(data_bytes)
+    try:
+        os.chmod(target, int(raw_mode) & 0o777 or DEFAULT_RAW_MODE)
+    except OSError as e:  # 权限位不可设（Windows/特殊挂载）不得让物化失败
+        logger.info("skill materialize chmod 跳过 %s: %s", target, e)
 
-    companion = _copy_skill_companions(src_dir, target_dir) if src_dir else []
+    companion = _write_companions(rec, skills_conn, target_dir)
 
     # 遥测：一条 info（使用统计的原始素材，M3 写侧消费）
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -682,6 +897,8 @@ def materialize(
         "path": str(target),
         "sha256": sha256,
         "companions": companion,
+        # B0：落盘时复原的权限位（POSIX；Windows 侧忽略）
+        "mode": int(raw_mode) & 0o777 or DEFAULT_RAW_MODE,
         # T-232：落盘侧标注——产物在服务端文件系统（跨机调用方本机拿不到）
         "landing_side": "server",
     })
@@ -717,56 +934,59 @@ def _package_quota(cfg: dict | None) -> dict[str, int]:
     }
 
 
-def _package_members(rec: SkillRecord) -> list[dict[str, Any]]:
+def _package_members(
+    rec: SkillRecord, skills_conn: sqlite3.Connection | None = None
+) -> list[dict[str, Any]]:
     """装载技能的**包成员**（与 materialize 单一真相：同源、同过滤、同回退口径）。
 
-    - git 源且 SKILL.md 文件在 → SKILL.md 原文件字节 + ``iter_package_files`` 随附文件
-      （junk 任意深度排除、链接排除）；
-    - 其余（wiki 源 / 源文件缺失 / 内置协议技能）→ 对齐 materialize 回退口径：索引记录
-      正文即 SKILL.md，产出**单文件包**；
-    - 逐成员算 sha256（canonical manifest 原料）；期间字节不常驻（盘上成员只留路径，
-      由入口层组包时再读）。
+    - ``SKILL.md`` 字节走 :func:`_skill_md_source`：**库内 ``raw_md`` 优先** →
+      ``origin_path``（迁移期兜底）→ 正文（最后兜底）；
+    - 附属文件走 :func:`_package_member_sources`：**库内 ``skill_files`` 优先**
+      （含 ``mode``，不再 ``path.stat()``）→ 库内无行时回退 ``iter_package_files``
+      扫盘（junk 任意深度排除、链接排除）；
+    - 成员列表**按 path 字节序排序**（与 ``_canonical_manifest`` 同口径）——归档
+      成员序 == 清单行序，跨机校验不再因遍历序误报；
+    - 逐成员算 sha256（canonical manifest 原料）；盘上成员字节不常驻（只留
+      ``source_path``，由入口层组包时再读），库内成员字节就地携带（可复现组包）。
 
     Returns:
         ``[{"path", "sha256", "size", "mode", "source_path": Path|None, "data": bytes|None}]``
-        —— ``data`` 仅回退/内置（以及 git 源 SKILL.md）有值。
+        —— ``data`` 在库内成员/SKILL.md/回退单文件包时有值；盘上附属成员为 None。
     """
     import hashlib
 
-    def _entry(rel: str, data: bytes, mode: int, source_path: Path | None = None) -> dict[str, Any]:
+    def _entry(
+        rel: str, data: bytes, mode: int, source_path: Path | None = None
+    ) -> dict[str, Any]:
         return {
             "path": rel,
             "sha256": hashlib.sha256(data).hexdigest(),
             "size": len(data),
-            "mode": mode,
+            "mode": int(mode) & 0o777 or DEFAULT_RAW_MODE,
             "source_path": source_path,
             "data": data,
         }
 
-    src_dir: Path | None = None
-    data_bytes: bytes | None = None
-    skill_md_path: Path | None = None
-    if rec.source == "git" and rec.origin_path:
-        p = Path(rec.origin_path)
-        if p.is_file():
-            data_bytes = p.read_bytes()
-            src_dir = p.parent
-            skill_md_path = p
-    if data_bytes is None:
-        # 对齐 materialize：索引内容即全文（wiki 源 / 源文件缺失 / 内置技能）→ 单文件包
-        return [_entry("SKILL.md", rec.content.encode("utf-8"), 0o644)]
-
-    members = [_entry("SKILL.md", data_bytes, 0o644, skill_md_path)]
-    for rel, path in iter_package_files(src_dir):
-        if rel == "SKILL.md":
+    skill_bytes, skill_mode, skill_src = _skill_md_source(rec)
+    members: list[dict[str, Any]] = [_entry("SKILL.md", skill_bytes, skill_mode, skill_src)]
+    for member in _package_member_sources(rec, skills_conn):
+        rel = member["path"]
+        if rel == "SKILL.md":  # 防御：附属表里的同名行不得覆盖真正文
             continue
-        try:
-            body = path.read_bytes()
-            mode = path.stat().st_mode & 0o777
-        except OSError as e:
-            logger.warning("skill package: 成员不可读已跳过 %s: %s", rel, e)
+        data = member["data"]
+        if data is None:
+            src = member["source_path"]
+            try:
+                data = Path(src).read_bytes() if src is not None else b""
+            except OSError as e:
+                logger.warning("skill package: 成员不可读已跳过 %s: %s", rel, e)
+                continue
+            members.append(
+                {**_entry(rel, data, member["mode"], Path(src) if src else None), "data": None}
+            )
             continue
-        members.append({**_entry(rel, body, mode or 0o644, path), "data": None})
+        members.append(_entry(rel, bytes(data), member["mode"]))
+    members.sort(key=lambda m: str(m["path"]).encode("utf-8"))
     return members
 
 
@@ -792,25 +1012,31 @@ def package_skill(
     """跨机**完整包**（T-281）：枚举包文件集 → 逐文件 sha256 → canonical manifest。
 
     - ``skills_conn`` 非 None 时**记录解析库优先**（未命中/传 None 回退扫盘）；
-    - 文件集与 materialize **同源同过滤**（``iter_package_files``）：git 源技能 =
-      SKILL.md + 随附文件（scripts/ install.py locales/ package/ 等）；wiki 源 / 源文件
-      缺失 / 内置《技能检索协议》→ 回退索引正文的**单文件包**（合法）；
-    - **SKILL.md 成员字节仍优先取 origin_path 原文件**（库里 ``content`` 只存正文，
-      按正文重建会丢 frontmatter）；源文件缺失才回退库内正文——与 materialize 同口径；
+    - **B0（2.1）成员来源全部库优先**：``SKILL.md`` 取库内 ``raw_md``（迁移期回退
+      ``origin_path``，最后回退正文），附属文件取 ``skill_files``（含 ``mode``）；
+      库内无行时才回退扫盘 —— 删不删 ``/app/cache/skills`` 都能组包；
+    - 成员列表按 path **字节序**排序（== MANIFEST 行序），同一技能两次组包字节一致；
     - 聚合哈希 = canonical manifest 文本（UTF-8）的 sha256；文件数 = 清单行数
       （= ``<name>/`` 下文件数，不含 MANIFEST 自身）；
     - 容量：``skills.package_quota.*`` 单文件 / 整包 / 文件数三维（**独立于**写侧
       asset_quota，勿沿用写侧同值）；超限 → InvalidArgs（入口层 400）+ WARNING；
     - 返回 data 供入口层组包（``members`` 带 source_path/data，**先枚举算哈希再开流**）：
       ``{name, sha256, count, bytes, manifest, members}``。
+
+    Raises:
+        InvalidArgs: 配额超限。
+        返回 ``ERR_SKILL_RAW_DRIFT`` 失败：raw 指纹与派生缓存不一致（拒绝服务）。
     """
     import hashlib
 
-    rec = _resolve_record_with_builtin(cfg, wiki_conn, name, skills_conn)
+    try:
+        rec = _resolve_record_with_builtin(cfg, wiki_conn, name, skills_conn)
+    except SkillRawDriftError as err:  # B0：指纹不一致 → 拒绝服务
+        return raw_drift_result(err)
     if rec is None:
         return not_found(name)
 
-    members = _package_members(rec)
+    members = _package_members(rec, skills_conn)
     quota = _package_quota(cfg)
     total = sum(int(m["size"]) for m in members)
     if quota["max_files"] and len(members) > quota["max_files"]:
@@ -879,20 +1105,30 @@ def read_skill_file(
     *,
     name: str,
     relpath: str,
+    skills_conn: sqlite3.Connection | None = None,
 ) -> OperationResult:
     """跨机**单文件读**（T-281）：返回包成员的**原始字节** + sha256（字节保真，不走转写）。
 
     - 校验 = 归一内核（``_normalize_member_relpath``）+ **成员命中制**：relpath 必须命中
       包文件集——junk（__pycache__/.env/…）、符号链接、不存在的成员一律 NOT_FOUND（404）；
       形态非法（绝对 / 盘符 / ``..``）→ InvalidArgs（400）；
-    - git 源成员读原文件字节；回退单文件包（wiki 源 / 源缺失 / 内置协议）读索引正文；
+    - ``skills_conn`` 非 None 时**记录库优先**（与 get/package 同源，B0 起成员字节也从库取）；
+      不传（旧签名）→ 扫盘路径不变；
     - 状态码语义（入口层）：技能不存在 404 / 成员不存在 404 / 形态非法 400；
     - 本操作**不套整包配额**（单文件读是精确取用面，配额在 ``package_skill`` 把关）。
+
+    Returns:
+        raw 指纹与派生缓存不一致时返回 ``ERR_SKILL_RAW_DRIFT`` 失败（拒绝服务）。
     """
     import hashlib
 
-    records = _load_records(cfg, wiki_conn)
-    rec = _find_record_with_builtin(records, name)
+    try:
+        if skills_conn is not None:
+            rec = _resolve_record_with_builtin(cfg, wiki_conn, name, skills_conn)
+        else:
+            rec = _find_record_with_builtin(_load_records(cfg, wiki_conn), name)
+    except SkillRawDriftError as err:  # B0：指纹不一致 → 拒绝服务
+        return raw_drift_result(err)
     if rec is None:
         return not_found(name)
     try:
@@ -900,7 +1136,7 @@ def read_skill_file(
     except ValueError as e:
         raise InvalidArgs(str(e)) from e
 
-    hit = next((m for m in _package_members(rec) if m["path"] == rel), None)
+    hit = next((m for m in _package_members(rec, skills_conn) if m["path"] == rel), None)
     if hit is None:
         return OperationResult.fail(
             ERR_NOT_FOUND,
@@ -1073,6 +1309,9 @@ def _record_to_dict(rec: SkillRecord | dict) -> dict:
 
     同时兼容 dataclass 与 dict：同步源既可能来自 indexer 的 SkillRecord，
     也可能来自测试/离线脚本构造的普通字典。
+    B0（2.1）：带货 ``raw_md`` / ``raw_mode`` / ``raw_source``——DAO 是唯一写入方，
+    只写 raw_md（content 由它投影）；记录没带原字节时 DAO 按正文重建并标
+    ``reconstructed``。
     """
     if isinstance(rec, dict):
         get = lambda k, d="": rec.get(k, d)  # noqa: E731
@@ -1097,6 +1336,10 @@ def _record_to_dict(rec: SkillRecord | dict) -> dict:
         "content": get("content") or "",
         "uses": list(get("uses", []) or []),
         "uses_strength": dict(use_strengths or {}),
+        # B0：raw 单一真相随写（缺原字节时 DAO 走重建路径）
+        "raw_md": get("raw_md", b"") or b"",
+        "raw_mode": get("raw_mode", 0o644) or 0o644,
+        "raw_source": get("raw_source", "") or "",
     }
 
 
@@ -1494,6 +1737,9 @@ def search_skills_db(
         # 与 FTS 路同口径排除；skill_get 仍可按名取全文，不影响恢复与追溯。
         if str((row or {}).get("status") or "active") != "active":
             continue
+        # B0：raw 指纹不一致的技能不进召回（拒绝服务口径落到检索层 = 不推荐）
+        if _raw_drifted(skills_conn, name):
+            continue
         out.append(
             {
                 "name": name,
@@ -1505,3 +1751,24 @@ def search_skills_db(
             }
         )
     return out
+
+
+def _raw_drifted(skills_conn: sqlite3.Connection | None, name: str) -> bool:
+    """检索层漂移过滤（B0）：raw 指纹不符 → 该技能本轮不给召回。
+
+    与 ``skill_get``/``package`` 的「拒绝服务」同源：命中一个字节被改写的技能，
+    召回结果本身就是错的。判定异常按未漂移处理（检索不该因校验炸掉）。
+    """
+    if skills_conn is None:
+        return False
+    try:
+        from sgme.data import skills_dao
+
+        reason = skills_dao.verify_raw(skills_conn, name)
+    except Exception as e:
+        logger.info("技能 raw 校验失败（检索按未漂移处理）: name=%s err=%s", name, e)
+        return False
+    if reason:
+        logger.warning("技能 raw 指纹不一致，跳过召回: name=%s reason=%s", name, reason)
+        return True
+    return False
