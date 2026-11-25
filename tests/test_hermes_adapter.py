@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -790,7 +791,11 @@ def test_skill_materialize_fixed_root_and_rejects_dest_dir(monkeypatch):
     p2, fake2 = _tool_provider(_RecordingResponse(200, {"path": "/srv/plugin-data/sgme/skills/demo-skill/SKILL.md", "sha256": "ab" * 32}))
     out = json.loads(p2.handle_tool_call("sgme_skill_materialize", {"name": "demo-skill"}))
     expected_root = str(Path("/tmp/fake-hermes-home/plugin-data/sgme/skills").resolve())
-    assert fake2.calls[0]["json"] == {"dest_dir": expected_root, "allowed_roots": [expected_root]}
+    # Windows 上盘符大小写不稳定（`D:\` vs `d:\`，取决于 CWD 解析路径）——
+    # 语义等价，按 normcase 归一后比较，避免环境抖动假红。
+    sent = fake2.calls[0]["json"]
+    assert os.path.normcase(sent["dest_dir"]) == os.path.normcase(expected_root)
+    assert [os.path.normcase(p) for p in sent["allowed_roots"]] == [os.path.normcase(expected_root)]
     assert out["path"].endswith("SKILL.md") and len(out["sha256"]) == 64
 
 

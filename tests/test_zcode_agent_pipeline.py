@@ -94,7 +94,14 @@ def test_import_persists_memories_and_advances_cursor(home):
 
 
 def test_empty_after_prune_is_skipped_and_refined(home):
-    """纯 tool 消息（剪枝后无正文）：不产任务，import 直接标 refined。"""
+    """纯 tool 消息：import 后照常标 refined。
+
+    2.1 WP2 剪枝变更：``tool_output=drop`` 不再整段抹掉 tool 输出——
+    有 tool_name 时保留工具名 + 内容头 ``tool_keep_chars=300``（sgme/engine/prune.py
+    DEFAULT_PRUNE_CFG）。因此纯 tool 文件剪枝后仍有正文 → stage 产 1 个任务、
+    empty_files 不再收录该文件（旧行为「纯 tool=空」已随 2.1 失效）。
+    本用例保留为回归锁：链路跑通 + import 标 refined。
+    """
     from sgme.data import db as db_mod, session_dao
     from sgme.raw import store as raw_store
     from scripts import zcode_import, zcode_stage
@@ -120,13 +127,22 @@ def test_empty_after_prune_is_skipped_and_refined(home):
     staging = home / "staging"
     zcode_stage.main(["--home", str(home), "--out", str(staging)])
     manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["total_tasks"] == 0
-    assert manifest["empty_files"] == [fid]
+    # 2.1：tool 输出保头 300 → 纯 tool 文件有正文，产 1 个任务且不算空文件
+    assert manifest["total_tasks"] == 1
+    assert manifest["empty_files"] == []
+
+    # agent 推理结果：tool-only 内容零记忆（空数组合法），import 照常标 refined
+    task = manifest["tasks"][0]
+    out = staging / task["out_path"]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("[]", encoding="utf-8")
 
     rc = zcode_import.main(["--home", str(home), "--staging", str(staging)])
     assert rc == 0
     import sqlite3
 
+    m = sqlite3.connect(str(home / "data" / "memory.db"))
+    assert m.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
     s = sqlite3.connect(str(home / "data" / "session.db"))
     status = s.execute("SELECT status FROM raw_files WHERE file_id=?", (fid,)).fetchone()[0]
     assert status == "refined"

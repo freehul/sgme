@@ -440,18 +440,28 @@ def test_memories_sort_and_order(client, seeded):
 
 
 def test_memories_since_until_apply_to_sort_field(client, seeded):
-    """since/until 作用于 sort 指定的字段，而非固定 updated_at（契约 §5.3.2）。"""
+    """since/until 作用于 sort 指定的字段，而非固定 updated_at（契约 §5.3.2）。
+
+    2.1「不写回锁」（WP2）后 occurred_at 不再兜底写库时间：种子里未显式给
+    occurred_at 的行（rejected/expired/archived/ttl_stale）现在落 NULL——
+    SQL `occurred_at >= since` 对 NULL 恒假（since/until 过滤天然排除 NULL 行），
+    断言与期望计数都需跳过 None。
+    """
     all_items = client.get(
         "/v1/admin/memories?sort=occurred_at&order=asc", headers=ADMIN
     ).json()["items"]
     assert len(all_items) >= 3
-    boundary = all_items[2]["occurred_at"]
+    dated = [i["occurred_at"] for i in all_items if i["occurred_at"] is not None]
+    assert len(dated) >= 3, "有 occurred_at 的种子不足 3 条"
+    boundary = dated[2]
 
     filtered = client.get(
         f"/v1/admin/memories?sort=occurred_at&order=asc&since={boundary}", headers=ADMIN
     ).json()
     assert all(i["occurred_at"] >= boundary for i in filtered["items"])
-    assert filtered["total"] == len([i for i in all_items if i["occurred_at"] >= boundary])
+    assert filtered["total"] == len(
+        [i for i in all_items
+         if i["occurred_at"] is not None and i["occurred_at"] >= boundary])
 
     until = client.get(
         f"/v1/admin/memories?sort=occurred_at&order=asc&until={boundary}", headers=ADMIN
