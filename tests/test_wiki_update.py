@@ -96,7 +96,9 @@ def test_update_page_not_found(conn):
 
 def test_patch_append_and_noop(client):
     r = client.post("/v1/wiki/pages", json={"title": "手册", "content": "正文",
-                                            "tags": ["skill", "sgme"]}, headers=AGENT)
+                                            "tags": ["skill", "sgme"],
+                                            "origin": {"session_ids": ["sess_test"]}},
+                    headers=AGENT)
     page_id = r.json()["page_id"]
     p1 = client.patch(f"/v1/wiki/pages/{page_id}", json={"content": "踩坑一", "author": "s1"},
                       headers=AGENT)
@@ -112,7 +114,9 @@ def test_patch_append_and_noop(client):
 
 
 def test_patch_replace(client):
-    r = client.post("/v1/wiki/pages", json={"title": "手册", "content": "旧正文"}, headers=AGENT)
+    r = client.post("/v1/wiki/pages", json={"title": "手册", "content": "旧正文",
+                                            "origin": {"session_ids": ["sess_test"]}},
+                    headers=AGENT)
     page_id = r.json()["page_id"]
     resp = client.patch(f"/v1/wiki/pages/{page_id}", json={"content": "新正文", "append": False},
                         headers=AGENT)

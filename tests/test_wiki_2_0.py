@@ -120,6 +120,8 @@ def test_operations_create_and_append_write_revisions(tmp_path):
     res = wiki_ops.create_page(
         conn, title="SGME 运维手册", content="# 启动\n命令", category="skill/sgme",
         author="dsh",
+        # SGME 2.1 §5.3.1：出处铁律——夹具补 origin
+        origin={"session_ids": ["sess_test"]},
     )
     assert res.ok
     page_id = res.data["page_id"]

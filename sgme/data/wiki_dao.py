@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
 from sgme import wiki_classify
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -106,6 +109,190 @@ def unclassified_stats(conn: sqlite3.Connection, *, active_only: bool = True) ->
     return {"total": total, "unclassified": unc, "ratio": round(unc / total, 4)}
 
 
+# ---------- 出处（SGME 2.1 §4.3 / §5.3.1 / D21-30）：origin / references 追加 ----------
+
+def _load_json_obj(raw: Any, default: Any) -> Any:
+    """JSON 字符串 → Python 对象（容错：坏 JSON 记 warning 并返回 default）。
+
+    出入库的 origin_json / derived_from / conflict_json 均为 TEXT 列，
+    手工改坏或历史脏数据不允许让读路径抛异常——降级为 default 并留痕。
+    """
+    if raw is None:
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as e:
+        logger.warning("wiki JSON 列解析失败（返回默认值）: %s; raw=%r", e, raw)
+        return default
+
+
+def _merge_references(
+    existing: list[dict] | None,
+    new: list[dict] | None,
+) -> list[dict]:
+    """references 合并去重（出处追加语义，§4.3 / 用户裁定③）。
+
+    去重键 = (type, value)：同类型同值不重复追加；ts 不参与去重（同一条
+    引用首次落库的 ts 保持不变，天然留痕「第一次是什么时候被印证的」）。
+    非法条目（非 dict 或缺 value）静默跳过，不阻塞写入。
+    """
+    merged: list[dict] = [r for r in (existing or []) if isinstance(r, dict)]
+    seen = {(r.get("type"), r.get("value")) for r in merged}
+    for ref in new or []:
+        if not isinstance(ref, dict) or not ref.get("value"):
+            continue
+        key = (ref.get("type"), ref.get("value"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(ref)
+    return merged
+
+
+def _build_origin_record(origin: dict | None, references: list[dict] | None) -> dict:
+    """构造 origin_json 记录：{"session_ids": [...], "source_ref"?: ..., "references": [...]}。
+
+    origin 缺省时给空骨架（session_ids 为空数组——铁律校验在 operations 层，
+    DAO 不拦：routing.py 的草稿写入走的是「先落草稿后补出处」的合法旁路）。
+    """
+    rec: dict[str, Any] = {"session_ids": [], "references": []}
+    if isinstance(origin, dict):
+        sids = origin.get("session_ids")
+        if isinstance(sids, list):
+            rec["session_ids"] = [str(s) for s in sids if s]
+        if origin.get("source_ref"):
+            rec["source_ref"] = str(origin["source_ref"])
+        legacy_refs = origin.get("references")
+        if isinstance(legacy_refs, list):
+            rec["references"] = [r for r in legacy_refs if isinstance(r, dict)]
+    rec["references"] = _merge_references(rec["references"], references)
+    return rec
+
+
+def _project_page(d: dict) -> dict:
+    """剥掉原始 JSON 列，换成解析后的结构化字段（对外契约，list/get 共用）。
+
+    origin_json → origin（{session_ids, source_ref}）+ references（顶层数组）；
+    derived_from → 列表；conflict_json → conflict（dict 或 None）。
+    原始列名（origin_json/derived_from/conflict_json）不再出现在响应里——
+    防止 JSON 字符串直接漏给端点调用方。
+    """
+    raw_origin = d.pop("origin_json", None)
+    raw_derived = d.pop("derived_from", None)
+    raw_conflict = d.pop("conflict_json", None)
+    rec = _load_json_obj(raw_origin, None)
+    if isinstance(rec, dict):
+        sids = rec.get("session_ids")
+        d["origin"] = {
+            "session_ids": [str(s) for s in sids if s] if isinstance(sids, list) else [],
+            "source_ref": rec.get("source_ref"),
+        }
+        refs = rec.get("references")
+        d["references"] = refs if isinstance(refs, list) else []
+    else:
+        # 无出处（草稿页/历史页）或坏 JSON：origin 置 None，references 给空数组兜底
+        d["origin"] = None
+        d["references"] = []
+    derived = _load_json_obj(raw_derived, [])
+    d["derived_from"] = derived if isinstance(derived, list) else []
+    conflict = _load_json_obj(raw_conflict, None)
+    d["conflict"] = conflict if isinstance(conflict, dict) else None
+    return d
+
+
+def append_origin(
+    conn: sqlite3.Connection,
+    page_id: str,
+    new_references: list[dict] | None,
+    session_id: str | None = None,
+    *,
+    session_ids: list[str] | None = None,
+) -> dict:
+    """出处追加（§4.3 / D21-30 / 用户裁定③）：references 合并去重 + version+1。
+
+    语义要点：
+    - **正文 content 不动**——追加出处不是修订结论（不做确认计数，
+      references 数量天然就是「被印证了几次」）；
+    - 同 type+value 不重复追加（``_merge_references``）；
+    - session_id / session_ids 并入 session_ids[]（去重），页版本 +1；
+    - 不写 wiki_revisions（修订史只记结论变更，出处追加不算）。
+
+    Args:
+        conn: wiki.db 连接。
+        page_id: 目标页。
+        new_references: 新出处列表（[{"type": "url"|"file"|..., "value": ..., "ts"?}]）。
+        session_id: 单个来源会话（兼容单值调用方）。
+        session_ids: 多个来源会话（批量追加时用，与 session_id 取并集）。
+
+    Returns:
+        {page_id, page_version, references}（合并去重后的完整 references）。
+
+    Raises:
+        ValueError: 页面不存在。
+    """
+    row = conn.execute(
+        "SELECT origin_json, page_version FROM wiki_pages WHERE page_id=?", (page_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"页面不存在: {page_id}")
+    rec = _load_json_obj(row["origin_json"], None)
+    if not isinstance(rec, dict):
+        if row["origin_json"]:
+            logger.warning("append_origin：页 %s origin_json 损坏，重建空骨架", page_id)
+        rec = {}
+    merged = _merge_references(
+        rec.get("references") if isinstance(rec.get("references"), list) else None,
+        new_references,
+    )
+    sids = [str(s) for s in (rec.get("session_ids") or []) if s]
+    for s in list(session_ids or []) + ([session_id] if session_id else []):
+        if s and s not in sids:
+            sids.append(str(s))
+    rec["session_ids"] = sids
+    rec["references"] = merged
+    version = int(row["page_version"] or 1) + 1
+    conn.execute(
+        "UPDATE wiki_pages SET origin_json=?, page_version=?, updated_at=? WHERE page_id=?",
+        (json.dumps(rec, ensure_ascii=False), version, _now_iso(), page_id),
+    )
+    conn.commit()
+    return {"page_id": page_id, "page_version": version, "references": merged}
+
+
+def get_origin(conn: sqlite3.Connection, page_id: str) -> dict | None:
+    """读取页面出处（origin_json / derived_from / conflict_json 解析后的超集）。
+
+    Returns:
+        {page_id, session_ids, source_ref, references, derived_from, conflict,
+        page_version}；页面不存在或 origin_json 坏 JSON（容错降级）→ None，
+        不抛异常（坏 JSON 记 warning 留痕）。
+    """
+    row = conn.execute(
+        "SELECT page_id, origin_json, derived_from, conflict_json, page_version "
+        "FROM wiki_pages WHERE page_id=?",
+        (page_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    rec = _load_json_obj(row["origin_json"], None)
+    if not isinstance(rec, dict):
+        if row["origin_json"]:
+            logger.warning("get_origin：页 %s origin_json 损坏，返回 None", page_id)
+        return None
+    refs = rec.get("references")
+    derived = _load_json_obj(row["derived_from"], [])
+    conflict = _load_json_obj(row["conflict_json"], None)
+    return {
+        "page_id": row["page_id"],
+        "session_ids": [str(s) for s in (rec.get("session_ids") or []) if s],
+        "source_ref": rec.get("source_ref"),
+        "references": refs if isinstance(refs, list) else [],
+        "derived_from": derived if isinstance(derived, list) else [],
+        "conflict": conflict if isinstance(conflict, dict) else None,
+        "page_version": int(row["page_version"] or 1),
+    }
+
+
 # ---------- wiki_pages CRUD ----------
 
 def insert_page(
@@ -127,6 +314,12 @@ def insert_page(
     updated_by: str | None = None,
     write_revision: bool = True,
     revision_summary: str | None = None,
+    origin: dict | None = None,
+    references: list[dict] | None = None,
+    derived_from: list[str] | None = None,
+    conflict: dict | None = None,
+    occurred_at: str | None = None,
+    time_kind: str | None = None,
 ) -> str:
     """插入 wiki 页面（按 page_id 幂等：已存在则更新内容与元数据）。
 
@@ -143,6 +336,16 @@ def insert_page(
     - write_revision=True 时写一条 wiki_revisions（新建=create / 覆盖=update）；
     - updated_by：user / agent_<id> / system（缺省回退 author）。
 
+    知识库 2.1 出处（SGME 2.1 §5.3.1 / D21-30，2026-11-26）：
+    - origin：出处记录（session_ids 必填 ≥1 的校验在 operations 层；DAO 只存）；
+    - references：出处引用数组，**追加语义**——已有页 upsert 时与旧 references
+      合并去重（同 type+value 不重复），不覆盖；
+    - derived_from：W4 综合结论的归纳来源（page_id 数组，与旧值取并集）；
+    - conflict：两页结论冲突标注 {a, b, reason}（传入则覆盖旧值，不阻塞落库）；
+    - occurred_at / time_kind：页面事件时间轴（G-P1 口径②，timeline 排序键），
+      time_kind ∈ {stated, ingested}，由 operations 层决定口径，DAO 只存；
+    - 覆盖已存在页时 page_version +1（出处追加走 append_origin 亦是 +1）。
+
     Returns:
         page_id。
     """
@@ -157,14 +360,63 @@ def insert_page(
         conn.execute("SELECT 1 FROM wiki_pages WHERE page_id=?", (page_id,)).fetchone()
         is not None
     )
+    # 2.1 出处合并：已有页 upsert 时 origin/references/derived_from/conflict
+    # 与旧值合并（追加语义），不是整列覆盖。
+    old_origin_raw: str | None = None
+    old_derived_raw: str | None = None
+    old_conflict_raw: str | None = None
+    old_version = 1
+    if exists:
+        cur = conn.execute(
+            "SELECT origin_json, derived_from, conflict_json, page_version "
+            "FROM wiki_pages WHERE page_id=?",
+            (page_id,),
+        ).fetchone()
+        old_origin_raw = cur["origin_json"] if cur else None
+        old_derived_raw = cur["derived_from"] if cur else None
+        old_conflict_raw = cur["conflict_json"] if cur else None
+        old_version = int(cur["page_version"] or 1) if cur else 1
+    old_rec = _load_json_obj(old_origin_raw, None)
+    old_rec = old_rec if isinstance(old_rec, dict) else {}
+    merged_refs = _merge_references(
+        old_rec.get("references") if isinstance(old_rec.get("references"), list) else None,
+        references,
+    )
+    origin_record = _build_origin_record(origin, None)
+    origin_record["references"] = _merge_references(origin_record["references"], merged_refs)
+    # session_ids 并集（旧页补 session 时不会因 upsert 丢失）
+    old_sids = [str(s) for s in (old_rec.get("session_ids") or []) if s]
+    for s in origin_record["session_ids"]:
+        if s not in old_sids:
+            old_sids.append(s)
+    origin_record["session_ids"] = old_sids
+    origin_json_val = (
+        json.dumps(origin_record, ensure_ascii=False)
+        if (origin is not None or merged_refs or old_origin_raw)
+        else None
+    )
+    old_derived = _load_json_obj(old_derived_raw, [])
+    old_derived = old_derived if isinstance(old_derived, list) else []
+    derived_val = (
+        json.dumps(list(dict.fromkeys([str(x) for x in old_derived + list(derived_from)])),
+                   ensure_ascii=False)
+        if (derived_from or old_derived) else None
+    )
+    conflict_val = (
+        json.dumps(conflict, ensure_ascii=False) if conflict is not None
+        else old_conflict_raw if old_conflict_raw is not None else None
+    )
+    page_version = old_version + 1 if exists else 1
     conn.execute(
         """
         INSERT INTO wiki_pages (page_id, title, content, category, tags,
                                 source_type, source_url, source_file,
                                 ingested_at, updated_at, content_seg,
                                 description, description_seg, author, status, supersedes,
-                                page_type, category_class, headline, content_hash, updated_by)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                page_type, category_class, headline, content_hash, updated_by,
+                                origin_json, derived_from, page_version,
+                                conflict_json, occurred_at, time_kind)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(page_id) DO UPDATE SET
             title=excluded.title, content=excluded.content,
             category=excluded.category, tags=excluded.tags,
@@ -180,7 +432,13 @@ def insert_page(
             category_class=excluded.category_class,
             headline=excluded.headline,
             content_hash=excluded.content_hash,
-            updated_by=excluded.updated_by
+            updated_by=excluded.updated_by,
+            origin_json=excluded.origin_json,
+            derived_from=excluded.derived_from,
+            page_version=excluded.page_version,
+            conflict_json=excluded.conflict_json,
+            occurred_at=excluded.occurred_at,
+            time_kind=excluded.time_kind
         """,
         (
             page_id, title, content, category,
@@ -190,6 +448,8 @@ def insert_page(
             description, _seg(description),
             author, status if status is not None else "active", supersedes,
             ptype, cls, head, chash, updater,
+            origin_json_val, derived_val, page_version,
+            conflict_val, occurred_at, time_kind,
         ),
     )
     if write_revision:
@@ -225,13 +485,13 @@ def _parse_tags(d: dict) -> dict:
 
 
 def get_page(conn: sqlite3.Connection, page_id: str) -> dict | None:
-    """单页查询。"""
+    """单页查询（2.1：原始 JSON 列已剥掉，换解析后的 origin/references/derived_from/conflict）。"""
     row = conn.execute(
         "SELECT * FROM wiki_pages WHERE page_id=?", (page_id,)
     ).fetchone()
     if row is None:
         return None
-    return _parse_tags(dict(row))
+    return _project_page(_parse_tags(dict(row)))
 
 
 def list_pages(
@@ -246,6 +506,9 @@ def list_pages(
     status: 'active'（默认）只返 active；'all' 返全部（含 superseded 历史）；
     其余值按 status 列等值过滤（如 'superseded'）。status 过滤口径与
     count_pages 一致，避免 total 与返回集分裂。
+
+    2.1：返回投影同 get_page——原始 JSON 列剥掉，换解析后的
+    origin/references/derived_from/conflict 结构化字段。
     """
     clauses: list[str] = []
     params: list = []
@@ -259,7 +522,7 @@ def list_pages(
     sql = f"SELECT * FROM wiki_pages{where} ORDER BY updated_at DESC LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     rows = conn.execute(sql, params).fetchall()
-    return [_parse_tags(dict(r)) for r in rows]
+    return [_project_page(_parse_tags(dict(r))) for r in rows]
 
 
 def update_page_content(
@@ -276,6 +539,11 @@ def update_page_content(
     updated_by: str | None = None,
     write_revision: bool = True,
     summary: str | None = None,
+    references: list[dict] | None = None,
+    derived_from: list[str] | None = None,
+    conflict: dict | None = None,
+    occurred_at: str | None = None,
+    time_kind: str | None = None,
 ) -> bool:
     """更新页面内容与可选元数据（title/category/tags/description 传 None 表示不修改）。
 
@@ -286,9 +554,18 @@ def update_page_content(
     - category 显式传入时按 7 类注册表归一（未传入保持原值，不静默改用户的分类）；
     - page_type / headline / content_hash 每次更新都重算；
     - write_revision=True 时追加修订史（change_kind：update / merge / rollback）。
+
+    知识库 2.1 出处（SGME 2.1 §4.3 / §5.3.1）：
+    - references 传 None 不动 origin；传数组则与 origin_json.references **合并去重**
+      （追加语义，同 type+value 不重复）；origin_json 不存在时新建空骨架；
+    - derived_from 传入时与旧值取并集；conflict 传入时覆盖（不阻塞落库）；
+    - occurred_at / time_kind 显式传入才更新（None 保持原值，G-P1 口径②）；
+    - page_version **不在此处 +1**——版本号语义是「出处追加次数」（append_origin
+      负责），内容修订由 wiki_revisions 记账，两个版本轴各管各的。
     """
     cur = conn.execute(
-        "SELECT title, category, tags, description FROM wiki_pages WHERE page_id=?",
+        "SELECT title, category, tags, description, origin_json, "
+        "derived_from, conflict_json FROM wiki_pages WHERE page_id=?",
         (page_id,),
     )
     row = cur.fetchone()
@@ -302,18 +579,44 @@ def update_page_content(
     head = wiki_classify.headline(content, new_title)
     chash = _content_hash(content)
     updater = updated_by or author or "system"
+    # 2.1 出处合并（追加语义，None = 不动）
+    new_origin_json = row["origin_json"]
+    if references:
+        rec = _load_json_obj(row["origin_json"], None)
+        rec = rec if isinstance(rec, dict) else {}
+        old_refs = rec.get("references") if isinstance(rec.get("references"), list) else None
+        rec["references"] = _merge_references(old_refs, references)
+        new_origin_json = json.dumps(rec, ensure_ascii=False)
+    new_derived_json = row["derived_from"]
+    if derived_from:
+        old_derived = _load_json_obj(row["derived_from"], [])
+        old_derived = old_derived if isinstance(old_derived, list) else []
+        union = list(dict.fromkeys(
+            [str(x) for x in old_derived] + [str(x) for x in derived_from]
+        ))
+        new_derived_json = json.dumps(union, ensure_ascii=False)
+    new_conflict_json = row["conflict_json"]
+    if conflict is not None:
+        new_conflict_json = json.dumps(conflict, ensure_ascii=False)
     conn.execute(
         """
         UPDATE wiki_pages SET title=?, content=?, category=?, tags=?,
                updated_at=?, content_seg=?,
                description=COALESCE(?, description),
                description_seg=COALESCE(?, description_seg),
-               page_type=?, category_class=?, headline=?, content_hash=?, updated_by=?
+               page_type=?, category_class=?, headline=?, content_hash=?, updated_by=?,
+               origin_json=COALESCE(?, origin_json),
+               derived_from=COALESCE(?, derived_from),
+               conflict_json=COALESCE(?, conflict_json),
+               occurred_at=COALESCE(?, occurred_at),
+               time_kind=COALESCE(?, time_kind)
         WHERE page_id=?
         """,
         (new_title, content, new_cat, new_tags, _now_iso(), _seg(content),
          description, _seg(description) if description is not None else None,
-         ptype, cls, head, chash, updater, page_id),
+         ptype, cls, head, chash, updater,
+         new_origin_json, new_derived_json, new_conflict_json,
+         occurred_at, time_kind, page_id),
     )
     if write_revision:
         add_revision(

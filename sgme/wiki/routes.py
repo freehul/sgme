@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from sgme.server.app import api_error, require_agent_key
+from sgme.operations.errors import InvalidArgs
 from sgme.wiki import fts as wiki_fts_mod
 from sgme.data import db as db_mod
 from sgme.data import ingest_dao
@@ -70,7 +71,12 @@ class WikiIngestRequest(BaseModel):
 
 
 class WikiPageUpdateRequest(BaseModel):
-    """PATCH 请求（W3）：按 id 精确更新/追加，append 默认追加（ADD-only + hash 去重）。"""
+    """PATCH 请求（W3）：按 id 精确更新/追加，append 默认追加（ADD-only + hash 去重）。
+
+    2.1 出处追加（§4.3 / §5.3.1）：origin（含 session_ids）或 references 传入时
+    走出处追加（references 去重合并 + page_version+1，正文结论不动）；
+    occurred_at / time_kind 显式传入时落时间轴列（G-P1 口径②）。
+    """
 
     content: str
     append: bool = True
@@ -83,6 +89,12 @@ class WikiPageUpdateRequest(BaseModel):
     # T-393E（2026-11-16）：自指改指后继。不给则保持旧行为（supersedes_by=page_id 自指），
     # 给了就指向该页——修「同题组存在 active 后继但旧页自指」的链断裂。
     supersedes: str | None = None
+    # SGME 2.1 出处透传（§5.3.1）：origin {session_ids, source_ref?}；references
+    # 追加数组；occurred_at / time_kind ∈ {stated, ingested}
+    origin: dict | None = None
+    references: list[dict] | None = None
+    occurred_at: str | None = None
+    time_kind: str | None = None
 
 
 class WikiEvolveRequest(BaseModel):
@@ -94,7 +106,11 @@ class WikiEvolveRequest(BaseModel):
 
 
 class WikiPageCreateRequest(BaseModel):
-    """直接写入请求（T-55，不走提炼通道）：原样入库。"""
+    """直接写入请求（T-55，不走提炼通道）：原样入库。
+
+    2.1 出处铁律（§5.3.1）：没有出处不许建页——origin.session_ids ≥1 或
+    source_url / source_file 三者至少其一，否则 422 ERR_WIKI_ORIGIN_REQUIRED。
+    """
 
     title: str
     content: str
@@ -107,6 +123,31 @@ class WikiPageCreateRequest(BaseModel):
     author: str | None = None
     status: str | None = None
     supersedes: str | None = None
+    # SGME 2.1 出处透传（§5.3.1 / §4.3 / G-P1）
+    origin: dict | None = None              # {session_ids: [...], source_ref?: ...}
+    references: list[dict] | None = None    # 追加数组 [{"type","value","ts"?}]
+    derived_from: list[str] | None = None   # W4：由哪些 page_id 归纳而来
+    conflict: dict | None = None            # {a, b, reason}（结论冲突并存，不阻塞）
+    occurred_at: str | None = None          # 页面事件时间（stated=会话时间 / ingested=入库）
+    time_kind: str | None = None            # stated / ingested
+
+
+# 2.1 wiki 本地错误码 → HTTP 状态映射（server/app.py::ERROR_CODES 不归 wiki 包改，
+# 未知码会回落 500，故在 wiki 路由层自带映射；其余码仍走 api_error 既有表）。
+_WIKI_ERROR_STATUS = {
+    "ERR_WIKI_ORIGIN_REQUIRED": 422,  # §5.3.1 铁律：没有出处不许建页
+}
+
+
+def _raise_wiki_error(error_code: str, message: str, details: dict | None = None) -> None:
+    """wiki 本地错误码 → HTTPException（本地映射优先，未登记码回落 api_error）。"""
+    if error_code in _WIKI_ERROR_STATUS:
+        raise HTTPException(
+            status_code=_WIKI_ERROR_STATUS[error_code],
+            detail={"error": {"code": error_code, "message": message,
+                              **(details and {"details": details} or {})}},
+        )
+    raise api_error(error_code, message, details)
 
 # ---------- 渲染（最小安全实现，不引第三方） ----------
 
@@ -327,9 +368,12 @@ def update_wiki_page(
         content=payload.content, append=payload.append,
         title=payload.title, category=payload.category, tags=payload.tags,
         description=payload.description, author=payload.author,
+        # SGME 2.1 出处透传（§4.3）：origin/references → 出处追加；时间轴落列
+        origin=payload.origin, references=payload.references,
+        occurred_at=payload.occurred_at, time_kind=payload.time_kind,
     )
     if not result.ok:
-        raise api_error(result.error_code or "ERR_INTERNAL", result.message or "更新失败")
+        _raise_wiki_error(result.error_code or "ERR_INTERNAL", result.message or "更新失败")
     return result.data
 
 
@@ -349,17 +393,25 @@ def create_wiki_page(
     from sgme.operations.wiki import create_page as create_page_operation
 
     conn: sqlite3.Connection = request.app.state.wiki_conn
-    result = create_page_operation(
-        conn,
-        title=payload.title, content=payload.content,
-        category=payload.category, tags=payload.tags,
-        source_type=payload.source_type,
-        source_url=payload.source_url, source_file=payload.source_file,
-        description=payload.description, author=payload.author,
-        status=payload.status, supersedes=payload.supersedes,
-    )
+    try:
+        result = create_page_operation(
+            conn,
+            title=payload.title, content=payload.content,
+            category=payload.category, tags=payload.tags,
+            source_type=payload.source_type,
+            source_url=payload.source_url, source_file=payload.source_file,
+            description=payload.description, author=payload.author,
+            status=payload.status, supersedes=payload.supersedes,
+            # SGME 2.1 出处透传（§5.3.1）：铁律校验在 operations 层，
+            # origin 缺失 → ERR_WIKI_ORIGIN_REQUIRED（下方映射 422）
+            origin=payload.origin, references=payload.references,
+            derived_from=payload.derived_from, conflict=payload.conflict,
+            occurred_at=payload.occurred_at, time_kind=payload.time_kind,
+        )
+    except InvalidArgs as e:
+        _raise_wiki_error("ERR_INVALID_ARGS", e.message, e.details)
     if not result.ok:
-        raise api_error(result.error_code or "ERR_INTERNAL", result.message or "写入失败")
+        _raise_wiki_error(result.error_code or "ERR_INTERNAL", result.message or "写入失败")
     return result.data
 
 

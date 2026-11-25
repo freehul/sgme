@@ -44,7 +44,9 @@ def _h():
 
 
 def _create(client, title, content, status=None):
-    body = {"title": title, "content": content, "source_type": "text"}
+    # SGME 2.1 §5.3.1：出处铁律——夹具补 origin（session_ids ≥1）
+    body = {"title": title, "content": content, "source_type": "text",
+            "origin": {"session_ids": ["sess_test"]}}
     if status:
         body["status"] = status
     return client.post("/v1/wiki/pages", json=body, headers=_h())

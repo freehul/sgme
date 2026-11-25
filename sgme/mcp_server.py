@@ -624,8 +624,8 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "wiki_search", "description": "检索 wiki 知识库（wiki_pages 知识文档，FTS5 BM25 + 兜底）"},
     {"name": "wiki_pages", "description": "wiki 页面列表（updated_at 降序；category 可选过滤；不含正文）"},
     {"name": "wiki_page", "description": "wiki 页面详情（标题/正文/分类/来源/更新时间）"},
-    {"name": "wiki_page_add", "description": "wiki 页面直接写入（原样入库，不走 LLM 提炼；幂等 upsert，返回 page_id+status）"},
-    {"name": "wiki_page_update", "description": "wiki 页面按 id 更新/追加（自进化写回主通道：append 默认追加 ADD-only + entry hash 去重幂等；description 默认不动，W3）"},
+    {"name": "wiki_page_add", "description": "wiki 页面直接写入（原样入库，不走 LLM 提炼；幂等 upsert，返回 page_id+status）。必须提供来源：origin.session_ids 或 source_url/source_file，否则拒绝建页"},
+    {"name": "wiki_page_update", "description": "wiki 页面按 id 更新/追加（自进化写回主通道：append 默认追加 ADD-only + entry hash 去重幂等；description 默认不动，W3）。必须提供来源：origin.session_ids 或 source_url/source_file"},
     {"name": "wiki_evolve_trigger", "description": "自进化触发（W4）：会话 → 经验 → 写回 wiki 手册（费用门禁 + 规则闸门 + 独立游标 wiki_evolve）"},
     {"name": "memory_get", "description": "单条记忆详情（内容/维度/TTL + 溯源 + 归档链）"},
     {"name": "memory_reject", "description": "标记记忆「不采用」（不删除、可恢复），带纠错理由"},
@@ -1499,12 +1499,24 @@ def build_mcp_server():
         source_file: str | None = None,
         description: str | None = None,
         author: str | None = None,
+        origin: dict | None = None,
+        references: list[dict] | None = None,
+        derived_from: list[str] | None = None,
+        conflict: dict | None = None,
+        occurred_at: str | None = None,
+        time_kind: str | None = None,
     ) -> str:
         """wiki 页面直接写入（原样入库，不走 LLM 提炼；幂等 upsert，T-55）。
 
         page_id 由「标题 slug + 内容哈希」自动生成——同 title+content 重复调用
         命中同一 page_id 更新（status=updated），不重复建页；写入后立即可被
         wiki_search / wiki_page 检索到（FTS 触发器 + 幂等 init 兜底）。
+        出处铁律（SGME 2.1 §5.3.1）：必须提供来源——origin.session_ids（≥1）
+        或 source_url / source_file 之一，三者全无则拒绝建页
+        （ERR_WIKI_ORIGIN_REQUIRED）。同事实二次入库且内容不变 → 出处追加
+        （references 去重合并 + page_version+1，正文不动，status=origin_appended）。
+        occurred_at/time_kind：会话产物页传 occurred_at=会话时间 + time_kind="stated"；
+        导入/聚合页缺省 time_kind="ingested"（occurred_at 缺省取入库时刻）。
         """
         import json
         import sqlite3
@@ -1519,6 +1531,8 @@ def build_mcp_server():
             title=title, content=content, category=category, tags=tags,
             source_type=source_type, source_url=source_url, source_file=source_file,
             description=description, author=author,
+            origin=origin, references=references, derived_from=derived_from,
+            conflict=conflict, occurred_at=occurred_at, time_kind=time_kind,
         )
         return json.dumps(data, ensure_ascii=False)
 
@@ -1533,12 +1547,19 @@ def build_mcp_server():
         title: str | None = None,
         category: str | None = None,
         tags: list[str] | None = None,
+        origin: dict | None = None,
+        references: list[dict] | None = None,
+        occurred_at: str | None = None,
+        time_kind: str | None = None,
     ) -> str:
         """按 page_id 更新/追加 wiki 页面（自进化写回主通道，W3）。
 
         append=true（默认）：追加到正文末尾（ADD-only + entry hash 去重幂等，
         content 同 hash 重复提交返回 noop）；description 默认不动（显式传才更新）。
         title/category/tags：页面级元数据，显式传才更新（与 HTTP PATCH 对齐）。
+        出处追加（SGME 2.1 §4.3）：origin.session_ids 或 references 传入时，
+        references 合并去重 + page_version+1，正文结论不动（noop 时也追加出处）；
+        时间轴列 occurred_at/time_kind（stated/ingested）显式传入才落。
         """
         import json
         import sqlite3
@@ -1552,6 +1573,8 @@ def build_mcp_server():
             update_page_operation, conn, page_id,
             content=content, append=append, author=author, description=description,
             title=title, category=category, tags=tags,
+            origin=origin, references=references,
+            occurred_at=occurred_at, time_kind=time_kind,
         )
         return json.dumps(data, ensure_ascii=False)
 

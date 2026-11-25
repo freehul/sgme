@@ -280,6 +280,8 @@ def test_wiki_pages_create_and_searchable(client):
     r = client.post("/v1/wiki/pages", json={
         "title": "直写页", "content": "直接写入的正文内容", "category": "tech",
         "tags": ["直写"], "source_type": "text",
+        # SGME 2.1 §5.3.1：出处铁律——测试夹具补 origin
+        "origin": {"session_ids": ["sess_test"]},
     }, headers=AGENT)
     assert r.status_code == 200
     body = r.json()
@@ -296,12 +298,14 @@ def test_wiki_pages_create_and_searchable(client):
 
 
 def test_wiki_pages_create_idempotent(client):
-    """重复 POST 同内容 → 同 page_id + status updated（幂等更新，不重复建页）。"""
-    payload = {"title": "幂等", "content": "一样的内容"}
+    """重复 POST 同内容 → 同 page_id（幂等，不重复建页）。D21-30：同事实二次
+    入库改为出处追加（origin_appended），不再覆盖更新。"""
+    payload = {"title": "幂等", "content": "一样的内容",
+               "origin": {"session_ids": ["sess_test"]}}
     first = client.post("/v1/wiki/pages", json=payload, headers=AGENT).json()
     second = client.post("/v1/wiki/pages", json=payload, headers=AGENT).json()
     assert second["page_id"] == first["page_id"]
-    assert second["status"] == "updated"
+    assert second["status"] == "origin_appended"  # D21-30 出处追加语义
 
 
 def test_wiki_pages_create_invalid(client):

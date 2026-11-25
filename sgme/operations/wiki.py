@@ -26,14 +26,45 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any
 
 from sgme.data import wiki_dao
-from sgme.operations.errors import ERR_INTERNAL, ERR_NOT_FOUND, InvalidArgs, OperationResult
+from sgme.operations.errors import ERR_INTERNAL, ERR_INVALID_ARGS, ERR_NOT_FOUND, InvalidArgs, OperationResult
 from sgme.wiki import fts as wiki_fts
 
 # 列表投影剔除的大字段（content 全文 / content_seg 分词列），避免响应臃肿
 _LIST_SKIP_FIELDS = ("content", "content_seg", "description_seg")
+
+# SGME 2.1 §5.3.1 铁律：没有出处不许建页（错误码定义在本模块并 export）。
+# HTTP 侧由 sgme/wiki/routes.py 本地映射为 422（server/app.py::ERROR_CODES
+# 不归本包改，未知码会回落 500，故 wiki 路由自带状态映射表）；MCP 侧由
+# _op_json 翻译为 {"error": ...}（error_code 附在 data 不适用，走扁平 error）。
+ERR_WIKI_ORIGIN_REQUIRED = "ERR_WIKI_ORIGIN_REQUIRED"  # → HTTP 422（入口语义）
+
+_TIME_KINDS = ("stated", "ingested")
+
+
+def _now_iso() -> str:
+    """UTC ISO 8601 时间戳（与 wiki_dao._now_iso 同格式，避免引私有成员）。"""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _has_origin(
+    origin: dict | None,
+    source_url: str | None,
+    source_file: str | None,
+) -> bool:
+    """出处判定（§5.3.1 铁律的最终口径，用户 2026-11-25 定）。
+
+    出处 = 可追溯的来源标识，**不要求原件可访问**。三者满足其一即有出处：
+    1. ``origin.session_ids`` 至少 1 个（W1/W2/W3/W4 通用）；
+    2. ``source_url`` 非空（W2 导入旧口径，兼容既有调用方）;
+    3. ``source_file`` 非空（W2 文件导入旧口径）。
+    三者全无 → 无出处，拒绝建页（ERR_WIKI_ORIGIN_REQUIRED）。
+    """
+    sids = (origin or {}).get("session_ids")
+    return bool(sids) or bool(source_url) or bool(source_file)
 
 
 def search(
@@ -93,6 +124,10 @@ def update_page(
     tags: list[str] | None = None,
     description: str | None = None,
     author: str | None = None,
+    origin: dict | None = None,
+    references: list[dict] | None = None,
+    occurred_at: str | None = None,
+    time_kind: str | None = None,
 ) -> OperationResult:
     """按 page_id 更新/追加 wiki 页面（自进化写回主通道，W3 方案 v0.3 §5.3）。
 
@@ -100,18 +135,39 @@ def update_page(
     「来源 + entry hash」标记；入口查重（现有 content 检索 hash，已存在 → noop，
     幂等）。append=False：整体替换 content。
     description 默认不动（显式传才更新——追加经验不改页级摘要，P2 修订）。
+
+    出处追加（SGME 2.1 §4.3 / §5.3.1，2026-11-26）：origin（含 session_ids）或
+    references 传入时，在内容更新之外走 ``wiki_dao.append_origin``——references
+    合并去重 + page_version+1；entry hash 已命中 noop 时同样追加出处（同一结论
+    被新出处再次印证，正是追加语义要覆盖的场景）。occurred_at / time_kind 显式
+    传入时随内容更新一并落列（G-P1 口径②）。
     """
     page = wiki_dao.get_page(conn, page_id)
     if page is None:
         return OperationResult.fail(ERR_NOT_FOUND, f"页面不存在: {page_id}")
     entry_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
     marker = f"hash: {entry_hash}"
-    if append:
-        if marker in (page.get("content") or ""):
-            return OperationResult.succeed(
-                {"page_id": page_id, "status": "noop", "reason": "entry hash 已存在，幂等跳过"}
+    # 出处追加是否需要执行（origin 带 session_ids 或 references 非空）
+    sids = [str(s) for s in ((origin or {}).get("session_ids") or []) if s]
+    need_append_origin = bool(sids) or bool(references)
+    if append and marker in (page.get("content") or ""):
+        if need_append_origin:
+            ap = wiki_dao.append_origin(
+                conn, page_id, references,
+                session_ids=sids or None,
             )
-        source = f"来源: {author or 'agent'}"
+            return OperationResult.succeed(
+                {"page_id": page_id, "status": "noop",
+                 "reason": "entry hash 已存在，幂等跳过",
+                 "origin_appended": True,
+                 "page_version": ap["page_version"],
+                 "references": ap["references"]}
+            )
+        return OperationResult.succeed(
+            {"page_id": page_id, "status": "noop", "reason": "entry hash 已存在，幂等跳过"}
+        )
+    source = f"来源: {author or 'agent'}"
+    if append:
         new_content = (page.get("content") or "").rstrip() + f"\n\n> {source} | {marker}\n{content}"
     else:
         new_content = content
@@ -123,12 +179,41 @@ def update_page(
         author=author or "agent",
         updated_by=author or "agent",
         summary=(f"追加经验（hash {entry_hash}）" if append else "整体替换正文"),
+        occurred_at=occurred_at,
+        time_kind=time_kind,
     )
     if not ok:
         return OperationResult.fail(ERR_INTERNAL, "页面更新失败")
-    return OperationResult.succeed(
-        {"page_id": page_id, "status": "appended" if append else "updated"}
-    )
+    result: dict[str, Any] = {"page_id": page_id, "status": "appended" if append else "updated"}
+    if need_append_origin:
+        ap = wiki_dao.append_origin(
+            conn, page_id, references,
+            session_ids=sids or None,
+        )
+        result["origin_appended"] = True
+        result["page_version"] = ap["page_version"]
+        result["references"] = ap["references"]
+    return OperationResult.succeed(result)
+
+
+def _synth_refs(
+    references: list[dict] | None,
+    source_url: str | None,
+    source_file: str | None,
+) -> list[dict]:
+    """构造「本次新增出处」引用数组：显式 references + 旧口径来源合成。
+
+    只有 source_url / source_file 而没给 references 时，按
+    {"type": "url"|"file", "value": ..., "ts": now} 合成一条引用——旧口径
+    （W2 导入）的来源不能因为 2.1 升级而在 references 里失踪。
+    """
+    refs = [r for r in (references or []) if isinstance(r, dict)]
+    now = _now_iso()
+    if source_url:
+        refs.append({"type": "url", "value": source_url, "ts": now})
+    if source_file:
+        refs.append({"type": "file", "value": source_file, "ts": now})
+    return refs
 
 
 def create_page(
@@ -145,15 +230,44 @@ def create_page(
     author: str | None = None,
     status: str | None = None,
     supersedes: str | None = None,
+    origin: dict | None = None,
+    references: list[dict] | None = None,
+    derived_from: list[str] | None = None,
+    conflict: dict | None = None,
+    occurred_at: str | None = None,
+    time_kind: str | None = None,
 ) -> OperationResult:
     """wiki 页面直接写入（原样入库，不走 LLM 提炼；T-55）。
 
     幂等语义：page_id 由「标题 slug + 内容哈希」决定——同 title+content 重复
     写入命中同一 page_id → upsert 更新（status=updated），不会重复建页。
 
+    出处铁律（SGME 2.1 §5.3.1，2026-11-26）：**没有出处不许建页**。
+    判定见 ``_has_origin``：origin.session_ids ≥1 或 source_url 或 source_file
+    非空；三者全无 → ``ERR_WIKI_ORIGIN_REQUIRED``（入口层 422 语义）。
+
+    时间轴口径（G-P1 口径②，timeline 的 wiki 侧排序键）：
+    - W3（会话产物）页：time_kind='stated'，occurred_at = 该次会话时间
+      （调用方显式传；origin 里带 stated_at 时兜底取它；都没有 → None，不许
+      用入库时间冒充事件时间）；
+    - W1/W2/W4（导入/剪藏/聚合）页：time_kind='ingested'（缺省），occurred_at
+      缺省取 ingested_at（入库时刻）。
+
+    同事实二次入库（§4.3 出处追加，用户裁定③）：同 category + 同 title 的
+    active 页已存在且 **content 逐字节相同** → 不建新页、不覆盖，改走
+    ``wiki_dao.append_origin``：references 合并去重 + page_version+1，正文不动，
+    返回 status='origin_appended'。内容真的变了才走下方既有写入/取代流程。
+
     supersession（方案 v0.3 §5.1）：同 title 但 content 不同（生成新 page_id）且
     存在「同 category + 同 title」的 active 旧页时，旧页置 status='superseded' +
     supersedes=新 page_id，返回 data 额外带 superseded 字段（旧 page_id）。
+
+    conflict（§5.3.1 {a, b, reason}）：两页结论冲突时由调用方传入，落
+    conflict_json，**不阻塞落库**（并存 + 进人工）。
+
+    分类 + 标签组织（2.1 §5.3.2 口径不变，本层不做改造）：category 单值树形
+    路径照旧（一页只属一类，目录导航/面包屑）；tags 多值扁平照旧（跨类检索、
+    项目关联 project:SGME）。
 
     索引保证：先 ``init_wiki_fts``（幂等，确保虚拟表与触发器就位）再
     ``insert_page``（FTS 触发器自动同步）——冷启动库（FTS 未初始化）写入后
@@ -164,19 +278,70 @@ def create_page(
     if not content or not content.strip():
         raise InvalidArgs("content 不能为空")
 
+    # 铁律：没有出处不许建页（§5.3.1）
+    if not _has_origin(origin, source_url, source_file):
+        return OperationResult.fail(
+            ERR_WIKI_ORIGIN_REQUIRED,
+            "没有出处不许建页：需提供 origin.session_ids（≥1）或 source_url/source_file 之一",
+            details={"title": title, "rule": "SGME2.1 §5.3.1"},
+        )
+
+    time_kind_val = time_kind or "ingested"
+    if time_kind_val not in _TIME_KINDS:
+        raise InvalidArgs(f"time_kind 必须是 stated/ingested，收到: {time_kind_val}")
+
     from sgme.refinery.output import _gen_page_id  # 与提炼链路 page_id 格式一致
 
     page_id = _gen_page_id(title, content)
     exists = wiki_dao.get_page(conn, page_id) is not None
+    # 本次新增出处（references 显式 + 旧口径 source_url/source_file 合成）
+    append_refs = _synth_refs(references, source_url, source_file)
+    sids = [str(s) for s in ((origin or {}).get("session_ids") or []) if s]
+    effective_origin = dict(origin) if isinstance(origin, dict) else {}
+    # 旧口径（只有 source_url/source_file）合成 origin 记录，让 origin_json 不缺位
+    if not sids:
+        effective_origin = {"session_ids": [], **effective_origin}
+    if "session_ids" not in effective_origin:
+        effective_origin["session_ids"] = sids
+    effective_origin.setdefault("references", [])
+    effective_origin["references"] = wiki_dao._merge_references(
+        effective_origin["references"], append_refs
+    )
+
+    # 同事实二次入库（§4.3）：同 title+category 的 active 页已存在且内容相同
+    # → 出处追加（references 去重合并 + version+1），不覆盖结论、不建新页。
+    # （page_id 相同 ⇒ exists 为真，同样走本分支：正文不动，只追出处。）
+    old_page = wiki_dao.find_active_same_title(conn, title, category)
+    if old_page is not None and (old_page.get("content") or "") == content:
+        ap = wiki_dao.append_origin(
+            conn, old_page["page_id"], append_refs,
+            session_ids=sids or None,
+        )
+        return OperationResult.succeed({
+            "page_id": old_page["page_id"],
+            "status": "origin_appended",
+            "page_version": ap["page_version"],
+            "references": ap["references"],
+        })
+
     # supersession（方案 v0.3 §5.1）：存在「同 category + 同 title」的 active 旧页且
     # content 不同（page_id 由 title+content 哈希决定，content 不同 ⇒ page_id 不同）→
     # 新页为新版本（新 page_id），旧页置 status='superseded' + supersedes=新 page_id。
     superseded = None
-    if not exists:
-        old_page = wiki_dao.find_active_same_title(conn, title, category)
-        if old_page is not None and old_page["page_id"] != page_id:
-            wiki_dao.mark_superseded(conn, old_page["page_id"], page_id)
-            superseded = old_page["page_id"]
+    if not exists and old_page is not None and old_page["page_id"] != page_id:
+        wiki_dao.mark_superseded(conn, old_page["page_id"], page_id)
+        superseded = old_page["page_id"]
+
+    # 时间轴口径（G-P1 口径②）：stated = 会话事件时间；ingested = 入库时刻。
+    if time_kind_val == "stated":
+        # W3：occurred_at = stated_at（该次会话时间）；调用方没传且 origin 带了 stated_at 时兜底；
+        # 都没有则保持 None（允许 null，不许拿入库时间冒充事件时间）。
+        occurred_val = occurred_at or effective_origin.get("stated_at") or None
+    else:
+        # W1/W2/W4：occurred_at 缺省取 ingested_at（= 本次入库时刻）
+        occurred_val = occurred_at or _now_iso()
+    effective_origin.pop("stated_at", None)  # 内部兜底字段不落 origin_json
+
     wiki_fts.init_wiki_fts(conn)  # 幂等：触发器先就位，插入即索引
     wiki_dao.insert_page(
         conn, page_id,
@@ -187,6 +352,12 @@ def create_page(
         # 知识库 2.0（D-62 / §5.1）：分类归一、页型/标题行/指纹、修订史首条快照
         updated_by=author or "system",
         revision_summary="页面创建（直接写入）",
+        # 知识库 2.1（§5.3.1 / §4.3）：出处、归纳来源、冲突标注、时间轴
+        origin=effective_origin,
+        derived_from=derived_from,
+        conflict=conflict,
+        occurred_at=occurred_val,
+        time_kind=time_kind_val,
     )
     result = {"page_id": page_id, "status": "updated" if exists else "created"}
     if superseded is not None:

@@ -130,6 +130,8 @@ def test_mcp_wiki_add_create(mcp):
     text, _ = _call(mcp, "wiki_page_add", {
         "title": "新知识页", "content": "渐进式披露与索引化 skill 方案",
         "category": "research", "tags": ["skill", "wiki"],
+        # SGME 2.1 §5.3.1：出处铁律——夹具补 origin
+        "origin": {"session_ids": ["sess_test"]},
     })
     data = json.loads(text)
     assert data["status"] == "created"
@@ -145,12 +147,14 @@ def test_mcp_wiki_add_create(mcp):
 
 
 def test_mcp_wiki_add_idempotent_upsert(mcp):
-    """同 title+content 再写 → 同 page_id + status updated（幂等更新，不重复建页）。"""
-    args = {"title": "幂等页", "content": "相同内容"}
+    """同 title+content 再写 → 同 page_id。D21-30：同事实二次入库改为出处追加
+    （origin_appended），不重复建页。"""
+    args = {"title": "幂等页", "content": "相同内容",
+            "origin": {"session_ids": ["sess_test"]}}
     first = json.loads(_call(mcp, "wiki_page_add", args)[0])
     second = json.loads(_call(mcp, "wiki_page_add", args)[0])
     assert second["page_id"] == first["page_id"]
-    assert second["status"] == "updated"
+    assert second["status"] == "origin_appended"  # D21-30 出处追加语义
     lst = json.loads(_call(mcp, "wiki_pages", {})[0])
     assert lst["total"] == 3  # fixture 预置 2 页 + 本次 1 页
 

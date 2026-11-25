@@ -126,6 +126,9 @@ def _apply_entry(
     res = create_page_operation(
         conn_wiki, title=title, content=body, category=category,
         tags=["skill", "evolved"], description=body[:100], author=author,
+        # SGME 2.1 §5.3.1 铁律：没有出处不许建页。W4 手册页是会话产物（W3 口径），
+        # origin.session_ids 指回来源会话，可追溯（不要求原件可访问）。
+        origin={"session_ids": [source_session]},
     )
     if not res.ok:
         raise RuntimeError(res.message or "create 失败")
