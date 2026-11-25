@@ -941,6 +941,7 @@ def _extract_chunk_with_retry(
                 cache_enabled=cache_enabled,
                 cache_store_empty=cache_store_empty,
                 chunk_index=chunk_index,
+                chunk_time=chunk_time,  # 2.1 §7.4 块级时间锚：v027+ 模板含 {{chunk_time}}，漏传即整块渲染失败（2026-11-25 生产实锤修复）
             )
         except RefineError as e:
             last_err = e

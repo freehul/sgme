@@ -107,7 +107,13 @@ def main(argv: list[str] | None = None) -> int:
             for idx, chunk_msgs in enumerate(chunks):
                 task_id = file_id + "__" + str(idx).zfill(3)
                 conversation = refine_mod._format_conversation(chunk_msgs, file_id)
-                prompt = l2_extraction._render_extraction_text(pv.text, conversation, dims, "")
+                # 2.1 §7.4 块级时间锚（v027+）：模板含 {{chunk_time}} 时必填，缺失即渲染失败
+                chunk_time = max(
+                    (getattr(m, "timestamp", "") or "" for m in chunk_msgs),
+                    default="",
+                ) or None
+                prompt = l2_extraction._render_extraction_text(
+                    pv.text, conversation, dims, "", chunk_time=chunk_time)
                 prompt_path = out / "in" / (task_id + ".txt")
                 prompt_path.write_text(prompt, encoding="utf-8")
                 tasks.append({
