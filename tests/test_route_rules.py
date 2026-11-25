@@ -1,0 +1,211 @@
+# -*- coding: utf-8 -*-
+"""tests/test_route_rules.py：零 LLM 六值路由判定（2.1 WP3，方案 §2.1/§2.4/§3.4）。
+
+验收：
+1. §2.4 联合查表 9 种合法组合逐条断言（semantic/episodic × 4 scope + procedural+none）
+   + convention×user/agent → constraint
+2. ideas 标签 / 想法类型 → PENDING_ROUTE（G-B3：不许 discard）
+3. 非法组合（procedural+user）→ PENDING_ROUTE（不猜）
+4. Q2 形态判据：方法=步骤连接词/可执行动作；经历=第一人称+时间锚；事实=事实句式 → wiki
+5. Q3：助手主动科普 → discard（assistant_lecture）；命令/报错栈/代码原文 → discard（raw_artifact）
+6. 第四类 discard：四条判据全不命中才 discard；任一命中（URL/路径）→ PENDING_ROUTE
+7. 非法输入不抛（None / 非字典 / 空正文 → PENDING_ROUTE）
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from sgme.engine.route_rules import PENDING_ROUTE, decide_route
+
+
+# ---------- §2.4 联合查表：9 种合法组合 + convention ----------
+
+def test_semantic_user_agent_project_all_memory():
+    """semantic 绑情境（user/agent/project）→ memory（§2.4 查表前三行）。"""
+    for scope in ("user", "agent", "project"):
+        route, reason, conf = decide_route({
+            "type": "semantic", "scope": scope,
+            "content": "SGME 的 /data 目录挂载在独立磁盘上",
+        })
+        assert route == "memory", (scope, reason)
+        assert reason == "semantic_bound" and 0.0 < conf <= 1.0
+
+
+def test_semantic_none_wiki():
+    """semantic 不绑情境 → wiki（脱离情境的事实归知识库）。"""
+    route, reason, _ = decide_route({
+        "type": "semantic", "scope": "none",
+        "content": "SQLite 的 WAL 模式指的是一种并发日志机制",
+    })
+    assert route == "wiki" and reason == "fact_form"
+
+
+def test_episodic_all_scopes_memory():
+    """episodic 全 scope → memory，含 none（G-B1 无主经历例外）。"""
+    for scope in ("user", "agent", "project", "none"):
+        route, reason, _ = decide_route({
+            "type": "episodic", "scope": scope,
+            "content": "那次事故当时我们只能整夜回滚，结果服务停了两小时",
+        })
+        assert route == "memory", (scope, reason)
+
+
+def test_procedural_none_skill():
+    """procedural+none → skill（D-36：方法归属 → 提名指针的判定入口）。"""
+    route, reason, _ = decide_route({
+        "type": "procedural", "scope": "none",
+        "content": "先备份再迁移，最后重启服务并确认状态正常",
+    })
+    assert route == "skill" and reason == "procedural_form"
+
+
+def test_convention_user_agent_constraint():
+    """convention 绑情境 → constraint（Q1a：铁律独立层，§2.5）。"""
+    for scope in ("user", "agent"):
+        route, reason, _ = decide_route({
+            "type": "convention", "scope": scope,
+            "content": "所有回复必须用中文",
+        })
+        assert route == "constraint" and reason == "convention_bound"
+
+
+def test_procedural_bound_is_illegal_combo_pending():
+    """非法组合（procedural+user）直接拒绝不猜（§2.4）。"""
+    route, reason, _ = decide_route({
+        "type": "procedural", "scope": "user",
+        "content": "先备份再迁移",
+    })
+    assert route == PENDING_ROUTE and reason == "illegal_combination"
+
+
+# ---------- ideas → PENDING_ROUTE（不许 discard） ----------
+
+def test_ideas_tag_goes_pending_not_discard():
+    """ideas 标签 → PENDING_ROUTE + idea_requires_user（G-B3 定案）。"""
+    route, reason, _ = decide_route({
+        "tags": ["ideas"], "content": "做一个自动浇花的机器人",
+    })
+    assert route == PENDING_ROUTE and reason == "idea_requires_user"
+
+
+def test_idea_type_2_0_alias_goes_pending():
+    """2.0 类型「想法」→ 同样 PENDING_ROUTE（双轴兼容）。"""
+    route, reason, _ = decide_route({"type": "想法", "content": "也许可以把入口做成语音的"})
+    assert route == PENDING_ROUTE and reason == "idea_requires_user"
+
+
+# ---------- 2.0 七值兼容 / state / 旧标签 ----------
+
+def test_2_0_types_compat():
+    """2.0 七值别名归一：约束→constraint（绑情境）、事实→wiki（不绑情境）。"""
+    route, _, _ = decide_route({"type": "约束", "scope": "user", "content": "提交前必须跑测试"})
+    assert route == "constraint"
+    route, _, _ = decide_route({"type": "事实", "content": "Redis 属于内存数据库"})
+    assert route == "wiki"
+
+
+def test_state_discard():
+    """type=state → discard（§3.4 第一类：一次性中间态不落长期）。"""
+    route, reason, _ = decide_route({"type": "state", "content": "这次临时用了 curl 而不是 python"})
+    assert route == "discard" and reason == "state_not_longterm"
+
+
+def test_legacy_project_tags_route_project():
+    """旧标签 projects/tasks → project（§10.2 迁移矩阵）。"""
+    route, reason, _ = decide_route({"tags": ["projects"], "content": "SGME 的 WP3 还没合入"})
+    assert route == "project" and reason == "project_status"
+
+
+# ---------- Q2 形态判据（类型轴缺失的兜底） ----------
+
+def test_method_form_by_step_words():
+    """方法判据=步骤连接词（无类型轴 → skill）。"""
+    route, reason, _ = decide_route({"content": "先停服务，然后改配置，再启动，最后验证日志"})
+    assert route == "skill" and reason == "procedural_form"
+
+
+def test_episodic_form_first_person_plus_time_anchor():
+    """经历判据=第一人称+时间锚（无类型轴 → memory）。"""
+    route, reason, _ = decide_route({"content": "我今天把数据库搞挂了"})
+    assert route == "memory" and reason == "episodic_form"
+
+
+def test_fact_form_wiki():
+    """事实句式（表示/是/属于）→ wiki。"""
+    route, reason, _ = decide_route({"content": "HTTP 404 表示资源不存在"})
+    assert route == "wiki" and reason == "fact_form"
+
+
+# ---------- Q3：助手科普 / raw 产物 ----------
+
+def test_assistant_lecture_discard():
+    """助手主动科普（用户没问）→ discard（assistant_lecture）。"""
+    route, reason, _ = decide_route({
+        "speaker": "assistant",
+        "content": "Redis 是一种内存键值数据库，通常用作缓存层",
+    })
+    assert route == "discard" and reason == "assistant_lecture"
+
+
+def test_assistant_first_person_not_lecture():
+    """助手第一人称经历不算科普（不 discard）。"""
+    route, _, _ = decide_route({
+        "speaker": "assistant", "content": "我今天重构了路由模块",
+    })
+    assert route == "memory"  # 第一人称+时间锚 → episodic
+
+
+def test_raw_artifact_discard():
+    """报错栈 / 命令原文 / 代码原文 → discard（raw_artifact）。"""
+    for content in (
+        "Traceback (most recent call last):\n  File \"main.py\", line 1",
+        "npm install -g pnpm",
+        "```python\nprint('hello')\n```",
+    ):
+        route, reason, _ = decide_route({"content": content})
+        assert route == "discard" and reason == "raw_artifact", content
+
+
+# ---------- 第四类 discard（§3.4：四条全不命中才 discard） ----------
+
+def test_information_free_discard():
+    """四条判据全不命中（无第一人称/无系动词/无步骤词/无URL路径）→ discard。"""
+    route, reason, _ = decide_route({"content": "完成"})
+    assert route == "discard" and reason == "no_information"
+
+
+def test_any_negation_hit_goes_pending():
+    """任一判据命中（URL/路径）→ PENDING_ROUTE，不许 discard（§3.4 用户裁定②）。"""
+    route, reason, _ = decide_route({"content": "GET /api/v1/users 200 12ms"})
+    assert route == PENDING_ROUTE and reason == "unclassified"
+
+
+# ---------- 非法输入不抛 ----------
+
+def test_invalid_inputs_return_pending_not_raise():
+    """None / 非字典 / 空正文 → PENDING_ROUTE，绝不抛异常（旁路纪律）。"""
+    assert decide_route(None) == (PENDING_ROUTE, "invalid_input", 0.5)
+    assert decide_route({"content": "   "}) == (PENDING_ROUTE, "empty_content", 0.5)
+    for bad in ([], "text", 42):
+        route, _, _ = decide_route(bad)  # type: ignore[arg-type]
+        assert route == PENDING_ROUTE
+
+
+def test_route_values_are_within_frozen_six():
+    """六值冻结断言：所有非 PENDING 落点都在附录 E-2 六值内。"""
+    from sgme.engine.route_rules import ROUTE_VALUES
+
+    samples = [
+        {"type": "semantic", "scope": "user", "content": "用户喜欢中文"},
+        {"type": "semantic", "scope": "none", "content": "WAL 模式指的是一种日志机制"},
+        {"type": "procedural", "scope": "none", "content": "先备份再迁移"},
+        {"type": "convention", "scope": "user", "content": "必须用中文"},
+        {"type": "state", "content": "这次临时用了 curl"},
+        {"tags": ["projects"], "content": "WP3 还没合入"},
+        {"content": "完成"},
+        {"tags": ["ideas"], "content": "做个机器人"},
+    ]
+    for item in samples:
+        route, _, _ = decide_route(item)
+        assert route in ROUTE_VALUES or route == PENDING_ROUTE

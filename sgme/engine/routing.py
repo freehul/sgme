@@ -40,10 +40,18 @@ import logging
 import sqlite3
 from typing import Any
 
+from sgme.data.enum_alias import route_effective
+
 logger = logging.getLogger("sgme.engine.routing")
 
 #: 本轮处理的路由（T2 接通 wiki_candidate：落 wiki_pages 草稿 + memory_pages 互链）
+#: ⚠️ 2.1（D-36，WP3）：``skill_candidate`` 分支只为**存量 7,220 条排空**保留——
+#: 2.1 起 L2 不再产 skill_candidate（整改 §七-A1），存量排空完成后删除此分支。
 _HANDLED_ROUTES = ("skill_candidate", "wiki_candidate")
+
+#: 2.1 新 route 值：``skill`` = 方法归属 → **提名指针**（D-36：不建候选、不落记忆池、
+#: 不改记忆 route）；指针落在 memory.db ``skill_nominations``（WP1 建表）。
+SKILL_NOMINATION_ROUTE = "skill"
 
 #: 分流置信度阈值（v0.3 §4）：低于此值不进候选池，改进 inbox 等人工裁决
 LOW_CONFIDENCE = 0.6
@@ -90,6 +98,74 @@ def _open_wiki_conn(mem_conn: sqlite3.Connection) -> sqlite3.Connection | None:
         return None
 
 
+# ---------- decide_route 影子接线（2.1，方案 §12.4-1 过渡阶段） ----------
+
+
+def _shadow_item(memory: dict[str, Any]) -> dict[str, Any]:
+    """把一条记忆行归一成 ``route_rules.decide_route`` 期望的 item 字典。
+
+    键口径与 route_rules 模块 docstring 对齐（全部可选，缺失按兜底判据走）：
+    ``content`` 正文；``type_axis``/``type`` 双轴类型（记忆行存的是 memory_type，
+    归一交给 decide_route 内部的 _TYPE_ALIASES）；``scope`` 绑情境；
+    ``tags``/``dimensions`` 标签（记忆行的维度 id 列表即 tags 口径）；
+    ``speaker`` 说话方（Q3 助手科普判定，记忆行一般没有，缺省不影响）。
+    """
+    return {
+        "content": memory.get("content"),
+        "type_axis": memory.get("type_axis"),
+        "type": memory.get("type") or memory.get("memory_type"),
+        "scope": memory.get("scope"),
+        "tags": memory.get("dimension_ids") or memory.get("tags") or [],
+        "speaker": memory.get("speaker"),
+    }
+
+
+def _shadow_compare(
+    memories: list[dict[str, Any]],
+    stats: dict[str, Any],
+    file_id: str | None,
+) -> None:
+    """decide_route 影子对比（方案 §12.4-1「规则先行 + LLM 兜底」过渡阶段）。
+
+    对每条待派发记忆跑零 LLM 规则判定 ``decide_route(item)``，与实际 route
+    （经 ``route_effective`` 归一到 2.1 六值）对比，**只记日志与计数**：
+
+    - 绝不改写路由、不入队 PENDING_ROUTE（shadow 语义：观察期积累不一致率，
+      v027 激活后再切强制——届时把对比分支移除即可，判定入口不变）；
+    - **v027 激活前置条件 = shadow 不一致率 <10% 连续 3 天**（方案 §12.4-1
+      观察期口径）；未达标前规则判定只做旁路观察；
+    - 统计落点：stats 加 ``shadow_total / shadow_agree / shadow_mismatch``；
+      mismatch 明细 logger.debug 一条（含 memory_id / llm_route / rule_route /
+      rule_reason），观察期不打 INFO 防日志洪泛；
+    - **绝不抛错**：导入失败、单条判定异常一律吞掉并 debug 日志——影子计算
+      是旁路中的旁路，任何异常都不许影响分发主流程。
+    """
+    try:
+        from sgme.engine.route_rules import decide_route
+    except Exception as e:  # noqa: BLE001——影子模块不可用只降级为不观察
+        logger.debug("shadow 跳过：route_rules 导入失败 file=%s: %s", file_id, e)
+        return
+    for memory in memories:
+        if not isinstance(memory, dict):
+            continue
+        memory_id = memory.get("memory_id")
+        try:
+            rule_route, rule_reason, _conf = decide_route(_shadow_item(memory))
+            llm_route = route_effective(memory.get("route"))
+            stats["shadow_total"] += 1
+            if rule_route == llm_route:
+                stats["shadow_agree"] += 1
+            else:
+                stats["shadow_mismatch"] += 1
+                logger.debug(
+                    "shadow 不一致 file=%s memory_id=%s llm_route=%s "
+                    "rule_route=%s rule_reason=%s",
+                    file_id, memory_id, llm_route, rule_route, rule_reason,
+                )
+        except Exception as e:  # noqa: BLE001——单条异常吞掉，其余继续观察
+            logger.debug("shadow 计算失败（跳过该条）memory_id=%s: %s", memory_id, e)
+
+
 def dispatch_after_persist(
     memories: list[dict[str, Any]],
     mem_conn: sqlite3.Connection,
@@ -108,7 +184,13 @@ def dispatch_after_persist(
 
     Returns:
         `{enabled, candidates, adopted, duplicates, linked, skipped, errors,
-        inbox, wiki_written}`
+        inbox, wiki_written, nominations, nomination_duplicates,
+        shadow_total, shadow_agree, shadow_mismatch}`
+
+    2.1 影子接线（方案 §12.4-1）：``_shadow_compare`` 在开关判定**之前**跑——
+    观察期不依赖 ``refine.routing_enabled``（规则判定要积累不一致率样本，
+    分发灰度关着也得观察）。v027 激活前置条件 = shadow 不一致率 <10% 连续
+    3 天；届时移除对比分支即切强制，路由行为契约不变。
     """
     stats: dict[str, Any] = {
         "enabled": False,
@@ -121,24 +203,44 @@ def dispatch_after_persist(
         "inbox": 0,
         # T2（三缺口补齐 2026-11-14）：wiki 草稿写入数（含幂等更新）
         "wiki_written": 0,
+        # 2.1 D-36（WP3）：route=skill 的提名指针写入数 / 幂等命中数
+        "nominations": 0,
+        "nomination_duplicates": 0,
+        # 2.1（方案 §12.4-1）：decide_route 影子观察计数（只统计，不改路由）
+        "shadow_total": 0,
+        "shadow_agree": 0,
+        "shadow_mismatch": 0,
     }
+    # 影子对比先于灰度开关：观察期采样与 routing_enabled 无关（见 docstring）
+    if memories:
+        _shadow_compare(memories, stats, file_id)
     if not memories or not is_enabled(cfg):
         return stats
     stats["enabled"] = True
 
+    # targets 保持 2.0 口径（skill_candidate / wiki_candidate）——``candidates``
+    # 统计含义不变（存量排空后随 _HANDLED_ROUTES 一并删除）；
+    # 2.1 D-36：route=skill 的提名指针单独收集（见 nomination_targets），
+    # route=constraint 不做特殊派发：铁律由调用端写入自己的 rules/agent 配置
+    # （§2.5 约束层独立，SGME 只存记忆）。
     targets = [
         m for m in memories
         if isinstance(m, dict) and m.get("route") in _HANDLED_ROUTES and m.get("memory_id")
     ]
+    nomination_pool = [
+        m for m in memories
+        if isinstance(m, dict)
+        and m.get("route") == SKILL_NOMINATION_ROUTE and m.get("memory_id")
+    ]
     stats["candidates"] = len(targets)
-    if not targets:
+    if not targets and not nomination_pool:
         return stats
 
     # v0.3 §4 兜底矩阵：置信度不足 → 进 inbox 等人工裁决，绝不静默丢。
     # 缺 route_confidence（v023 及更早）按高置信处理——见 LOW_CONFIDENCE 注释。
-    # 公共前置：对 skills / wiki 两条分支同样生效（T2：低置信不进 wiki 草稿）。
+    # 公共前置：对 skills / wiki / 提名指针三条分支同样生效（T2：低置信不进 wiki 草稿）。
     pending: list[dict[str, Any]] = []
-    for memory in targets:
+    for memory in [*targets, *nomination_pool]:
         memory_id = memory["memory_id"]
         conf = memory.get("route_confidence")
         if conf is not None:
@@ -166,14 +268,77 @@ def dispatch_after_persist(
                 continue
         pending.append(memory)
 
-    # 按 route 分组，两条分支各自独立（连接失败只 skip 本组，互不拖累）
+    # 按 route 分组，各分支独立（连接失败只 skip 本组，互不拖累）
+    # ⚠️ skill_candidate 分支为存量排空保留（整改 §七-A 注），排空后删除。
     skill_targets = [m for m in pending if m.get("route") == "skill_candidate"]
     wiki_targets = [m for m in pending if m.get("route") == "wiki_candidate"]
+    # 2.1 D-36（WP3）：route=skill → 提名指针（不建候选、不落记忆池）
+    nomination_targets = [m for m in pending if m.get("route") == SKILL_NOMINATION_ROUTE]
     if skill_targets:
         _dispatch_skill_targets(skill_targets, mem_conn, stats, file_id)
     if wiki_targets:
         _dispatch_wiki_targets(wiki_targets, mem_conn, stats, file_id)
+    if nomination_targets:
+        _dispatch_skill_nominations(nomination_targets, mem_conn, stats, file_id)
     return stats
+
+
+def _dispatch_skill_nominations(
+    targets: list[dict[str, Any]],
+    mem_conn: sqlite3.Connection,
+    stats: dict[str, Any],
+    file_id: str | None,
+) -> None:
+    """2.1 D-36（WP3）：route=skill → 提名指针（skill_nominations），**不建候选**。
+
+    指针字段：source_ref=记忆 source_ref（缺省回退 memory_id）、chunk_id、
+    content_hash=正文 sha256、content_excerpt=正文前 400 字符（adopt 句子重合
+    校验的比对基准）。**不写 skill_candidates、不改记忆 route**——记忆行保持
+    route=skill 原样（指针不占记忆池、不进 person_ratio、不参与注入）。
+
+    技能正文由调用端凭 nomination_id adopt（整改 §七-A5），30 天未采纳由
+    ``skill_nomination_dao.expire_older_than`` 清理。旁路语义与 skills/wiki 分支
+    一致：单条失败计 errors，绝不影响已落库记忆。
+    """
+    try:
+        from sgme.data import skill_nomination_dao
+
+        for memory in targets:
+            memory_id = memory["memory_id"]
+            try:
+                content = str(memory.get("content") or "")
+                if not content.strip():
+                    # 无正文就没有可比对/可采纳的依据——指针毫无意义，按异常计
+                    raise ValueError("记忆正文为空，无法写提名指针")
+                source_ref = str(memory.get("source_ref") or memory_id)
+                content_hash = skill_nomination_dao.normalize_content_hash(content)
+                if skill_nomination_dao.find_pending_by_source(
+                    mem_conn, source_ref, content_hash
+                ) is not None:
+                    stats["nomination_duplicates"] += 1
+                    continue
+                skill_nomination_dao.create(
+                    mem_conn,
+                    source_ref=source_ref,
+                    chunk_id=str(memory.get("chunk_id") or "") or None,
+                    content_hash=content_hash,
+                    content_excerpt=content[: skill_nomination_dao.EXCERPT_CHARS],
+                )
+                stats["nominations"] += 1
+            except Exception as e:  # noqa: BLE001——单条失败不影响其余
+                stats["errors"] += 1
+                logger.warning(
+                    "提名指针写入失败 file=%s memory=%s: %s", file_id, memory_id, e,
+                )
+        if stats["nominations"] or stats["errors"]:
+            logger.info(
+                "三平面分流（提名指针）file=%s：指针 %d / 幂等跳过 %d / 失败 %d",
+                file_id, stats["nominations"], stats["nomination_duplicates"],
+                stats["errors"],
+            )
+    except Exception as e:  # noqa: BLE001——分流整体是旁路
+        logger.warning("提名指针分派整体失败（不影响已落库记忆）file=%s: %s", file_id, e)
+        stats["errors"] += 1
 
 
 def _dispatch_skill_targets(
@@ -182,7 +347,12 @@ def _dispatch_skill_targets(
     stats: dict[str, Any],
     file_id: str | None,
 ) -> None:
-    """skill_candidate → skill_candidates 候选池（原 S2 逻辑，拆出与 wiki 分支并列）。"""
+    """skill_candidate → skill_candidates 候选池（原 S2 逻辑，拆出与 wiki 分支并列）。
+
+    ⚠️ 2.1（整改 §七-A）：本分支只为**存量 route=skill_candidate 排空**保留；
+    2.1 新数据的 skill 归属走 `_dispatch_skill_nominations`（D-36 提名指针）。
+    存量排空后删除本分支及 `_HANDLED_ROUTES` 中的 skill_candidate。
+    """
     skills_conn = _open_skills_conn(mem_conn)
     if skills_conn is None:
         stats["skipped"] += len(targets)

@@ -20,6 +20,15 @@ L2 提炼会把「可复用经验」打成 ``route=skill_candidate``。``profile
 留在待消费列表等人工/LLM 二审——**3296 条绝不一次性全自动变成正式技能**。
 
 分层（v0.7 §7）：本模块不认识协议——不 import fastapi/mcp；SQL 只在 data 层。
+
+2.1（WP3，2026-11-25）：
+- D-34/D-36（整改 §七-A）：``route=skill_candidate`` 的消费路径（本模块 +
+  ``engine/routing.py::_HANDLED_ROUTES``）只为**存量排空**保留，排空后删除；
+  2.1 新数据的 skill 归属走 ``skill_nominations`` 提名指针（D-36）；
+- D1（整改 §七-D）：``remaining`` 唯一真源 = 候选表 pending 数；``route_total``
+  更名 ``derived_total``，旧键保留作兼容别名（deprecated）；
+- B4（整改 §七-B）：``skills.write_enabled=false`` 冻结期拒绝 promote
+  （``ERR_SKILL_FROZEN``），候选状态不变。
 """
 from __future__ import annotations
 
@@ -57,6 +66,27 @@ _ACTION_CUES: tuple[str, ...] = (
     "禁止", "只能", "记得", "注意", "关键", "正确", "改用", "先", "再",
     "否则", "才能", "导致", "因此", "所以", "故", "根因", "教训",
 )
+
+# B4（2.1 整改 §七-B）：技能写侧冻结闸错误码（server ERROR_CODES 映射由 WP6 接入）
+ERR_SKILL_FROZEN: str = "ERR_SKILL_FROZEN"
+
+# 冻结拒绝文案（409 语义）：明确说清发生了什么 + 怎么恢复，候选状态不受影响
+_SKILL_FROZEN_MESSAGE: str = (
+    "技能写侧已冻结（skills.write_enabled=false）：promote 拒绝执行，候选状态保持不变；"
+    "恢复写入请把 config/sgme.yaml 的 skills.write_enabled 改回 true 后重试"
+    "（2.1 整改 §七-B4 冻结期约定）"
+)
+
+
+def _write_frozen(cfg: dict | None) -> bool:
+    """读 ``cfg["skills"]["write_enabled"]``：显式 False 才算冻结（缺省/缺段由
+    config 层兜底为 True，向后兼容——没有 cfg 的旧调用方行为完全不变）。"""
+    if not isinstance(cfg, dict):
+        return False
+    section = cfg.get("skills")
+    if not isinstance(section, dict):
+        return False
+    return section.get("write_enabled") is False
 
 # 具体对象线索：含英文标识/数字/文件后缀，说明不是纯情绪表达
 _CONCRETE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-/]{1,}|[0-9]+(?:\.[0-9]+)?")
@@ -275,6 +305,11 @@ def list_pending_route_memories(
 ) -> OperationResult:
     """列出尚未消费的 route=skill_candidate 记忆（游标分批扫描，不一次读全表）。
 
+    ⚠️ 2.1 D-34/D-36（整改 §七-D 队列归一）：本函数消费的 route=skill_candidate
+    分支只为**存量排空**保留（``engine/routing.py::_HANDLED_ROUTES`` 同款）；
+    2.1 新数据的 skill 归属走 skill_nominations 提名指针，不再进本队列。
+    排空完成后整体删除。
+
     Args:
         mem_conn: memory.db 连接。
         skills_conn: skills.db 连接（候选池台账）；None → 技能模块未启用。
@@ -283,8 +318,11 @@ def list_pending_route_memories(
         min_confidence: 只返回置信度达线项（None=不过滤）。
 
     Returns:
-        data = ``{items, count, remaining, route_total}``；remaining 是
-        skill_candidate 记忆总数减去已消费数（未考虑 min_confidence 过滤）。
+        data = ``{items, count, remaining, derived_total, route_total}``——
+        2.1 D1 起 ``remaining`` = 候选表 pending 数（``count_candidates(status='pending')``，
+        **唯一真源**，与 by_status.pending 同口径）；``derived_total`` =
+        skill_candidate 记忆总量（仅供对账）；旧键 ``route_total`` 保留作兼容别名
+        （**deprecated**，排空后随 D1 移除）。
     """
     if skills_conn is None:
         return OperationResult.fail(ERR_INVALID_ARGS, "skills 模块未启用（skills.db 不可用）")
@@ -293,6 +331,9 @@ def list_pending_route_memories(
     min_conf = _parse_confidence(min_confidence)
 
     consumed = skill_candidates_dao.candidate_memory_ids(skills_conn)
+    # D1：唯一真源 = 候选表 pending 数；route_total（skill_candidate 记忆总量）
+    # 降级为对账键 derived_total，旧键保留作兼容别名（deprecated）
+    pending_total = skill_candidates_dao.count_candidates(skills_conn, status="pending")
     route_total = memory_dao.count_memories_by_route(mem_conn, "skill_candidate")
 
     items: list[dict[str, Any]] = []
@@ -322,7 +363,9 @@ def list_pending_route_memories(
         {
             "items": items,
             "count": len(items),
-            "remaining": max(0, route_total - len(consumed)),
+            "remaining": pending_total,
+            "derived_total": route_total,
+            # deprecated（D1/D3）：仅供对账；语义 = skill_candidate 记忆总量，排空后删除
             "route_total": route_total,
         }
     )
@@ -568,6 +611,7 @@ def review_skill_candidate(
     reviewer: str | None = None,
     hub: Any | None = None,
     name: str | None = None,
+    cfg: dict | None = None,
 ) -> OperationResult:
     """审核一条技能候选（幂等）：accepted / ignored / pending / promoted。
 
@@ -588,6 +632,9 @@ def review_skill_candidate(
       （走知识库通道）、``'discard'`` 拒绝（改标 ignored）；``'skill'`` 或未分类
       （向后兼容）放行。落成 ``category`` 取 ``suggested_domain``（不再用记忆维度），
       缺省回落 ``other`` 并记 warning。
+    - 2.1 B4（整改 §七-B4）：``cfg`` 传入且 ``skills.write_enabled=false`` → promote
+      分支拒绝（409 语义 ``ERR_SKILL_FROZEN``，含恢复指引文案），候选状态不变；
+      ``cfg=None``（旧调用方）行为不变（config 层缺省 write_enabled=True）。
     """
     status = _parse_status(decision, allow_none=False)
     assert status is not None  # allow_none=False 时必非空，供类型检查收窄
@@ -596,6 +643,11 @@ def review_skill_candidate(
         raise InvalidArgs("memory_id 不能为空")
     if skills_conn is None:
         return OperationResult.fail(ERR_INVALID_ARGS, "skills 模块未启用（skills.db 不可用）")
+    # 2.1 B4（整改 §七-B4）：写侧冻结闸——冻结期拒绝 promote（409 语义 ERR_SKILL_FROZEN，
+    # 含恢复指引文案），候选状态不变；放在候选查找/自动转入之前，冻结期一律统一回执。
+    # 只挡 promoted——accepted / ignored / pending 三种审核态照常（B4 原文）。
+    if status == "promoted" and _write_frozen(cfg):
+        return OperationResult.fail(ERR_SKILL_FROZEN, _SKILL_FROZEN_MESSAGE)
 
     existing = skill_candidates_dao.get_candidate(skills_conn, memory_id)
     created = False
@@ -724,6 +776,7 @@ def promote_skill_candidates(
     limit: int = 20,
     apply: bool = False,
     reviewer: str | None = None,
+    cfg: dict | None = None,
 ) -> OperationResult:
     """批量晋级 accepted 候选为正式技能（T3 批量入口；**默认 dry-run**）。
 
@@ -731,6 +784,8 @@ def promote_skill_candidates(
       生产 1,041 条 accepted 全量晋级会撑爆技能库（主表现有 556 条），必须
       dry-run 报数交人工确认后再分批 limit 执行；
     - apply=True：逐条走 ``review_skill_candidate`` 两阶段落成，单条失败不中断；
+    - 2.1 B4：``cfg`` 透传给 review_skill_candidate（``skills.write_enabled=false``
+      冻结期逐条拒绝，promoted=0、failed=total_accepted）；
     - 返回 ``{apply, total_accepted, promoted, failed, items[]}``。
     """
     if skills_conn is None:
@@ -760,7 +815,7 @@ def promote_skill_candidates(
         memory_id = str(c.get("memory_id") or "")
         r = review_skill_candidate(
             mem_conn, skills_conn, memory_id, "promoted",
-            reviewer=reviewer, hub=hub,
+            reviewer=reviewer, hub=hub, cfg=cfg,
         )
         if r.ok:
             promoted += 1
@@ -831,6 +886,7 @@ def candidate_summary(skills_conn: sqlite3.Connection | None) -> OperationResult
 __all__ = [
     "CONFIDENCE_THRESHOLD",
     "DEFAULT_LIMIT",
+    "ERR_SKILL_FROZEN",
     "MAX_LIMIT",
     "VALID_STATUSES",
     "InvalidArgs",

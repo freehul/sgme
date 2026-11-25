@@ -180,7 +180,15 @@ def test_list_pending_excludes_consumed_and_other_routes(dbs):
     ids = {item["memory_id"] for item in page.data["items"]}
     assert keep in ids
     assert adopted not in ids
-    assert page.data["remaining"] == 1
+    # 2.1 D-34/D-36（整改 §七-D 队列归一，2026-11-25）：remaining 唯一真源改为
+    # 候选表 pending 数——被采纳的候选是 accepted（非 pending），不再计入 remaining。
+    # 旧口径「记忆总数 - 已消费数」废弃（derived_total 仅供对账，route_total 为兼容别名）。
+    assert page.data["remaining"] == 0
+    assert page.data["remaining"] == skill_candidates_dao.count_candidates(
+        skills, status="pending"
+    )
+    assert page.data["derived_total"] == 2
+    assert page.data["route_total"] == 2  # deprecated 兼容别名，排空后删除
 
 
 def test_list_pending_filters_by_confidence(dbs):

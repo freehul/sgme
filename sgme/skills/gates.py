@@ -9,7 +9,9 @@
 4. 名称 kebab-case：``^[a-z0-9]+(-[a-z0-9]+)*$`` 且不在 existing_names（全库唯一）
 5. scripts 声明（PR-7 收紧）：仅当技能目录下 scripts/ 子目录**实际存在**时才检查
    「正文引用 ⊆ frontmatter.scripts 声明」——纯文字提及（外部路径/示例/表格）
-   不再拦截，防迁移历史文档误伤；skill_dir=None 等价于目录不存在
+   不再拦截，防迁移历史文档误伤；skill_dir=None 等价于目录不存在。
+   另有 ``reject_scripts_declaration``（2.1 整改 §七-A5 / DS-B-3）：提名采纳
+   （adopt）路径 frontmatter **一律禁止**声明 scripts，防任意代码注入。
 6. uses 合法性：每项过 indexer.validate_name 且不等于自身
 
 返回空列表 = 通过；非空 = 拒绝（清单随 400 响应返回给调用方人工修正）。
@@ -38,6 +40,28 @@ VALID_PATTERNS = ("auto", "manual")
 
 # 正文引用 scripts/ 文件的形态
 _SCRIPTS_REF_RE = re.compile(r"scripts/([A-Za-z0-9._\-]+)")
+
+
+def reject_scripts_declaration(frontmatter: dict | None) -> str | None:
+    """frontmatter 禁止声明 ``scripts``（2.1 整改 §七-A5 / DS-B-3）。
+
+    背景：提名采纳（skill_nomination_dao.adopt）通道的内容是「凭指针定位的
+    记忆/raw 正文贴成 SKILL.md」，属于**未审核内容**——声明 scripts 即获得
+    代码执行面（任意代码注入），因此在采纳路径**强制调用**本函数，任何形态
+    （字符串 / 列表 / 字典 / 空值）只要键存在一律拒绝，先于 lint_skill 门禁。
+
+    Returns:
+        违规错误文案（人可读中文）；frontmatter 无 ``scripts`` 键时返回 None。
+    """
+    meta = frontmatter or {}
+    if not isinstance(meta, dict):
+        return "frontmatter 非法（应为键值映射），提名采纳拒绝"
+    if "scripts" in meta:
+        return (
+            "frontmatter 禁止声明 scripts（提名采纳通道不接受任何可执行声明，"
+            "防任意代码注入；确需脚本资产请走正式技能写入通道并人工审核）"
+        )
+    return None
 
 
 def lint_skill(meta, body: str, name: str, existing_names,

@@ -1,0 +1,382 @@
+# -*- coding: utf-8 -*-
+"""engine/route_rules.py：零 LLM 六值路由判定（SGME 2.1 WP3，方案 §2.1 / §2.4 / §3.4 / §10.2）。
+
+定位（B-1「唯一判定流程」）
+--------------------------
+``decide_route(item)`` 是 SGME 2.1 对「候选信息该去哪」的**唯一**规则判定入口：
+
+- 零 LLM：全部判据都是字符级/正则级可执行规则（S-1 修复——第四类 discard 必须规则可判，
+  不许模型「感觉没价值」）；
+- 六值 route：``memory / wiki / skill / project / discard / constraint``（附录 E-2），
+  外加哨兵 ``PENDING_ROUTE``——判不了的一律进人工分类队列（routing_inbox，
+  pending_kind='route'），**绝不静默丢，也绝不猜**（G-B3：ideas 创意类已定案「不猜交人工」）；
+- 判定顺序固定为 Q1（绑情境？）→ Q1a（约束类？）→ Q2（形态：事实/方法/经历）→
+  Q3（谁保证：助手科普 / raw 产物 → discard），与方案 §2.1 唯一流程一一对应。
+
+判定树（伪代码）
+----------------
+::
+
+    decide_route(item):
+        content 为空 / item 非法                → PENDING_ROUTE
+        ① ideas 标签 或 type=想法/idea          → PENDING_ROUTE idea_requires_user   # 不许 discard
+        ② Q3 raw 产物：命令行 / 报错栈 / 代码原文 → discard raw_artifact
+        ③ type=state（一次性中间态）            → discard state_not_longterm（§3.4 第一类）
+        ④ 旧标签 projects/tasks / 项目类型      → project project_status（§10.2 矩阵）
+        ⑤ Q1 绑情境（scope ∈ user/agent/project 或「我的…」self 归属）：
+              type=convention / 约束·习惯       → constraint（Q1a，§2.5 铁律独立层）
+              type=procedural                   → PENDING_ROUTE illegal_combination（§2.4 非法组合不猜）
+              type=semantic / episodic          → memory
+              type 缺失（2.0 存量）：约束措辞 → constraint；时间锚 → memory；其余 → memory
+          # 绑情境的事实/属性一律 memory（§2.4 查表：semantic+user/agent/project → Memory）
+        ⑥ Q2 不绑情境 → 形态判定（N-4 优先级：经历 > 方法 > 事实）：
+              第一人称 + 时间锚                  → memory episodic（G-B1 无主经历例外）
+              步骤连接词 / 可执行动作 / 可验证产出 → skill（§5.4 方法判据）
+              助手主动科普（未回答用户提问）      → discard assistant_lecture（Q3）
+              事实句式（是/属于/指的是…）        → wiki
+        ⑦ 第四类 discard（无信息量块，§3.4 用户裁定②）：
+              四条判据【全不命中】才 discard：①第一人称代词 ②系动词（是/有/在/会/能）
+              ③步骤连接词（先/再/然后/最后）④URL 或文件路径；
+              任一命中 → PENDING_ROUTE（判不了不许 discard）
+
+双轴兼容（2.0 → 2.1 过渡期）
+----------------------------
+类型输入同时接受 2.1 五值 ``type_axis``（semantic/episodic/procedural/convention/state）
+与 2.0 七值 ``type``（约束/习惯/偏好/状态/事实/经验/想法），经 ``_TYPE_ALIASES`` 归一；
+两轴并存期 ``type_axis`` 优先。scope 只认 2.1 四值（user/agent/project/none），
+2.0 存量无 scope → 按「不绑情境」走 Q2 形态判定。
+
+§2.4 联合查表示例（9 种合法组合 + PENDING + 兜底）
+--------------------------------------------------
+    >>> decide_route({"type": "semantic",   "scope": "user",    "content": "用户喜欢深色主题"})[0]
+    'memory'
+    >>> decide_route({"type": "semantic",   "scope": "agent",   "content": "我倾向用简洁的回复风格"})[0]
+    'memory'
+    >>> decide_route({"type": "semantic",   "scope": "project", "content": "SGME 的 /data 目录挂载在独立磁盘上"})[0]
+    'memory'
+    >>> decide_route({"type": "semantic",   "scope": "none",    "content": "SQLite 的 WAL 模式指的是一种日志机制"})[0]
+    'wiki'
+    >>> decide_route({"type": "episodic",   "scope": "user",    "content": "用户上次因为空库踩过坑"})[0]
+    'memory'
+    >>> decide_route({"type": "episodic",   "scope": "agent",   "content": "我今天被骂了一次"})[0]
+    'memory'
+    >>> decide_route({"type": "episodic",   "scope": "project", "content": "上周三 SGME 曾因锁超时宕机"})[0]
+    'memory'
+    >>> decide_route({"type": "episodic",   "scope": "none",    "content": "那次事故当时我们只能整夜回滚"})[0]
+    'memory'
+    >>> decide_route({"type": "procedural", "scope": "none",    "content": "先备份再迁移，最后重启服务验证"})[0]
+    'skill'
+    >>> decide_route({"type": "convention", "scope": "user",    "content": "所有回复必须用中文"})[0]
+    'constraint'
+    >>> decide_route({"type": "convention", "scope": "agent",   "content": "所有 agent 一律不得跳过测试提交"})[0]
+    'constraint'
+    >>> decide_route({"tags": ["ideas"], "content": "做一个自动浇花的机器人"})[0]
+    'PENDING_ROUTE'
+    >>> decide_route({"type": "procedural", "scope": "user",    "content": "先备份再迁移"})[0]
+    'PENDING_ROUTE'
+"""
+from __future__ import annotations
+
+import re
+
+#: PENDING_ROUTE 哨兵：判不了该去哪 → 落 routing_inbox（pending_kind='route'）等人工分类。
+#: 不是六值之一，调用方必须把它与六值显式区分（F-4：两个 PENDING 分开）。
+PENDING_ROUTE: str = "PENDING_ROUTE"
+
+#: 2.1 六值 route（附录 E-2；顺序仅作文档用途）
+ROUTE_VALUES: tuple[str, ...] = (
+    "memory", "wiki", "skill", "project", "discard", "constraint",
+)
+
+# ---------- 类型轴归一（双轴并存期：2.1 type_axis 优先，2.0 七值兼容） ----------
+_TYPE_ALIASES: dict[str, str] = {
+    # 2.1 五值（原样）
+    "semantic": "semantic",
+    "episodic": "episodic",
+    "procedural": "procedural",
+    "convention": "convention",
+    "state": "state",
+    # 2.0 七值（中文）→ 2.1 语义
+    "约束": "convention",
+    "习惯": "convention",
+    "偏好": "semantic",
+    "事实": "semantic",
+    "经验": "episodic",
+    "状态": "state",
+    "想法": "idea",
+    # 常见英文写法兜底
+    "fact": "semantic",
+    "preference": "semantic",
+    "experience": "episodic",
+    "habit": "convention",
+    "method": "procedural",
+    "idea": "idea",
+}
+
+#: 绑情境的 scope 白名单（Q1 判据）；none / 缺失 / 未知 → 不绑情境
+_BOUND_SCOPES: tuple[str, ...] = ("user", "agent", "project")
+
+# ---------- §3.4 第四类 discard 的四条判据（任一命中 → PENDING_ROUTE） ----------
+
+# ① 第一人称代词（中文按字匹配；英文按词边界，防 my/us 误中长单词）
+_FIRST_PERSON_RE = re.compile(
+    r"我|你|他|她|它|我们|你们|他们|她们|它们|\b(?:I|we|my|me|our|us)\b", re.IGNORECASE,
+)
+# ② 系动词（规范原文写死的五个字，子串匹配）
+_COPULA_CHARS: tuple[str, ...] = ("是", "有", "在", "会", "能")
+# ③ 步骤连接词（规范原文写死的四个词）
+_FOURTH_CLASS_STEPS: tuple[str, ...] = ("先", "再", "然后", "最后")
+# ④ URL 或文件路径（http/域名/盘符/常见 unix 目录/常见文件后缀）
+_URL_PATH_RE = re.compile(
+    r"https?://|www\.|[A-Za-z]:[\\/]"
+    r"|/(?:usr|var|etc|home|opt|data|tmp|app|root|Users|api|v1)/"
+    r"|[\w\-]+\.(?:py|js|ts|jsx|tsx|md|json|yaml|yml|txt|sh|bat|ps1|db|csv|log|html|css)\b",
+)
+
+# ---------- Q2 形态判据 ----------
+
+# 经历：第一人称 + 时间锚（两者同时命中才判 episodic）
+_TIME_ANCHOR_RE = re.compile(
+    r"今天|昨天|前天|刚才|当时|上次|上个月|上周|去年|今年|早上|上午|中午|下午|傍晚|晚上|凌晨"
+    r"|周[一二三四五六日天]|\d{4}-\d{2}-\d{2}|\d+月\d+[日号]|半小时前|几分钟前|小时前",
+)
+# 方法：步骤连接词（判据=能照着做）
+_STEP_CONNECTORS: tuple[str, ...] = (
+    "先", "再", "然后", "最后", "首先", "接着", "第一步", "第二步", "第三步", "步骤",
+)
+# 方法：可执行动作（祈使动词；英文带尾随空格防误中子串）
+_ACTION_VERBS: tuple[str, ...] = (
+    "打开", "运行", "执行", "安装", "卸载", "配置", "设置", "添加", "删除", "重启",
+    "切换", "点击", "输入", "调用", "启动", "停止", "编译", "部署",
+    "run ", "install ", "execute", "restart ", "deploy ", "click ", "config ",
+)
+# 方法：可验证产出（做完怎么算成功）
+_OUTPUT_MARKS: tuple[str, ...] = (
+    "验证", "确认", "成功标志", "即表示", "应输出", "应返回", "返回值", "预期结果", "退出码",
+)
+# 事实：事实句式（X 是/属于/指的是 Y）
+_FACT_MARKS: tuple[str, ...] = (
+    "指的是", "是指", "属于", "称为", "叫做", "意味着", "包括", "定义为", "表示", "是",
+)
+# Q3 助手主动科普的句式（配合 speaker=assistant 判定）
+_LECTURE_MARKS: tuple[str, ...] = (
+    "是指", "指的是", "是一种", "叫做", "被称为", "通常", "一般而言", "定义为", "属于",
+)
+
+# ---------- Q1a 约束措辞（type 缺失的 2.0 存量兜底） ----------
+_CONSTRAINT_MARKS: tuple[str, ...] = (
+    "必须", "务必", "禁止", "不要", "不能", "不得", "一定要", "一律", "只能",
+)
+
+# ---------- Q1 self 归属（显式 scope 缺失时的绑情境补充判据） ----------
+_SELF_ATTRIBUTION_RE = re.compile(r"我的|我们的")
+
+# ---------- Q3 raw 产物判据（命令 / 报错栈 / 代码原文） ----------
+_HAS_CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
+_STACK_MARKS: tuple[str, ...] = (
+    "Traceback (most recent call last)",
+    "Exception in thread",
+    "NullPointerException",
+    "Segmentation fault",
+    "SyntaxError",
+    "Stack trace",
+)
+_CMD_START_RE = re.compile(
+    r"^(?:sudo\s+)?(?:npm|npx|pnpm|yarn|pip3?|python3?|node|git|curl|wget|docker|kubectl"
+    r"|make|cmake|cargo|go|mvn|gradle|bash|sh|ls|cd|mkdir|rm|cp|mv|cat|echo)\b",
+)
+
+
+def _normalize_type(raw: object) -> str:
+    """类型轴归一：2.1 五值 / 2.0 七值 / 英文别名 → 内部语义值；未知值原样返回。"""
+    if raw is None:
+        return ""
+    value = str(raw).strip().lower()
+    return _TYPE_ALIASES.get(value, value)
+
+
+def _normalize_scope(raw: object) -> str:
+    """scope 归一：只认 2.1 四值；None/缺失/未知 → 空串（按不绑情境走 Q2）。"""
+    if raw is None:
+        return ""
+    value = str(raw).strip().lower()
+    return value if value in (*_BOUND_SCOPES, "none") else ""
+
+
+def _collect_tags(item: dict) -> set[str]:
+    """tags/dimensions 归一为小写字符串集合（ideas 标签与旧标签 projects/tasks 检测用）。"""
+    raw = item.get("tags") or item.get("dimensions") or []
+    if isinstance(raw, str):
+        raw = [p for p in raw.split(",") if p.strip()]
+    return {str(t).strip().lower() for t in raw if str(t).strip()}
+
+
+def _is_raw_artifact(content: str) -> bool:
+    """Q3：命令原文 / 报错栈 / 代码原文 → raw_artifact（§3.4 第二类 discard 判据）。
+
+    - 正文含代码围栏（```）或典型报错栈标记 → 直接判；
+    - 纯 ASCII 内容（无任何中文字符）且首行是常见命令开头 → 工具调用原文，判。
+      有中文叙述的内容不套命令前缀判据（「git rebase 要小心」是经验不是原文）。
+    """
+    if "```" in content:
+        return True
+    if any(mark in content for mark in _STACK_MARKS):
+        return True
+    if not _HAS_CHINESE_RE.search(content):
+        for line in content.splitlines():
+            line = line.strip()
+            if line:
+                return bool(_CMD_START_RE.match(line))
+    return False
+
+
+def _is_episodic_form(content: str) -> bool:
+    """Q2 经历判据：第一人称代词 + 时间锚同时命中。"""
+    return bool(_FIRST_PERSON_RE.search(content) and _TIME_ANCHOR_RE.search(content))
+
+
+def _is_procedural_form(content: str) -> bool:
+    """Q2 方法判据（§5.4）：步骤连接词，或「可执行动作 + 可验证产出」组合。
+
+    单个动作动词不足以判方法（叙述里带一个动词太常见）；要求步骤词直接命中，
+    或动作动词 ≥2 个 / 动作动词与产出标记同时出现。
+    """
+    if any(w in content for w in _STEP_CONNECTORS):
+        return True
+    verbs = sum(1 for v in _ACTION_VERBS if v in content)
+    marks = sum(1 for m in _OUTPUT_MARKS if m in content)
+    return verbs >= 2 or (verbs >= 1 and marks >= 1)
+
+
+def _is_fact_form(content: str) -> bool:
+    """Q2 事实判据：事实句式（X 是/属于/指的是 Y）。「是什么」→ wiki。"""
+    return any(mark in content for mark in _FACT_MARKS)
+
+
+def _is_assistant_lecture(item: dict, content: str) -> bool:
+    """Q3：助手主动科普（用户没问）→ discard。
+
+    只有当条目明确标记说话方为 assistant/agent（speaker/source_role/role）时才启用：
+    无说话方信息时不猜（宁进 PENDING_ROUTE）。助手复述用户的话（含第一人称）不算科普。
+    """
+    speaker = str(
+        item.get("speaker") or item.get("source_role") or item.get("role") or ""
+    ).strip().lower()
+    if speaker not in ("assistant", "agent", "ai"):
+        return False
+    if _FIRST_PERSON_RE.search(content):
+        return False  # 第一人称 = 助手自己的经历/态度，不是科普
+    return any(mark in content for mark in _LECTURE_MARKS)
+
+
+def _is_information_free(content: str) -> bool:
+    """§3.4 第四类 discard 判据（可执行版）：**四条全不命中**才是无信息量块。
+
+    ① 第一人称代词 ② 系动词（是/有/在/会/能）③ 步骤连接词（先/再/然后/最后）
+    ④ URL 或文件路径。任一命中 → 有信息量（返回 False，调用方落 PENDING_ROUTE）。
+    """
+    if _FIRST_PERSON_RE.search(content):
+        return False
+    if any(c in content for c in _COPULA_CHARS):
+        return False
+    if any(w in content for w in _FOURTH_CLASS_STEPS):
+        return False
+    if _URL_PATH_RE.search(content):
+        return False
+    return True
+
+
+def decide_route(item: dict) -> tuple[str, str, float]:
+    """零 LLM 判定一条候选信息的六值路由（B-1 唯一判定流程，见模块 docstring）。
+
+    Args:
+        item: 候选信息字典。识别的键（全部可选，缺失按兜底判据走）：
+            - ``content``（str）：正文，判定的主要输入；
+            - ``type_axis`` / ``type``（str）：2.1 五值或 2.0 七值，type_axis 优先；
+            - ``scope``（str）：user / agent / project / none；
+            - ``tags`` / ``dimensions``（list[str] | str）：标签（ideas / projects / tasks）；
+            - ``speaker`` / ``source_role`` / ``role``（str）：说话方（assistant 科普判定）。
+
+    Returns:
+        ``(route, reason, confidence)`` 三元组：
+
+        - route：六值 ``memory/wiki/skill/project/discard/constraint`` 或哨兵
+          ``PENDING_ROUTE``（落 routing_inbox pending_kind='route' 等人工分类）；
+        - reason：机器可读英文短语（写入 routing_inbox.route_reason）；
+        - confidence：0-1 判定置信度（PENDING_ROUTE 恒为低值或 1.0 的「确定要人工」）。
+
+    不抛异常：非法输入（None / 非字典 / 空正文）一律返回 PENDING_ROUTE——
+    路由判定是流水线旁路，绝不让脏数据打断提炼主流程。
+    """
+    # ⓪ 非法输入不抛：一律 PENDING_ROUTE 交人工（守门不是本层职责）
+    if not isinstance(item, dict):
+        return (PENDING_ROUTE, "invalid_input", 0.5)
+    content = str(item.get("content") or "").strip()
+    if not content:
+        return (PENDING_ROUTE, "empty_content", 0.5)
+
+    tags = _collect_tags(item)
+    type_axis = _normalize_type(item.get("type_axis") or item.get("type"))
+    scope = _normalize_scope(item.get("scope"))
+
+    # ① ideas 标签 / 创意类 → PENDING_ROUTE（G-B3 定案：不猜交人工，**不许 discard**）
+    if "ideas" in tags or type_axis == "idea":
+        return (PENDING_ROUTE, "idea_requires_user", 1.0)
+
+    # ② Q3：命令原文 / 报错栈 / 代码原文 → discard（§3.4 第二类）
+    if _is_raw_artifact(content):
+        return ("discard", "raw_artifact", 0.9)
+
+    # ③ type=state：一次性中间态不落长期（§2.3；§3.4 第一类 discard 来源）
+    if type_axis == "state":
+        return ("discard", "state_not_longterm", 0.9)
+
+    # ④ 项目状态（§10.2 矩阵：旧标签 projects/tasks / 项目类型）→ project
+    if type_axis == "project" or tags & {"projects", "tasks"}:
+        return ("project", "project_status", 0.85)
+
+    # ⑤ Q1：内容是否绑定情境（显式 scope，或明确的 self 归属「我的…」）
+    bound_scope = scope if scope in _BOUND_SCOPES else (
+        "user" if _SELF_ATTRIBUTION_RE.search(content) else None
+    )
+    if bound_scope is not None:
+        # Q1a：约束 / 规则类 → constraint（§2.5：铁律独立层，不进记忆池不进技能库）
+        if type_axis == "convention":
+            return ("constraint", "convention_bound", 0.95)
+        if type_axis == "procedural":
+            # §2.4：非法组合（procedural+user/agent/project）直接拒绝，不猜
+            return (PENDING_ROUTE, "illegal_combination", 0.5)
+        if type_axis == "semantic":
+            return ("memory", "semantic_bound", 0.95)
+        if type_axis == "episodic":
+            return ("memory", "episodic_bound", 0.95)
+        # 类型轴缺失（2.0 存量）：按内容判据兜底；绑情境的事实/属性一律 memory
+        if any(m in content for m in _CONSTRAINT_MARKS):
+            return ("constraint", "convention_markers_bound", 0.8)
+        if _TIME_ANCHOR_RE.search(content):
+            return ("memory", "episodic_bound_form", 0.8)
+        return ("memory", "semantic_bound_form", 0.8)
+
+    # ⑥ Q2：不绑情境 → 看形态（N-4 优先级：经历 > 方法 > 事实）
+    if _is_episodic_form(content):
+        # G-B1：无主经历例外，episodic 允许 scope=none 落 memory（记 source_ref）
+        return ("memory", "episodic_form", 0.8)
+    if _is_procedural_form(content):
+        return ("skill", "procedural_form", 0.8)
+    if _is_assistant_lecture(item, content):
+        return ("discard", "assistant_lecture", 0.85)
+    if _is_fact_form(content):
+        return ("wiki", "fact_form", 0.8)
+
+    # ⑦ 第四类 discard（无信息量块）：四条全不命中才 discard，任一命中 → PENDING_ROUTE
+    #    （§3.4 用户裁定②：判不了的一律 PENDING_ROUTE，不许 discard）
+    if _is_information_free(content):
+        return ("discard", "no_information", 0.85)
+    return (PENDING_ROUTE, "unclassified", 0.5)
+
+
+__all__ = [
+    "PENDING_ROUTE",
+    "ROUTE_VALUES",
+    "decide_route",
+]
