@@ -99,8 +99,8 @@ HTTP 层零依赖；MCP 层需 mcp 库，用 `<project-root>/.venv/Scripts/pytho
 | 6 | wiki_search | HTTP | `wiki-search "<q>"` |
 | 7 | wiki_pages | HTTP | `wiki-pages` |
 | 8 | wiki_page | HTTP | `wiki-page <page_id>` |
-| 9 | wiki_page_add | HTTP | `wiki-page-add --title … --content …` |
-| 10 | wiki_page_update | HTTP | `wiki-page-update --page-id … --content …` |
+| 9 | wiki_page_add | HTTP | `wiki-page-add --title … --content … --session-ids s1,s2`（2.1 出处铁律：--session-ids/--source-url/--source-file 至少其一） |
+| 10 | wiki_page_update | HTTP | `wiki-page-update --page-id … --content … [--session-ids s1]`（可选出处追加） |
 | 11 | wiki_evolve_trigger | MCP | `wiki-evolve-trigger` |
 | 12 | memory_get | HTTP | `memory-get <id>` |
 | 13 | memory_reject | HTTP | `memory-reject <id> --reason …` |
