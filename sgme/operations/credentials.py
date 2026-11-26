@@ -635,6 +635,8 @@ def write_credential(
     # T-449：写入成功后同步运行时环境变量（轮换免重启；唯一真源语义）
     if value is not None:
         _sync_value_to_environ_after_write(creds_conn, name)
+    _publish_changed(creds_conn, name, "write")
+    _publish_changed(creds_conn, name, "write")
 
     return OperationResult.succeed(
         {
@@ -661,6 +663,26 @@ def _sync_value_to_environ_after_write(creds_conn: sqlite3.Connection, name: str
         sync_single(name, cred.decrypt_value(row["value_cipher"]))
     except Exception:  # noqa: BLE001 —— 运行时联动是旁路
         logger.warning("凭据 %s 写入后运行时环境变量同步失败（忽略）", name, exc_info=True)
+
+
+def _publish_changed(creds_conn: sqlite3.Connection, key_name: str, action: str) -> None:
+    """T-449「保证 agent 都知道真源」缺口 B（2026-11-26）：写/删/恢复发布
+    ``credential_updated`` 信号——已 export 本地缓存的 agent 收到信号即知
+    「真源变了，重新 export」（此前轮换后缓存静默过期）。
+
+    发布失败仅告警（旁路）；signal 保留 anomaly_days 由消费端清理策略管辖。
+    """
+    try:
+        from sgme.signal import engine as signal_engine
+
+        signal_engine.publish(
+            "credential_updated", "credentials",
+            {"key_name": key_name, "action": action,
+             "hint": "凭据真源已变更——本地 .env 缓存若含此键请重新 sgme-cred export"},
+            creds_conn,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 信号是旁路
+        logger.warning("credential_updated 信号发布失败（忽略）: %s err=%s", key_name, exc)
 
 
 def put_file(
@@ -908,6 +930,7 @@ def delete_credential(
     # T-449（2026-11-26 用户拍板「不要双轨，credentials.db 即唯一真源」）：
     # 软删后运行时环境变量同步移除——LLM 链立刻感知 Key 失效（唯一真源语义）。
     remove_from_environ(name)
+    _publish_changed(creds_conn, name, "delete")
     return OperationResult.succeed({"ok": True, "key_name": name, "changed": changed})
 
 
@@ -947,6 +970,7 @@ def restore_credential(
             sync_single(name, cred.decrypt_value(row["value_cipher"]))
     except Exception:  # noqa: BLE001 —— 运行时联动是旁路，失败不影响 DB 事务结果
         logger.warning("凭据恢复后运行时环境变量同步失败（忽略）: %s", name, exc_info=True)
+    _publish_changed(creds_conn, name, "restore")
     return OperationResult.succeed({"ok": True, "key_name": name, "changed": changed})
 
 
