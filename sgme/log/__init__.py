@@ -87,6 +87,8 @@ def setup(
                或 int 数值（如 logging.DEBUG）；缺省 "INFO"。
         format: "console"（默认，人类可读文本，可带颜色）或 "json"（结构化）。
         output: None=标准输出；str=日志文件路径（自动建目录）；
+                "both:<路径>"=stdout+文件双写（T-448③，容器部署推荐——
+                docker logs 与文件同时可见）；
                 logging.Handler=自定义 handler 实例。
 
     幂等性：每次调用先移除上一轮由 setup() 安装的 handler，再安装新的，
@@ -114,28 +116,51 @@ def setup(
         root.removeHandler(h)
     _MANAGED_HANDLERS.clear()
 
-    # 3) 构建目标 handler（output: None=stdout / str=文件 / Handler=自定义）
+    # 3) 构建目标 handler（output: None=stdout / str=文件 / Handler=自定义 /
+    #    "both:<path>"=stdout+文件双写（T-448③：容器内 stdout 与文件二选一导致
+    #    worker 日志对 docker logs 不可见，排障必须进容器读文件——双写治盲区））
+    handlers: list[logging.Handler] = []
+    color = False
     if out is None:
         color = bool(getattr(sys.stdout, "isatty", lambda: False)())
-        handler: logging.Handler = logging.StreamHandler(sys.stdout)
+        handlers.append(logging.StreamHandler(sys.stdout))
+    elif isinstance(out, str) and out.startswith("both:"):
+        # 双写：stdout + 文件（T-448③）。stdout 侧按 tty 决定颜色，文件侧不带颜色。
+        path = Path(out[len("both:"):])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stdout_color = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        h_out = logging.StreamHandler(sys.stdout)
+        h_out.setFormatter(formatter.make_formatter(fmt, color=stdout_color))
+        h_out.setLevel(logging.NOTSET)
+        setattr(h_out, _MARK, True)
+        root.addHandler(h_out)
+        _MANAGED_HANDLERS.append(h_out)
+        h_file = logging.FileHandler(path, encoding="utf-8")
+        h_file.setFormatter(formatter.make_formatter(fmt, color=False))
+        h_file.setLevel(logging.NOTSET)
+        setattr(h_file, _MARK, True)
+        root.addHandler(h_file)
+        _MANAGED_HANDLERS.append(h_file)
+        root.setLevel(level_int)
+        _CONFIGURED = True
+        return
     elif isinstance(out, str):
         path = Path(out)
         path.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(path, encoding="utf-8")
-        color = False
+        handlers.append(logging.FileHandler(path, encoding="utf-8"))
     elif isinstance(out, logging.Handler):
-        handler = out
-        color = False
+        handlers.append(out)
     else:
         raise TypeError(
-            f"output 必须为 None / str 路径 / logging.Handler，收到: {type(out).__name__}"
+            f"output 必须为 None / str 路径 / \"both:<path>\" / logging.Handler，收到: {type(out).__name__}"
         )
 
     # 4) 挂 formatter 并安装到根 logger
-    handler.setFormatter(formatter.make_formatter(fmt, color=color))
-    handler.setLevel(logging.NOTSET)  # 不在 handler 层过滤，级别统一由根 logger 控制
-    setattr(handler, _MARK, True)
-    root.addHandler(handler)
+    for handler in handlers:
+        handler.setFormatter(formatter.make_formatter(fmt, color=color))
+        handler.setLevel(logging.NOTSET)  # 不在 handler 层过滤，级别统一由根 logger 控制
+        setattr(handler, _MARK, True)
+        root.addHandler(handler)
+        _MANAGED_HANDLERS.append(handler)
     root.setLevel(level_int)
-    _MANAGED_HANDLERS.append(handler)
     _CONFIGURED = True

@@ -452,6 +452,20 @@ def commit_with_chunk_queue(
         result.status = "partial"
         return "blocked"
 
+    # T-448①：块级失败必发 anomaly_warn——昨晚（2026-11-25）chunk_time 接线缺失
+    # 导致全部块失败数小时零告警（只有 WARNING 进日志文件），靠人工巡检才发现。
+    # signal 引擎自带 30min suppress_hint（同源同类型），连续重提不会刷屏。
+    _publish_refine_anomaly(
+        "refine_block_failures",
+        {
+            "file_id": getattr(result, "file_id", "?"),
+            "failed_chunks": failed,
+            "chunk_total": int(getattr(result, "chunk_total", 0) or 0),
+            "action": "replay_or_blocked",
+        },
+        mem_conn,
+    )
+
     if (
         _chunk_replay_enabled(cfg)
         and failed <= _chunk_replay_max_failures(cfg)
@@ -476,6 +490,25 @@ def commit_with_chunk_queue(
         getattr(result, "file_id", "?"), failed, int(getattr(result, "chunk_total", 0) or 0),
     )
     return "blocked"
+
+
+def _publish_refine_anomaly(
+    source: str,
+    payload: dict,
+    mem_conn: sqlite3.Connection | None,
+) -> None:
+    """提炼侧 anomaly_warn 发布助手（T-448）：失败不阻塞主链，连接缺失直接跳过。
+
+    与 refine_dao 收敛告警同款延迟导入（data → 上层不静态依赖）；发布失败仅日志。
+    """
+    if mem_conn is None:
+        return
+    try:
+        from sgme.signal import engine as signal_engine
+
+        signal_engine.publish("anomaly_warn", source, payload, mem_conn)
+    except Exception as exc:  # noqa: BLE001——告警是旁路，绝不影响提炼主链
+        logger.warning("提炼告警发布失败（忽略）: source=%s err=%s", source, exc)
 
 
 def refine_one(

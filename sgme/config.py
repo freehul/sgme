@@ -726,6 +726,9 @@ DEFAULT_REFINE_CONFIG = {
     # raw_files.status='error' 终止 batch_scan 重扫；成功（commit_refine）清零。
     # 背景：块级失败文件此前保持 status=new 无限重试，实测空转 5 天 / 4.9 万次。
     "max_file_attempts": 5,
+    # T-448④（2026-11-26）：队列积压告警阈值——queue_depth ≥ 该值时心跳发
+    # anomaly_warn（source=refine_queue_backlog）；昨晚瘫痪事故 queue 涨到 17 零告警。
+    "queue_alert_threshold": 20,
     # E4 体积闸（2026-11-05，B312 待办 2）：单文件超过该字节数 → 直接标 error +
     # last_error='file_too_large'，不进 LLM（不消耗模型额度）。
     # 背景：>10MB 文件反复超时，3 个超大文件占失败风暴 92%。0 或负数 = 关闭体积闸。
@@ -1691,6 +1694,11 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
         val = user_cfg.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
             base[key] = val
+    # T-448④（2026-11-26）：队列积压告警阈值（check_heartbeat 消费；
+    # 不在合并表 → sgme.yaml 里写了也会被静默丢弃，同 B121 系列缺陷）
+    q_thr = user_cfg.get("queue_alert_threshold")
+    if isinstance(q_thr, int) and not isinstance(q_thr, bool) and q_thr >= 1:
+        base["queue_alert_threshold"] = q_thr
     return base
 
 

@@ -468,6 +468,27 @@ def _is_duplicate_warn(
         return False
 
 
+def _publish_health_anomaly(
+    mem_conn: sqlite3.Connection,
+    source: str,
+    payload: dict[str, Any],
+) -> None:
+    """T-448：心跳侧 anomaly_warn 发布助手（refine_error_rate / refine_queue_backlog）。
+
+    发布失败仅日志不抛异常；30min 抑制窗口由 signal 引擎的 suppress_hint 语义承担
+    （发布侧不合并，消费端按最近同源事件时间自行抑制——§11.1）。
+    """
+    try:
+        from sgme.signal import engine as signal_engine
+
+        signal_engine.publish(
+            event_type="anomaly_warn", source=source, payload=payload,
+            mem_conn=mem_conn,
+        )
+    except Exception as e:
+        logger.warning("anomaly_warn 发布失败（source=%s，不阻塞）: %s", source, e)
+
+
 def check_heartbeat(
     mem_conn: sqlite3.Connection,
     session_conn: sqlite3.Connection,
@@ -515,6 +536,60 @@ def check_heartbeat(
     llm_ok = bool(llm_info.get("available"))
     heartbeat_ok = (not stalled) and llm_ok
 
+    # ---- T-448②：错误率快通道告警 ----
+    # 水位停摆阈值默认 24h 太迟钝（2026-11-25 chunk_time 瘫痪事故 24h 内零告警）：
+    # 近 1h 窗口的 refine_runs error 率是「链路刚断」的最灵敏信号——最近 1h 内
+    # error ≥5（半数失败）或 drop_batch ≥1（全链降级）即告警，不等 24h 水位超时。
+    refine_error_rate: dict[str, Any] | None = None
+    try:
+        from sgme.data import refine_dao as _refine_dao
+
+        runs_1h = _refine_dao.runs_summary(mem_conn, window_hours=1)
+        err_w = int(runs_1h.get("error_window") or 0)
+        drop_w = int(runs_1h.get("drop_batch_window") or 0)
+        error_rate_hot = err_w >= 5 or drop_w >= 1
+        refine_error_rate = {
+            "error_window_1h": err_w,
+            "drop_batch_window_1h": drop_w,
+            "error_rate_hot": error_rate_hot,
+        }
+    except Exception as e:  # noqa: BLE001——观测是增强，查询失败不阻塞心跳
+        logger.warning("错误率快通道查询失败（跳过）: %s", e)
+
+    # ---- T-448④：队列积压告警 ----
+    # queue_depth 高于阈值（refine.queue_alert_threshold 默认 20）时告警。
+    # 昨晚事故 queue_depth 涨到 17 无任何信号，靠人工巡检发现。
+    try:
+        queue_threshold = int(
+            ((cfg or {}).get("refine") or {}).get("queue_alert_threshold") or 20
+        )
+    except (TypeError, ValueError):
+        queue_threshold = 20
+    queue_backlog = queue_depth >= queue_threshold
+
+    # B2/B4 任一命中 → 独立发布 anomaly_warn（发布侧 30min suppress_hint 自带去重；
+    # 与下面的 stalled/llm 告警分 source，互不抑制）
+    if refine_error_rate and refine_error_rate.get("error_rate_hot"):
+        _publish_health_anomaly(
+            mem_conn, "refine_error_rate",
+            {
+                **refine_error_rate,
+                "queue_depth": queue_depth,
+                "last_refined_at": last_refined,
+                "note": "近 1h 提炼错误率超阈值（链路可能刚断，比水位停摆灵敏）",
+            },
+        )
+    if queue_backlog:
+        _publish_health_anomaly(
+            mem_conn, "refine_queue_backlog",
+            {
+                "queue_depth": queue_depth,
+                "threshold": queue_threshold,
+                "last_refined_at": last_refined,
+                "note": "提炼队列积压超阈值（可能消费端停摆或写入洪峰）",
+            },
+        )
+
     # 异常时发布 anomaly_warn（不抛异常）
     if not heartbeat_ok:
         payload: dict[str, Any] = {
@@ -560,4 +635,8 @@ def check_heartbeat(
         # T-12 新增（附加字段，历史契约字段不动）：序号水位空转标记 + 明细
         "seq_stalled": seq_stalled,
         "seq_progression": seq_info,
+        # T-448 新增（附加字段）：错误率快通道 + 队列积压观测（契约外增强）
+        "refine_error_rate": refine_error_rate,
+        "queue_backlog": queue_backlog,
+        "queue_alert_threshold": queue_threshold,
     }
