@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import sqlite3
 from datetime import UTC, datetime
@@ -631,6 +632,10 @@ def write_credential(
         logger.exception("凭据写入失败（已回滚）")
         return OperationResult.fail(ERR_INTERNAL, f"凭据写入失败（已回滚）: {e}")
 
+    # T-449：写入成功后同步运行时环境变量（轮换免重启；唯一真源语义）
+    if value is not None:
+        _sync_value_to_environ_after_write(creds_conn, name)
+
     return OperationResult.succeed(
         {
             "ok": True,
@@ -642,6 +647,20 @@ def write_credential(
             "expires_at": final_exp,
         }
     )
+
+
+def _sync_value_to_environ_after_write(creds_conn: sqlite3.Connection, name: str) -> None:
+    """T-449 写路径联动助手：写入成功后同步运行时环境变量（解密失败仅告警）。
+
+    只处理值型凭据（file 类型无环境变量语义）；联动失败不影响 DB 事务结果。
+    """
+    try:
+        row = dao.get_credential(creds_conn, name, include_deleted=False)
+        if row is None or (row.get("cred_type") or "") == CRED_TYPE_FILE:
+            return
+        sync_single(name, cred.decrypt_value(row["value_cipher"]))
+    except Exception:  # noqa: BLE001 —— 运行时联动是旁路
+        logger.warning("凭据 %s 写入后运行时环境变量同步失败（忽略）", name, exc_info=True)
 
 
 def put_file(
@@ -886,6 +905,9 @@ def delete_credential(
             pass
         logger.exception("凭据软删失败（已回滚）")
         return OperationResult.fail(ERR_INTERNAL, f"凭据删除失败（已回滚）: {e}")
+    # T-449（2026-11-26 用户拍板「不要双轨，credentials.db 即唯一真源」）：
+    # 软删后运行时环境变量同步移除——LLM 链立刻感知 Key 失效（唯一真源语义）。
+    remove_from_environ(name)
     return OperationResult.succeed({"ok": True, "key_name": name, "changed": changed})
 
 
@@ -918,7 +940,94 @@ def restore_credential(
             pass
         logger.exception("凭据恢复失败（已回滚）")
         return OperationResult.fail(ERR_INTERNAL, f"凭据恢复失败（已回滚）: {e}")
+    # T-449：恢复后同步回运行时环境变量（唯一真源语义；解密失败仅告警不回滚 DB）。
+    try:
+        row = dao.get_credential(creds_conn, name, include_deleted=False)
+        if row is not None:
+            sync_single(name, cred.decrypt_value(row["value_cipher"]))
+    except Exception:  # noqa: BLE001 —— 运行时联动是旁路，失败不影响 DB 事务结果
+        logger.warning("凭据恢复后运行时环境变量同步失败（忽略）: %s", name, exc_info=True)
     return OperationResult.succeed({"ok": True, "key_name": name, "changed": changed})
+
+
+# ---------- 运行时环境变量联动（T-449，2026-11-26） ----------
+#
+# 用户拍板：**credentials.db 是唯一真源，不要双轨**。此前 LLM 链运行时
+# （provider 层 os.environ.get(api_key_env)）只读容器 env（compose env_file
+# docker.env），真源里新增/轮换的 Key 不会生效（zhipu 换 Key 需手改
+# docker.env + compose 重建容器的双轨操作即由此而来）。
+#
+# 联动语义（单向：真源 → 运行时缓存视图）：
+# - 启动：app lifespan 建立凭据连接后 inject_into_environ（overwrite=True，
+#   真源覆盖 docker.env 同名键——「唯一真源」语义落地；docker.env 中
+#   不在真源的键（SGME_ADMIN_KEY / SGME_AGENT_KEY / 主密钥等 bootstrap 项）
+#   不受影响）；
+# - 写（write_credential）：成功且带 value → sync_single 即时生效（轮换免重启）；
+# - 软删：remove_from_environ（LLM 链立刻感知失效）；
+# - 恢复：解密后 sync_single 回填。
+# provider 层读法（os.environ.get）零改动——os.environ 只是「运行时缓存视图」，
+# 权威永远在真源；注入过的键记入 _RUNTIME_INJECTED 供删除时精准回收。
+
+_RUNTIME_INJECTED: set[str] = set()
+
+
+def inject_into_environ(
+    creds_conn: sqlite3.Connection, *, overwrite: bool = True
+) -> list[str]:
+    """启动注入：全部 active 值型凭据解密后写入 os.environ（真源 → 运行时）。
+
+    Args:
+        creds_conn: credentials.db 连接。
+        overwrite: True（默认）= 真源覆盖容器 env 同名键（docker.env 的 LLM Key
+            退化为 bootstrap 兜底，实现「唯一真源」）；False = 仅补缺（docker.env
+            优先，兼容灰度）。
+
+    Returns:
+        注入的 key_name 列表（file 类型/解密失败跳过——失败仅日志不上抛，
+        启动联动是增强而非门禁；主密钥门禁由 decrypt_value 自身抛错兜底）。
+    """
+    injected: list[str] = []
+    try:
+        rows = dao.list_credentials(creds_conn, include_deleted=False)
+    except Exception:  # noqa: BLE001 —— 启动联动失败不阻塞进程（env 兜底仍在）
+        logger.warning("凭据真源启动注入失败（回退容器 env 兜底）", exc_info=True)
+        return injected
+    for row in rows:
+        if (row.get("cred_type") or "") == CRED_TYPE_FILE:
+            continue  # file 类型不是环境变量语义
+        name = row["key_name"]
+        if not overwrite and name in os.environ and os.environ.get(name):
+            continue
+        try:
+            os.environ[name] = cred.decrypt_value(row["value_cipher"])
+        except Exception:  # noqa: BLE001 —— 单键解密失败不影响其余注入
+            logger.warning("凭据 %s 解密注入失败（跳过）", name, exc_info=True)
+            continue
+        _RUNTIME_INJECTED.add(name)
+        injected.append(name)
+    if injected:
+        logger.info("凭据真源启动注入完成: %d 键（唯一真源语义，覆盖容器 env 同名项）",
+                    len(injected))
+    return injected
+
+
+def sync_single(key_name: str, value: str) -> None:
+    """单键运行时联动（写/恢复路径）：立即写入 os.environ 并记录注入标记。
+
+    轮换免重启——write_credential 成功后调用即生效（provider 层每次调用
+    os.environ.get 都是最新值）。
+    """
+    os.environ[key_name] = value
+    _RUNTIME_INJECTED.add(key_name)
+    logger.info("凭据 %s 已同步运行时环境变量（真源联动）", key_name)
+
+
+def remove_from_environ(key_name: str) -> None:
+    """单键运行时回收（软删路径）：仅回收由真源注入过的键（bootstrap 不动）。"""
+    if key_name in _RUNTIME_INJECTED:
+        os.environ.pop(key_name, None)
+        _RUNTIME_INJECTED.discard(key_name)
+        logger.info("凭据 %s 已从运行时环境变量回收（真源软删联动）", key_name)
 
 
 # ---------- 投影 ----------

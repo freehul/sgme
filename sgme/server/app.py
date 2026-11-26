@@ -868,6 +868,18 @@ def create_app(
 
         credentials_conn = credentials_dao.connect_credentials(d)
 
+    # T-449（2026-11-26 用户拍板「不要双轨，credentials.db 即唯一真源」）：
+    # 启动时把真源全部 active 值型凭据解密注入 os.environ（overwrite=True——
+    # 真源覆盖 docker.env 同名 LLM Key，bootstrap 项不在真源故不受影响）。
+    # 写/删/恢复路径在 operations.credentials 内即时联动（轮换免重启）。
+    if credentials_conn is not None and (cfg.get("credentials") or {}).get("enabled", False):
+        try:
+            from sgme.operations import credentials as credentials_ops
+
+            credentials_ops.inject_into_environ(credentials_conn, overwrite=True)
+        except Exception:  # noqa: BLE001 —— 注入失败回退容器 env 兜底，不阻塞启动
+            logger.warning("凭据真源启动注入异常（回退容器 env 兜底）", exc_info=True)
+
     # 启动时导入注册表（幂等；YAML 为种子，DB 为运行时真相）
     memory_dao.import_registry(mem_conn, cfg["dimensions"], cfg["aliases"])
     # T-128：维度注册表一致性校验（防 B81 漏停用的复发）
