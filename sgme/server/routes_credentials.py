@@ -67,6 +67,21 @@ class CredentialWriteRequest(BaseModel):
 
 # ---------- 私有工具 ----------
 
+def _signal_changed(request: Request, key_name: str, action: str) -> None:
+    """T-449（2026-11-26）：真源变更 → credential_updated 信号（缺口 B 收口）。
+
+    在入口层接线（持 app.state.mem_conn——signal_events 在 memory.db；
+    2.2.2 曾在 operations 层用 creds_conn 发布 → 跨库表不存在静默丢失，端到端实锤）。
+    发布失败仅日志（旁路）。
+    """
+    try:
+        from sgme.operations.credentials import publish_changed
+
+        publish_changed(request.app.state.mem_conn, key_name, action)
+    except Exception:  # noqa: BLE001 —— 信号是旁路
+        pass
+
+
 def _creds_conn(request: Request) -> sqlite3.Connection:
     """取凭据库连接（模块停用/未接线时为 None——防御式守卫，正常路径不可达）。"""
     conn = getattr(request.app.state, "credentials_conn", None)
@@ -283,6 +298,9 @@ def write_credential(
         audit_admin_op(request, "credential_write", target=payload.key_name, result="fail")
         raise
     audit_admin_op(request, "credential_write", target=payload.key_name, result="success")
+    # T-449：真源变更 → credential_updated 信号（agent 订阅即知缓存过期，重新 export）
+    if payload.value is not None:  # 仅值变更（纯元数据更新不影响取用方）
+        _signal_changed(request, payload.key_name, "write")
     return http_payload(data)
 
 
@@ -301,6 +319,7 @@ def delete_credential(
         audit_admin_op(request, "credential_delete", target=key, result="fail")
         raise
     audit_admin_op(request, "credential_delete", target=key, result="success")
+    _signal_changed(request, key, "delete")
     return http_payload(data)
 
 
@@ -319,4 +338,5 @@ def restore_credential(
         audit_admin_op(request, "credential_restore", target=key, result="fail")
         raise
     audit_admin_op(request, "credential_restore", target=key, result="success")
+    _signal_changed(request, key, "restore")
     return http_payload(data)
