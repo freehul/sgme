@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { createWikiPage, exportWikiPage, getWikiPage, listWikiPages, type WikiPage } from '../../api/wiki'
 import { ApiError } from '../../api/client'
@@ -24,7 +24,16 @@ const newContent = ref('')
 const newCategory = ref('')
 const newTags = ref('')
 const newDescription = ref('')
+// 2.1 出处铁律（§5.3.1）：三选一必填，缺失服务端 422 ERR_WIKI_ORIGIN_REQUIRED
+const newSessionIds = ref('')
+const newSourceUrl = ref('')
+const newSourceFile = ref('')
 const busy = ref(false)
+
+// 出处三选一是否满足（会话ID列表 ≥1 / URL / 文件路径）
+const originFilled = computed(() => {
+  return newSessionIds.value.trim() !== '' || newSourceUrl.value.trim() !== '' || newSourceFile.value.trim() !== ''
+})
 
 const CATEGORY_COLOR: Record<string, string> = {
   skill: 'red',
@@ -95,16 +104,31 @@ async function doExport(p: WikiPage) {
 
 async function create() {
   if (!newTitle.value.trim() || !newContent.value.trim()) return
+  // 出处铁律前端校验：三选一必填（与服务端 422 同口径，提前拦截）
+  if (!originFilled.value) {
+    error.value = '出处三选一必填：会话 ID / 来源 URL / 来源文件，至少填一项（2.1 出处铁律）'
+    return
+  }
   busy.value = true
   error.value = ''
   try {
     const tags = newTags.value.trim() ? newTags.value.split(',').map(t => t.trim()).filter(Boolean) : []
+    // 出处组装：session_ids 非空走 origin；否则按填的来源定 source_type/url/file
+    const sessionIds = newSessionIds.value.trim()
+      ? newSessionIds.value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)
+      : []
+    const sourceUrl = newSourceUrl.value.trim() || null
+    const sourceFile = newSourceFile.value.trim() || null
     await createWikiPage({
       title: newTitle.value.trim(),
       content: newContent.value,
       category: newCategory.value.trim() || null,
       description: newDescription.value.trim() || null,
       tags,
+      source_type: sessionIds.length ? 'text' : sourceUrl ? 'url' : 'file',
+      source_url: sourceUrl,
+      source_file: sourceFile,
+      origin: sessionIds.length ? { session_ids: sessionIds } : null,
     })
     showNew.value = false
     newTitle.value = ''
@@ -112,6 +136,9 @@ async function create() {
     newCategory.value = ''
     newTags.value = ''
     newDescription.value = ''
+    newSessionIds.value = ''
+    newSourceUrl.value = ''
+    newSourceFile.value = ''
     await load()
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : String(e)
@@ -191,12 +218,24 @@ watch(() => route.query.page_id, (pid) => {
         <label>标签
           <input v-model="newTags" placeholder="逗号分隔（可选）" />
         </label>
+        <div class="origin-box">
+          <div class="origin-label">出处（三选一必填，2.1 出处铁律）</div>
+          <label>会话 ID
+            <input v-model="newSessionIds" placeholder="逗号/空格分隔，可多个（如 sess_20261125_xxx）" />
+          </label>
+          <label>来源 URL
+            <input v-model="newSourceUrl" placeholder="https://...（与会话 ID 二选一即可）" />
+          </label>
+          <label>来源文件
+            <input v-model="newSourceFile" placeholder="文件路径（与前两者三选一即可）" />
+          </label>
+        </div>
         <label>内容
           <textarea v-model="newContent" rows="10" placeholder="Markdown 内容（必填）" />
         </label>
         <div class="modal-actions">
           <button class="btn" @click="showNew = false">取消</button>
-          <button class="btn btn-primary" :disabled="busy || !newTitle.trim() || !newContent.trim()" @click="create">
+          <button class="btn btn-primary" :disabled="busy || !newTitle.trim() || !newContent.trim() || !originFilled" @click="create">
             {{ busy ? '创建中…' : '创建' }}
           </button>
         </div>
@@ -268,4 +307,8 @@ watch(() => route.query.page_id, (pid) => {
 .tag.cat-purple { background: rgba(99,102,241,.1); color: #6366F1; }
 .tag.cat-red { background: rgba(239,68,68,.1); color: #EF4444; }
 .tag.cat-neutral { background: var(--surface-muted); color: var(--text-muted); }
+/* 2.1 出处铁律：建页表单出处区块 */
+.origin-box { border: 1px dashed var(--divider); border-radius: 8px; padding: 10px 12px; margin: 4px 0 8px; }
+.origin-box .origin-label { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
+.origin-box label { margin-bottom: 6px; }
 </style>

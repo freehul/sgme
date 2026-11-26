@@ -99,6 +99,8 @@ function goSearch() {
           <RouterLink to="/memories"><span class="nav-ico">📖</span><span class="lbl">记忆浏览</span></RouterLink>
           <RouterLink to="/review"><span class="nav-ico">🕵</span><span class="lbl">待审候选</span></RouterLink>
           <RouterLink to="/near-dup"><span class="nav-ico">🔁</span><span class="lbl">近似重复</span></RouterLink>
+          <RouterLink to="/nominations"><span class="nav-ico">📮</span><span class="lbl">提名队列</span></RouterLink>
+          <RouterLink to="/timeline"><span class="nav-ico">🕰</span><span class="lbl">时间线</span></RouterLink>
           <RouterLink to="/cards"><span class="nav-ico">🪪</span><span class="lbl">关于你</span></RouterLink>
           <RouterLink to="/persona"><span class="nav-ico">🧭</span><span class="lbl">MBTI 与性格</span></RouterLink>
           <RouterLink to="/graph"><span class="nav-ico">🕸</span><span class="lbl">知识图谱</span></RouterLink>

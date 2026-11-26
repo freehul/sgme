@@ -48,12 +48,21 @@ export function exportWikiPage(pageId: string) {
 }
 
 // ---------- POST /v1/wiki/pages（T-55 wiki 直接写入，不走提炼） ----------
+// 2.1 出处铁律（§5.3.1）：origin.session_ids ≥1 或 source_url / source_file
+// 三者至少其一，否则 422 ERR_WIKI_ORIGIN_REQUIRED。
 export function createWikiPage(body: {
   title: string
   content: string
   category?: string | null
   tags?: string[]
   description?: string | null
+  source_type?: string // text / file / url
+  source_url?: string | null
+  source_file?: string | null
+  origin?: { session_ids: string[]; source_ref?: string } | null
+  references?: { type: string; value: string; ts?: string }[] | null
+  occurred_at?: string | null
+  time_kind?: string | null
 }) {
   return api.post<{ page_id: string; status: string }>('/v1/wiki/pages', body)
 }

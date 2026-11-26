@@ -143,3 +143,59 @@ export function restoreBackup(snapshot_id: string) {
 export function syncSkills(direction = 'both') {
   return api.post<Record<string, unknown>>('/v1/admin/skills/sync', { direction })
 }
+// ---------- 2.1 提名队列（WP3 路由规则化 / WP6 管理面） ----------
+// PENDING_ROUTE 人工分类队列（F-4：与既有低置信兜底队列 /v1/admin/inbox 互不可见）
+export interface PendingRouteEntry {
+  inbox_id: number
+  source_ref: string
+  source_type: string
+  content: string
+  route_guess: string | null
+  confidence: number
+  reason: string | null
+  status: string
+  pending_kind: string | null
+  route_reason: string | null
+  created_at: string
+}
+export interface PendingRoutePage {
+  items: PendingRouteEntry[]
+  count: number
+  total: number
+  limit: number
+  offset: number
+}
+export function listPendingRoute(limit = 50, offset = 0) {
+  const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  return api.get<PendingRoutePage>(`/v1/admin/pending-route?${qs.toString()}`)
+}
+// 人工收尾：resolved_to ∈ memory|wiki|skill|project|discard|constraint|<去向>
+export function resolvePendingRoute(entryId: number, resolvedTo: string, reviewer?: string) {
+  return api.post<{ entry_id: number; status: string; resolved_to: string; before_status: string }>(
+    `/v1/admin/pending-route/${entryId}/resolve`,
+    reviewer ? { resolved_to: resolvedTo, reviewer } : { resolved_to: resolvedTo },
+  )
+}
+
+// 技能提名指针队列（D-36：pending 列表含 age_days，30 天未采纳自动过期）
+export interface SkillNomination {
+  nomination_id: string
+  source_ref: string
+  chunk_id: string | null
+  content_hash: string | null
+  status: string
+  created_at: string
+  adopted_at: string | null
+  content_excerpt: string | null
+  age_days: number | null
+}
+export interface SkillNominationsPage {
+  items: SkillNomination[]
+  count: number
+  by_status: Record<string, number>
+  expired_this_call: number
+  retention_days: number
+}
+export function listSkillNominations(limit = 50) {
+  return api.get<SkillNominationsPage>(`/v1/admin/skill-nominations?limit=${limit}`)
+}
