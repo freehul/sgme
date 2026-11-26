@@ -208,9 +208,10 @@ def _auth_probe_provider(info: dict[str, Any]) -> dict[str, Any]:
     base = (info.get("base_url") or "").rstrip("/")
     if not base:
         return {"available": False, "error": "缺 base_url", "auth_checked": True}
-    model = info.get("default_model")
+    # 模型字段双兼容：providers.yaml 连接表用 default_model，链节点用 model（T-441 实测）
+    model = info.get("default_model") or info.get("model")
     if not model:
-        return {"available": False, "error": "缺 default_model", "auth_checked": True}
+        return {"available": False, "error": "缺 default_model/model", "auth_checked": True}
     key_env = info.get("api_key_env")
     key = os.environ.get(key_env) if key_env else None
     if not key:
