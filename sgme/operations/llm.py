@@ -15,6 +15,7 @@ providers.yaml 连接字段生成）。本模块**只读**，不承载任何写�
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -189,6 +190,56 @@ def _probe_provider(info: dict[str, Any]) -> dict[str, Any]:
         return {"available": False, "error": f"HTTP {resp.status_code}", "latency_ms": latency_ms}
     except Exception as e:  # noqa: BLE001 —— 健康探测必须健壮，禁止上抛
         return {"available": False, "error": str(e)[:200]}
+
+
+# T-441（2026-11-26）：真实鉴权探测的最小 chat 请求体（max_tokens=8 控成本；
+# 探活 200 ≠ 鉴权可用——401 服务也常对 /models 放行，实测 zhipu 即此形态）
+_AUTH_PROBE_TIMEOUT_S = 30
+
+
+def _auth_probe_provider(info: dict[str, Any]) -> dict[str, Any]:
+    """真实鉴权探测（T-441）：POST 一次最小 chat 调用，验「Key 是否真的能用」。
+
+    - 与 ``_probe_provider`` 的区别：探活只验证端点连通（HTTP < 500 即 True，
+      401 也算），鉴权探测对 401/403 显式判 False 并标注 auth_failed；
+    - 模型用 default_model（连模型名都错时会暴露 400，一并判 False——比探活严格）；
+    - 永不抛异常；返回 available / error / latency_ms / auth_checked=True。
+    """
+    base = (info.get("base_url") or "").rstrip("/")
+    if not base:
+        return {"available": False, "error": "缺 base_url", "auth_checked": True}
+    model = info.get("default_model")
+    if not model:
+        return {"available": False, "error": "缺 default_model", "auth_checked": True}
+    key_env = info.get("api_key_env")
+    key = os.environ.get(key_env) if key_env else None
+    if not key:
+        return {"available": False, "error": f"环境变量 {key_env} 未配置", "auth_checked": True}
+    timeout_s = min(float(info.get("timeout_s") or _AUTH_PROBE_TIMEOUT_S), _AUTH_PROBE_TIMEOUT_S)
+    t0 = time.monotonic()
+    try:
+        with make_client(timeout_s=timeout_s) as cli:
+            resp = cli.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8},
+            )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        if resp.status_code < 400:
+            return {"available": True, "latency_ms": latency_ms, "auth_checked": True}
+        if resp.status_code in (401, 403):
+            return {"available": False, "error": f"鉴权失败（HTTP {resp.status_code}）",
+                    "latency_ms": latency_ms, "auth_checked": True}
+        # 400 等客户端错误（如模型名不存在）也视为不可用：错误体前 120 字符供定位
+        detail = ""
+        try:
+            detail = json.dumps(resp.json(), ensure_ascii=False)[:120]
+        except Exception:  # noqa: BLE001 —— 非 JSON 响应体不编造
+            detail = resp.text[:120]
+        return {"available": False, "error": f"HTTP {resp.status_code}: {detail}",
+                "latency_ms": latency_ms, "auth_checked": True}
+    except Exception as e:  # noqa: BLE001 —— 健康探测必须健壮，禁止上抛
+        return {"available": False, "error": str(e)[:200], "auth_checked": True}
 
 
 def llm_status(cfg: dict[str, Any]) -> OperationResult:
@@ -402,12 +453,17 @@ def llm_health(
     cfg: dict[str, Any],
     *,
     probe: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    real_auth: bool = False,
 ) -> OperationResult:
     """逐供应商健康探测（只读，robust）。
 
     Args:
         cfg: 运行时配置。
-        probe: 探测函数（可注入，测试用）；默认 ``_probe_provider``。
+        probe: 探测函数（可注入，测试用）；默认 ``_probe_provider``（探活）。
+        real_auth: T-441（2026-11-26）——true 时改用 ``_auth_probe_provider``
+            （每供应商 POST 一次最小 chat，验 Key 真实可用性，401/403 显式判
+            False）。探活快且零成本（GET /models），鉴权探测慢且有极小 token
+            消耗（max_tokens=8），故仅按需开启。
     """
     chains = (cfg.get("llm") or {}).get("chains") or {}
     providers = _collect_providers(chains)
@@ -415,8 +471,10 @@ def llm_health(
     for name, info in _file_providers_with_flags(load_providers_config()).items():
         if name not in providers:
             providers[name] = info
+    if probe is None and real_auth:
+        probe = _auth_probe_provider
     probe_fn = probe or _probe_provider
     health: dict[str, dict[str, Any]] = {}
     for name, info in providers.items():
         health[name] = probe_fn(info)
-    return OperationResult.succeed({"health": health})
+    return OperationResult.succeed({"health": health, "real_auth": bool(real_auth)})

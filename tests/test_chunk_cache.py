@@ -113,7 +113,7 @@ def test_empty_result_not_cached_by_default(mem_conn, monkeypatch):
     conv = "用户: " + "测试内容" * 100
     for _ in range(2):
         memories, _, _ = l2_extraction._extract_memories_chunk(
-            conv, DIMS, LLM_CFG, mem_conn=mem_conn, cache_enabled=True,
+            conv, DIMS, LLM_CFG, mem_conn=mem_conn, chunk_time="2026-01-01T00:00:00Z", cache_enabled=True,
         )
         assert memories == []
     assert calls["n"] == 6, f"空结果 3 次尝试 × 2 轮 = 6，实际 {calls['n']}"
@@ -127,11 +127,11 @@ def test_empty_result_cached_when_flag_on(mem_conn, monkeypatch):
     _patch_llm_empty(monkeypatch, calls)
     conv = "用户: " + "测试内容" * 100
     l2_extraction._extract_memories_chunk(
-        conv, DIMS, LLM_CFG, mem_conn=mem_conn, cache_enabled=True, cache_store_empty=True,
+        conv, DIMS, LLM_CFG, mem_conn=mem_conn, chunk_time="2026-01-01T00:00:00Z", cache_enabled=True, cache_store_empty=True,
     )
     n_first = calls["n"]
     memories, _, _ = l2_extraction._extract_memories_chunk(
-        conv, DIMS, LLM_CFG, mem_conn=mem_conn, cache_enabled=True, cache_store_empty=True,
+        conv, DIMS, LLM_CFG, mem_conn=mem_conn, chunk_time="2026-01-01T00:00:00Z", cache_enabled=True, cache_store_empty=True,
     )
     assert memories == []
     assert calls["n"] == n_first, "命中缓存后不得再调 LLM"
@@ -160,11 +160,11 @@ def test_second_extraction_hits_cache_without_llm(mem_conn, monkeypatch):
     ctx = BucketCtx(bucket_key="file-1")
 
     first, _p1, meta1 = l2_extraction._extract_memories_chunk(
-        "user: 我在调显存", DIMS, LLM_CFG, bucket_ctx=ctx, mem_conn=mem_conn,
+        "user: 我在调显存", DIMS, LLM_CFG, bucket_ctx=ctx, mem_conn=mem_conn, chunk_time="2026-01-01T00:00:00Z",
         cache_enabled=True,
     )
     second, _p2, meta2 = l2_extraction._extract_memories_chunk(
-        "user: 我在调显存", DIMS, LLM_CFG, bucket_ctx=ctx, mem_conn=mem_conn,
+        "user: 我在调显存", DIMS, LLM_CFG, bucket_ctx=ctx, mem_conn=mem_conn, chunk_time="2026-01-01T00:00:00Z",
         cache_enabled=True,
     )
 
@@ -185,7 +185,7 @@ def test_cache_disabled_always_calls_llm(mem_conn, monkeypatch):
     ctx = BucketCtx(bucket_key="file-2")
     for _ in range(2):
         l2_extraction._extract_memories_chunk(
-            "user: 我在调显存", DIMS, LLM_CFG, bucket_ctx=ctx, mem_conn=mem_conn,
+            "user: 我在调显存", DIMS, LLM_CFG, bucket_ctx=ctx, mem_conn=mem_conn, chunk_time="2026-01-01T00:00:00Z",
             cache_enabled=False,
         )
     assert calls["n"] == 2
@@ -205,6 +205,7 @@ def test_failed_chunk_details_collected(monkeypatch):
     monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
     memories, _p, meta = l2_extraction.extract_memories(
         ["块一", "块二"], DIMS, LLM_CFG, chunk_retry_times=0,
+        chunk_ts=["2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"],
     )
     assert len(memories) == 1
     details = meta["chunk_failure_details"]

@@ -297,3 +297,113 @@ class TestB3LogDualOutput:
         managed = [h for h in logging.getLogger().handlers if getattr(h, "_sgme_managed", False)]
         assert len(managed) == 1
         assert isinstance(managed[0], logging.StreamHandler)
+
+
+# ---------- T-441：LLM 健康检查真实鉴权探针 ----------
+
+
+class TestT441AuthProbe:
+    def test_auth_probe_401_marks_unavailable(self, monkeypatch):
+        """401 → available=False + auth_failed 标注（探活旧逻辑会把 401 当 True）。"""
+        from sgme.operations import llm as llm_ops
+
+        class FakeResp:
+            status_code = 401
+
+            def json(self):
+                return {"error": {"code": "1000", "message": "身份验证失败。"}}
+
+            text = ""
+
+        captured = {}
+
+        def fake_client(timeout_s):
+            class Cli:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    captured["url"] = url
+                    captured["json"] = json
+                    return FakeResp()
+
+            return Cli()
+
+        monkeypatch.setattr(llm_ops, "make_client", fake_client)
+        info = {"base_url": "https://open.bigmodel.cn/api/paas/v4",
+                "api_key_env": "T441_TEST_KEY", "default_model": "glm-4-flash-250414"}
+        monkeypatch.setenv("T441_TEST_KEY", "dummy")
+        out = llm_ops._auth_probe_provider(info)
+        assert out["available"] is False
+        assert "401" in out["error"]
+        assert out["auth_checked"] is True
+        assert captured["json"]["max_tokens"] == 8, "最小成本探测（max_tokens=8）"
+
+    def test_auth_probe_200_ok(self, monkeypatch):
+        from sgme.operations import llm as llm_ops
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+            text = ""
+
+        monkeypatch.setattr(
+            llm_ops, "make_client",
+            lambda timeout_s: type("C", (), {"__enter__": lambda s: s,
+                                             "__exit__": lambda s, *a: False,
+                                             "post": lambda s, url, headers=None, json=None: FakeResp()})(),
+        )
+        info = {"base_url": "https://x/v1", "api_key_env": "T441_TEST_KEY2",
+                "default_model": "m1"}
+        monkeypatch.setenv("T441_TEST_KEY2", "dummy")
+        out = llm_ops._auth_probe_provider(info)
+        assert out["available"] is True
+        assert out["auth_checked"] is True
+
+    def test_auth_probe_missing_key(self, monkeypatch):
+        from sgme.operations import llm as llm_ops
+
+        monkeypatch.delenv("T441_TEST_KEY3", raising=False)
+        info = {"base_url": "https://x/v1", "api_key_env": "T441_TEST_KEY3",
+                "default_model": "m1"}
+        out = llm_ops._auth_probe_provider(info)
+        assert out["available"] is False
+        assert "T441_TEST_KEY3" in out["error"]
+
+    def test_llm_health_real_auth_switches_probe(self):
+        """real_auth=true → llm_health 使用鉴权探针（注入探针断言被调用）。"""
+        from sgme.operations import llm as llm_ops
+
+        called = {"auth": False, "plain": False}
+
+        def auth_probe(info):
+            called["auth"] = True
+            return {"available": True, "auth_checked": True}
+
+        def plain_probe(info):
+            called["plain"] = True
+            return {"available": True}
+
+        cfg = {"llm": {"chains": {"refinement": [
+            {"provider": "agnes", "model": "agnes-2.5-flash",
+             "base_url": "https://x/v1"}]}}}
+        llm_ops.llm_health(cfg, probe=auth_probe, real_auth=True)
+        assert called["auth"] is True and called["plain"] is False
+        llm_ops.llm_health(cfg, probe=plain_probe)
+        assert called["plain"] is True
+
+    def test_llm_health_real_auth_flag_in_result(self):
+        from sgme.operations import llm as llm_ops
+
+        cfg = {"llm": {"chains": {"refinement": [
+            {"provider": "agnes", "model": "m", "base_url": "https://x/v1"}]}}}
+        d = llm_ops.llm_health(cfg, probe=lambda info: {"available": True})
+        assert d.data["real_auth"] is False
+        d2 = llm_ops.llm_health(cfg, probe=lambda info: {"available": True}, real_auth=True)
+        assert d2.data["real_auth"] is True

@@ -182,6 +182,7 @@ def test_full_pipeline_facts_stored_and_queryable(monkeypatch, mem_conn, cfg):
     memories, _, _ = l2_extraction.extract_memories(
         "# 2026-08-31T00:00:00Z user\n张伟在腾讯工作",
         cfg["dimensions"], cfg["llm"], client=_mock_llm_client(l1_body),
+        chunk_ts=["2026-08-31T00:00:00Z"],  # v028 模板含 {{chunk_time}}，缺锚渲染即 RefineError
     )
     assert memories[0]["facts"]  # L1 解析出 facts
 

@@ -74,7 +74,7 @@ def test_drift_triggers_retry_with_language_hint():
         return httpx.Response(200, json={"choices": [{"message": {"content": bodies[idx]}}]})
 
     cli = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
-    memories, _provider, _meta = l1_mod.extract_memories(EN_CONV, cfg["dimensions"], cfg["llm"], client=cli)
+    memories, _provider, _meta = l1_mod.extract_memories(EN_CONV, cfg["dimensions"], cfg["llm"], client=cli, chunk_ts=["2026-01-01T00:00:00Z"])
 
     assert len(calls) == 2, f"应重试一次，实际调用 {len(calls)} 次"
     assert "vintage cameras" in memories[0]["content"]  # 采用重试后的英文结果

@@ -36,10 +36,19 @@ def get_llm(request: Request, _: str = Depends(require_admin_key)):
 
 
 @router.get("/health")
-def get_llm_health(request: Request, _: str = Depends(require_admin_key)):
-    """逐供应商健康探测（同步，每个非 rule 供应商 GET 一次 /models）。"""
+def get_llm_health(
+    request: Request,
+    real_auth: bool = False,
+    _: str = Depends(require_admin_key),
+):
+    """逐供应商健康探测（同步，每个非 rule 供应商 GET 一次 /models）。
+
+    T-441（2026-11-26）：``?real_auth=true`` 改用真实鉴权探测（每供应商
+    POST 一次最小 chat，max_tokens=8）——401/403 显式判不可用。探活快且
+    零成本（默认），鉴权探测慢且有极小 token 消耗，按需开启。
+    """
     cfg = request.app.state.cfg
-    data = run_operation(llm_health_operation, cfg)
+    data = run_operation(llm_health_operation, cfg, real_auth=real_auth)
     return data
 
 

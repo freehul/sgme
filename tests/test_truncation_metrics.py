@@ -157,6 +157,7 @@ def test_extract_memories_counts_truncated_chunk(mem_conn, cfg):
         "用户说他用 Python 写 SGME", cfg["dimensions"], cfg["llm"],
         client=_mock_client("length", body=body),
         bucket_ctx=BucketCtx(bucket_key="f-trunc-run"), mem_conn=mem_conn,
+        chunk_ts=["2026-01-01T00:00:00Z"],
     )
     assert len(memories) == 1
     assert meta["l1_truncated_chunks"] == 1
@@ -175,6 +176,7 @@ def test_extract_memories_normal_chunk_not_counted(mem_conn, cfg):
         "用户说他用 Python 写 SGME", cfg["dimensions"], cfg["llm"],
         client=_mock_client("stop", body=body),
         bucket_ctx=BucketCtx(bucket_key="f-normal-run"), mem_conn=mem_conn,
+        chunk_ts=["2026-01-01T00:00:00Z"],
     )
     assert meta["l1_truncated_chunks"] == 0
     rows = RefineRunRecorder.list_by_stage(mem_conn, "l1_extraction")
@@ -191,7 +193,7 @@ def test_extract_memories_sums_truncated_over_chunks(monkeypatch):
 
     monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
     _memories, _provider, meta = l2_extraction.extract_memories(
-        ["块一", "块二"], DIMS, LLM_CFG, chunk_retry_times=0)
+        ["块一", "块二"], DIMS, LLM_CFG, chunk_retry_times=0, chunk_ts=["2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"])
     assert meta["l1_truncated_chunks"] == 2
     assert meta["chunk_total"] == 2
 
