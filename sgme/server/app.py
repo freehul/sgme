@@ -827,12 +827,15 @@ def create_app(
         cfg = sgme_config.load_config()
 
     # 初始化统一日志模块（v0.7 §12）：所有 sgme.* logger 走统一 handler
+    # T-448③（2026-11-26）：config 无 output 时默认**双写**（stdout + 文件）——
+    # 旧实现回退纯文件，容器里 worker 日志对 docker logs 不可见（瘫痪事故排障
+    # 只能进容器读文件）。显式配置 output 仍尊重用户选择。
     from sgme.log import setup as log_setup
     log_cfg = cfg.get("logging", {})
     log_setup(
         level=log_cfg.get("level", "INFO"),
         format=log_cfg.get("format", "console"),
-        output=log_cfg.get("output") or str(sgme_config.LOG_DIR / "sgme.log"),
+        output=log_cfg.get("output") or f"both:{sgme_config.LOG_DIR / 'sgme.log'}",
     )
 
     # 连接：外部注入优先，否则按 data_dir 自动建
