@@ -2034,6 +2034,9 @@ SECTION_KEYS: dict[str, set[str]] = {
         "chunk_cache_enabled", "chunk_cache_store_empty", "chunk_cache_ttl_days", "chunk_cache_max_rows",
         "chunk_replay_enabled", "chunk_replay_max_failures", "chunk_replay_max_attempts",
         "append_debounce_s", "append_min_new_messages",
+        # T-448④（2026-11-26）：队列积压告警阈值（不在白名单 → 接口写被静默过滤，
+        # 与 B121 / 2026-11-05 那批同款缺陷）
+        "queue_alert_threshold",
     },
     "search": {"vector", "rrf", "graph", "routing"},
     "backup": {"dir", "schedule", "raw_cold_days", "remote_dir"},
