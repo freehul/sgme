@@ -999,7 +999,12 @@ def inject_into_environ(
         if not overwrite and name in os.environ and os.environ.get(name):
             continue
         try:
-            os.environ[name] = cred.decrypt_value(row["value_cipher"])
+            # list_credentials 是「不含值」的元数据视图（方案 §三）——密文必须逐键
+            # 走 get_credential（完整行）
+            full = dao.get_credential(creds_conn, name, include_deleted=False)
+            if full is None:
+                continue
+            os.environ[name] = cred.decrypt_value(full["value_cipher"])
         except Exception:  # noqa: BLE001 —— 单键解密失败不影响其余注入
             logger.warning("凭据 %s 解密注入失败（跳过）", name, exc_info=True)
             continue
