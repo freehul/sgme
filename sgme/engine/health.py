@@ -475,12 +475,22 @@ def _publish_health_anomaly(
 ) -> None:
     """T-448：心跳侧 anomaly_warn 发布助手（refine_error_rate / refine_queue_backlog）。
 
-    发布失败仅日志不抛异常；30min 抑制窗口由 signal 引擎的 suppress_hint 语义承担
-    （发布侧不合并，消费端按最近同源事件时间自行抑制——§11.1）。
+    发布失败仅日志不抛异常；**发布侧 30min 窗口内同源直接跳过**（T-448 补遗：
+    suppress_hint 只是消费端提示，心跳每次 /v1/health 都触发，不做发布侧去重
+    会 15s 一条刷屏——2026-11-26 真实环境实测后补）。
     """
     try:
         from sgme.signal import engine as signal_engine
+        from sgme.data import signal_dao
 
+        last_ts = signal_dao.get_recent_event_ts(mem_conn, "anomaly_warn", source)
+        if last_ts is not None:
+            from sgme.signal.engine import SUPPRESS_WINDOW_SECONDS, _parse_iso, _now_iso
+
+            last_dt = _parse_iso(last_ts)
+            now_dt = _parse_iso(_now_iso())
+            if last_dt and now_dt and 0 <= (now_dt - last_dt).total_seconds() <= SUPPRESS_WINDOW_SECONDS:
+                return  # 抑制窗口内：跳过发布（不刷屏）
         signal_engine.publish(
             event_type="anomaly_warn", source=source, payload=payload,
             mem_conn=mem_conn,
