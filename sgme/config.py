@@ -733,6 +733,20 @@ DEFAULT_REFINE_CONFIG = {
     # last_error='file_too_large'，不进 LLM（不消耗模型额度）。
     # 背景：>10MB 文件反复超时，3 个超大文件占失败风暴 92%。0 或负数 = 关闭体积闸。
     "max_file_bytes": 10 * 1024 * 1024,
+    # A 组规则层（2026-11-28）：L2 解析后的零 LLM 后置守卫（engine/route_guard.py）。
+    # mode: off 不判 / shadow 只计数 / enforce 命中即丢。默认 shadow 保守；
+    # 实测精确率达标（≥90%）后再切 enforce——见交接文档十四。
+    # 2.1 定案 Q7：route 由 (type_axis, scope) 规则派生，模型不输出 route。
+    # off 不派生 | shadow 只计数（默认，观察期）| enforce 改写 route。
+    "route_derive": {"mode": "shadow"},
+    "route_guard": {
+        "mode": "shadow",
+        "rules": {
+            "agent_scope_without_role": True,
+            "env_fact_to_card": True,
+            "transient_state": True,
+        },
+    },
 }
 
 # ST-39 T-139 Guardrail：敏感信息写前/召回后过滤层（顶层配置，pipeline 与 search 共用）
@@ -1657,6 +1671,23 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
     ov = _normalize_llm_override(user_cfg.get("llm_override"))
     if ov is not None:
         base["llm_override"] = ov
+    # A 组规则层（2026-11-28）：route_guard 段此前不在合并白名单里——写了也会被静默
+    # 丢弃（与 B121 llm_override 同类缺陷）。这里显式透传 mode 与三规则开关。
+    _rd = user_cfg.get("route_derive")
+    if isinstance(_rd, dict):
+        _m = str(_rd.get("mode") or "").strip().lower()
+        if _m in ("off", "shadow", "enforce"):
+            base["route_derive"]["mode"] = _m
+    _rg = user_cfg.get("route_guard")
+    if isinstance(_rg, dict):
+        mode = str(_rg.get("mode") or "").strip().lower()
+        if mode in ("off", "shadow", "enforce"):
+            base["route_guard"]["mode"] = mode
+        rules = _rg.get("rules")
+        if isinstance(rules, dict):
+            for name, val in rules.items():
+                if name in base["route_guard"]["rules"] and isinstance(val, bool):
+                    base["route_guard"]["rules"][name] = val
     # 2026-11-05（收尾 E3/E4 + 口径补漏）：以下键此前**从未参与合并**——sgme.yaml 里
     # 显式写了也会被静默丢弃（与 B121 llm_override 同类缺陷）。一并透传：
     #   max_chunk_failure_ratio（≥0 浮点）、chunk_retry_times（≥0 整数）、

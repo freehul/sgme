@@ -1166,11 +1166,81 @@ def _parse_extraction_output(
     if schema not in ("1", "1.0"):
         from sgme.engine.l2_extract import parse_scene_output, records_to_items
 
-        return records_to_items(
+        items = records_to_items(
             parse_scene_output(text, dimensions, unit_key_prefix=unit_key_prefix),
             dimensions,
         )
-    return parse_extraction_output(text, dimensions)
+    else:
+        items = parse_extraction_output(text, dimensions)
+    return _apply_route_guard(items)
+
+
+def _apply_route_guard(items: list[dict]) -> list[dict]:
+    """对解析后的单元跑零 LLM 后置守卫（A 组规则层，见 engine/route_guard.py）。
+
+    两档行为由配置 ``refine.route_guard.mode`` 决定：``shadow`` 只计数不改写结果，
+    ``enforce`` 命中即丢（丢弃数计入守卫统计）。守卫异常一律按「全放行」处理，
+    绝不打断提炼主链。
+    """
+    if not items:
+        return items
+    try:
+        from sgme.engine.route_guard import decide
+
+        kept: list[dict] = []
+        for item in items:
+            keep, _reason = decide(item)
+            if keep:
+                kept.append(item)
+        if len(kept) != len(items):
+            logger.info("route_guard 丢弃 %d/%d 条（reason 见统计）", len(items) - len(kept), len(items))
+        return _apply_route_derive(kept)
+    except Exception as e:  # noqa: BLE001——守卫只是旁路
+        logger.debug("route_guard 应用失败（全放行）: %s", e)
+        return items
+
+
+def _apply_route_derive(items: list[dict]) -> list[dict]:
+    """按 2.1 定案（Q7）从 (type_axis, scope) 派生 route，替换模型给的 route。
+
+    配置 ``refine.route_derive.mode``：
+      - ``off``：不派生（保持现状）；
+      - ``shadow``（默认）：算一遍只计数，不改写；
+      - ``enforce``：把 item["route"] 改写为规则判定结果。
+
+    背景（2026-11-29）：模型输出 route 与 2.1 判据表冲突（state 一律该 discard），
+    而链路上 route 一直是模型值/默认 memory，从不按两轴派生。
+    """
+    try:
+        from sgme.config import load_config
+        from sgme.engine.route_rules import PENDING_ROUTE, decide_route
+
+        cfg = (load_config() or {}).get("refine") or {}
+        rd = cfg.get("route_derive") or {}
+        mode = str(rd.get("mode") or "shadow").strip().lower()
+        if mode == "off":
+            return items
+        changed = 0
+        for item in items:
+            try:
+                route, reason, _conf = decide_route(item)
+            except Exception as e:  # noqa: BLE001——单条异常不影响其余
+                logger.debug("route 派生失败（跳过该条）: %s", e)
+                continue
+            cur = str(item.get("route") or "memory").strip().lower()
+            want = "memory" if route == PENDING_ROUTE else route
+            if want == cur:
+                continue
+            changed += 1
+            if mode == "enforce":
+                item["route"] = want
+                item["route_reason"] = item.get("route_reason") or reason
+        if changed:
+            logger.info("route_derive(%s) 与模型路线不同 %d/%d 条", mode, changed, len(items))
+        return items
+    except Exception as e:  # noqa: BLE001
+        logger.debug("route_derive 应用失败（不派生）: %s", e)
+        return items
 
 
 def _truncated_counts(truncated: int) -> dict:

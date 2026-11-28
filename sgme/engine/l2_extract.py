@@ -174,6 +174,48 @@ def _collect_21_fields(src: dict) -> dict:
     return out
 
 
+#: 2.1 五值 type_axis
+_AXIS_TYPES = {"semantic", "episodic", "procedural", "convention", "state"}
+#: 2.0 七值 type（存量与 v028 提示词仍在用）
+_LEGACY_TYPES = {"事实", "经验", "约束", "偏好", "习惯", "状态", "想法"}
+#: 2.1 四值 scope
+_VALID_SCOPES = {"user", "agent", "project", "none"}
+
+
+def _unit_axis_type(unit: dict) -> str | None:
+    """取单元级类型轴：``type_axis`` 优先，``type`` 兜底；两代取值都认。
+
+    2026-11-29 修复（生产实测 type_axis 非空 0 条）：此前 2.0 解析链把单元级
+    type/type_axis **整条丢弃**（``extra.type`` 恒 None、memory_type 恒 fact），
+    导致 2.1 的五值类型与 scope 从未落库，模型再怎么输出都不生效。
+    """
+    raw = str((unit or {}).get("type_axis") or (unit or {}).get("type") or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low in _AXIS_TYPES:
+        return low
+    if raw in _LEGACY_TYPES:
+        return raw
+    return None
+
+
+def _unit_axis_fields(unit: dict) -> dict:
+    """单元级 2.1 字段（type_axis / scope / owner_role_id 等）+ 归一后的 type。
+
+    scope 只认四值，非法值丢弃（宁缺勿错，下游按「未判」处理）。
+    """
+    out = _collect_21_fields(unit)
+    if "scope" in out and str(out["scope"]).strip().lower() not in _VALID_SCOPES:
+        out.pop("scope", None)
+    elif "scope" in out:
+        out["scope"] = str(out["scope"]).strip().lower()
+    axis = _unit_axis_type(unit)
+    if axis:
+        out.setdefault("type_axis", axis)
+    return out
+
+
 def _flatten_unit(
     unit: dict[str, Any],
     dimensions: list[dict],
@@ -270,7 +312,8 @@ def _flatten_unit(
                     fact.get("modality"), l2_extraction.VALID_MODALITY, "unknown"),
                 "needs_review": 0,
                 "split_reason": decision.reason,
-                # 2.1 白名单九字段（D1）：事实级字段随拆条走
+                # 2.1 白名单九字段（D1）：单元级先给底，事实级再覆盖（拆条后各归各）
+                **_unit_axis_fields(unit),
                 **_collect_21_fields(fact),
             },
             route_confidence=unit_confidence,
@@ -292,7 +335,7 @@ def _flatten_unit(
             str(main.get("occurred_at") or "").strip() or None,
         ),
         extra={
-            "type": None,
+            "type": _unit_axis_type(unit),
             "subject": "self",
             "certainty": "confirmed",
             # 主干两轴取 unit 内 facts 的众数（主干是整段会话的摘要，两轴应代表
@@ -310,8 +353,11 @@ def _flatten_unit(
                 {"facts": kept_facts, "causes": causes}, ensure_ascii=False
             ) if (kept_facts or causes) else None,
             "_route_reason": unit_reason,
-            # 2.1 白名单九字段（D1）：主干字段随主干走（v027 挂在 main_event 上）
+            # 2.1 白名单九字段（D1）：主干字段随主干走（v027 挂在 main_event 上）；
+            # 单元级（type_axis/scope/owner_role_id）后置覆盖——模型按提示词输出在顶层，
+            # 此前整条被丢弃（2026-11-29 修复：生产 type_axis 非空 0 条）。
             **_collect_21_fields(main),
+            **_unit_axis_fields(unit),
         },
         route_confidence=unit_confidence,
     )
