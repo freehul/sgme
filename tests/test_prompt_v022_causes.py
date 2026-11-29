@@ -27,6 +27,10 @@ PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "sgme" / "resources" / "pro
 MANIFEST = PROMPTS_ROOT / "manifest.yaml"
 VERSIONS_DIR = PROMPTS_ROOT / "versions" / "l1_extraction"
 
+# 2.1 世代起点（2026-11-29）：v029 起 L1 输出换成 2.1 结构，2.0 专属锚点（如 causes
+# 字段约束）不再适用——世代边界只此一处，版本号来自 manifest 而非硬编码列表。
+V2_1_START = 29
+
 # v022 causes 硬约束锚点（缺任一条视为约束丢失）
 CAUSES_ANCHORS = (
     "causes 端点必须逐字引用原文",
@@ -146,9 +150,16 @@ def test_v022_no_new_placeholders():
 
 
 def test_later_versions_inherit_causes_hard_constraint():
-    """v022 及以后的每个版本都必须保留 causes 硬约束（防再次分叉丢失）。"""
-    versions = _versions_at_least(22)
-    assert versions, "未找到 v022 及以后的 l1_extraction 版本"
+    """v022 及以后的每个版本都必须保留 causes 硬约束（防再次分叉丢失）。
+
+    例外（2026-11-29 登记）：v029 起口径换到 **SGME 2.1**——L1 输出结构里不再有
+    ``causes`` 字段（因果由 L2 单元的 belongs_to/causes 边表承载，见 2.1 判据表与
+    T-450 的 route/双轴改造）。锚点是「2.0 输出结构」专属，不是行为约束，故只对
+    2.0 世代（v022～v028）适用；2.1 世代的行为约束由 v029 自身的 UI 反馈/去重/
+    遗忘条款守护（见 tests/test_prompt_v021_ui_feedback.py 与 v029 正文）。
+    """
+    versions = [v for v in _versions_at_least(22) if int(v["version"][1:]) < V2_1_START]
+    assert versions, "未找到 v022 及以后的 2.0 世代 l1_extraction 版本"
     for item in versions:
         text = (PROMPTS_ROOT / item["file"]).read_text(encoding="utf-8")
         for anchor in STABLE_CAUSES_ANCHORS:

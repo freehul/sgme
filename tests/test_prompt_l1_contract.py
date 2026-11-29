@@ -18,6 +18,16 @@ import yaml
 PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "sgme" / "resources" / "prompts"
 MANIFEST = PROMPTS_ROOT / "manifest.yaml"
 
+# 2.1 世代起点（2026-11-29）：v029 起 L1 输出换成 2.1 结构（模型不再输出 route，
+# route 由 (type_axis, scope) 规则派生；causes 交给 L2 边表）。下面的「2.0 结构契约」
+# 测试对 v020～v028 有效；2.1 世代由 HARD_ANCHORS_2_1 单独锁。
+V2_1_START = 29
+HARD_ANCHORS_2_1 = (
+    "结构是硬性的，不是建议",
+    "禁止**输出平铺数组",
+    "main_event",
+)
+
 # 结构硬约束的三个锚点（缺任一条即视为约束丢失）
 HARD_ANCHORS = (
     "结构是硬性的，不是建议",
@@ -86,6 +96,12 @@ def test_v020_and_later_keep_structural_hard_constraint():
     assert versions, "v020 及以后没有任何已批准版本"
     for item in versions:
         text = (PROMPTS_ROOT / item["file"]).read_text(encoding="utf-8")
+        if int(item["version"][1:]) >= V2_1_START:
+            # 2.1 世代：锁「结构硬约束」与「必须有 main_event」，不再锁 route 自检
+            # （2.1 定案 Q7：模型不输出 route，由 type/scope 规则派生）
+            for anchor in HARD_ANCHORS_2_1:
+                assert anchor in text, f"{item['version']} 丢失 2.1 结构硬约束锚点：{anchor}"
+            continue
         for anchor in HARD_ANCHORS:
             assert anchor in text, f"{item['version']} 丢失结构硬约束锚点：{anchor}"
         assert TAIL_ANCHOR in text, f"{item['version']} 丢失输出要求第 8 条"
@@ -106,8 +122,15 @@ def test_v020_and_later_no_stale_draft_status():
 
 
 def test_v020_and_later_version_chain_mentions_v014():
-    """头部版本链必须能溯源到 v014（分叉丢失的起点）——已批准版本强制。"""
+    """头部版本链必须能溯源到 v014（分叉丢失的起点）——已批准版本强制。
+
+    例外（2026-11-29）：v029 起换 2.1 世代，底稿是**训练用 teacher v0.4**（不是从 v028
+    续写），版本链在 manifest note 里登记为 teacher v0.4 血统；v014 是 2.0 世代的
+    分叉起点，对 2.1 不适用。
+    """
     for item in _approved(_versions_at_least(20)):
+        if int(item["version"][1:]) >= V2_1_START:
+            continue
         text = (PROMPTS_ROOT / item["file"]).read_text(encoding="utf-8")
         assert "# v014（2026-10-31）" in text, f"{item['version']} 版本链缺 v014"
 

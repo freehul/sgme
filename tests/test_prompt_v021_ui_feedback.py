@@ -28,6 +28,10 @@ PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "sgme" / "resources" / "pro
 MANIFEST = PROMPTS_ROOT / "manifest.yaml"
 VERSIONS_DIR = PROMPTS_ROOT / "versions" / "l1_extraction"
 
+# 2.1 世代起点（2026-11-29）：v029 起换 2.1 输出结构，2.0 专属字段锚点（facts type=约束 /
+# causes from→to）不再适用；行为判据改由 v029 正文的行为条款守护。
+V2_1_START = 29
+
 # 第 4 类判据 + 2 组正反例的锚点（缺任一条视为口径丢失）
 UI_FEEDBACK_ANCHORS = (
     "一次性 UI/操作反馈",
@@ -136,10 +140,28 @@ def test_v021_no_new_placeholders():
 
 
 def test_later_versions_inherit_ui_feedback_rule():
-    """v021 及以后的每个版本都必须保留 UI/操作反馈口径（防再次分叉丢失）。"""
-    versions = _versions_at_least(21)
-    assert versions, "未找到 v021 及以后的 l1_extraction 版本"
+    """v021 及以后的每个版本都必须保留 UI/操作反馈口径（防再次分叉丢失）。
+
+    世代边界（2026-11-29 登记）：v029 起换 **SGME 2.1** 输出结构，锚点里的
+    ``facts（type=约束）`` 与 ``causes（from/to）`` 两个字段已整体退场（因果由 L2 边表
+    承载），故 2.0 专属措辞只对 v021～v028 适用；2.1 世代改由**行为条款**守护同一口径
+    （见下方 test_v029_keeps_ui_feedback_behavior_2_1）——判据不变，只是结构变了。
+    """
+    versions = [v for v in _versions_at_least(21) if int(v["version"][1:]) < V2_1_START]
+    assert versions, "未找到 v021 及以后的 2.0 世代 l1_extraction 版本"
     for item in versions:
         text = (PROMPTS_ROOT / item["file"]).read_text(encoding="utf-8")
         for anchor in UI_FEEDBACK_ANCHORS:
             assert anchor in text, f"{item['version']} 丢失 UI/操作反馈锚点：{anchor}"
+
+
+def test_v029_keeps_ui_feedback_behavior_2_1():
+    """2.1 世代（v029+）用行为条款守住「一次性 UI 反馈本身不记」这条判据。
+
+    这条是行为口径，不随结构走：v029 若丢了它，本地小模型会把「按钮改成白色」
+    这类单次操作记成记忆（v021 立此条时的原始动机）。
+    """
+    text = (VERSIONS_DIR / "v029.txt").read_text(encoding="utf-8")
+    assert "一次性 UI/操作反馈" in text, "v029 丢失一次性 UI/操作反馈判据"
+    assert "本身不记" in text, "v029 未写明一次性 UI 反馈本身不记"
+    assert "原因 → 结论" in text, "v029 未要求沉淀时只记「原因 → 结论」"

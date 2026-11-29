@@ -12,7 +12,7 @@ stages:
     ab:
       enabled: false
   l1_extraction:
-    active: v028
+    active: v029
     ab:
       enabled: false
   l1_conflict:
@@ -172,6 +172,12 @@ versions:
     sha256: a8e80fa237dfb4a2847748a1546f1e349dbe79fa65b6eee34356afd1ffc09417
     created_at: '2026-11-25T14:23:46Z'
     note: v027+语言统一中文+去重执行机制强化（2026-11-25 质量检查驱动：英文记忆 24/1000、同事实变体 11 条实测；用户拍板直接激活）
+    status: approved
+  - version: v029
+    file: versions/l1_extraction/v029.txt
+    sha256: 7d5849486c326abc191e0171d086b907bcccb88ec4a18ed8ca6a13d4a48f6fa5
+    created_at: '2026-11-29T00:00:00Z'
+    note: 本地提炼档配套提示词（2026-11-29 转正，T-452）：以训练同款 teacher v0.4 为底，补三处——① 软遗忘 forget 条款（训练集未见，A/B 实测遗忘判定 2/5→5/5）；② {{dimensions}} 替换原 10 维硬编码（注册表实为 13 维）；③ {{sunk_refs}} 已入池清单；并去掉生产渲染器不支持的 {{active_role}}。真实链路验证：6 份生产会话副本在测试环境重放，type_axis/scope 非空 100%、零云端调用（见 docs/plans/验收-本地提炼档-20261129.md）；本地档用 refine.local_model.prompt_version 钉死本版。
     status: approved
   l1_conflict:
   - version: v001

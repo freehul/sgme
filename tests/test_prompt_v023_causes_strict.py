@@ -28,6 +28,10 @@ PROMPTS_ROOT = Path(__file__).resolve().parents[1] / "sgme" / "resources" / "pro
 MANIFEST = PROMPTS_ROOT / "manifest.yaml"
 VERSIONS_DIR = PROMPTS_ROOT / "versions" / "l1_extraction"
 
+# 2.1 世代起点（2026-11-29）：v029 起 L1 输出换成 2.1 结构，causes 字段整体退场
+# （因果由 L2 边表承载），故 2.0 专属的 causes 禁令锚点只对 v023～v028 适用。
+V2_1_START = 29
+
 # v023 新增禁令锚点（缺任一条视为口径丢失）
 STRICT_ANCHORS = (
     "禁止助手动作/结果句",
@@ -133,9 +137,13 @@ def test_v023_no_new_placeholders():
 
 
 def test_later_versions_inherit_strict_causes_rules():
-    """v023 及以后的每个版本都必须保留两条禁令（防再次分叉丢失）。"""
-    versions = _versions_at_least(23)
-    assert versions, "未找到 v023 及以后的 l1_extraction 版本"
+    """v023 及以后的每个版本都必须保留两条禁令（防再次分叉丢失）。
+
+    世代边界同 test_prompt_v022_causes：v029 起是 2.1 结构（无 causes 字段），
+    2.0 专属禁令锚点只对 v023～v028 适用。
+    """
+    versions = [v for v in _versions_at_least(23) if int(v["version"][1:]) < V2_1_START]
+    assert versions, "未找到 v023 及以后的 2.0 世代 l1_extraction 版本"
     for item in versions:
         text = (PROMPTS_ROOT / item["file"]).read_text(encoding="utf-8")
         for anchor in STRICT_ANCHORS:
