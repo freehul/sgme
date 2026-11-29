@@ -4,6 +4,10 @@ from __future__ import annotations
 import json
 
 import httpx
+
+# v027+ 提示词含 {{chunk_time}}，缺锚即 RefineError（不允许空替换）；本文件用例只验
+# 分块/提供商标识，固定一个时间锚即可。
+_TS: list[str | None] = ["2026-11-29T00:00:00Z"]
 import pytest
 
 from sgme import config as sgme_config
@@ -104,6 +108,9 @@ def test_extract_memories_chunked_merges_dedup(cfg, monkeypatch):
     memories, provider, meta = l1_mod.extract_memories(
         conv, cfg["dimensions"], cfg["llm"], client=cli,
         chunk_size=8000, overlap=1500,
+        # v027+ 提示词含 {{chunk_time}}，缺锚即 RefineError（不允许空替换）；
+        # 本用例只验分块合并/去重，给足够长度的时间锚列表即可（多出的元素不影响）。
+        chunk_ts=_TS * 20,
     )
     assert provider == "chunked"
     contents = [m["content"] for m in memories]
@@ -134,6 +141,8 @@ def test_extract_memories_short_no_chunk(cfg, monkeypatch):
     ), trust_env=False)
     memories, provider, _ = l1_mod.extract_memories(
         conv, cfg["dimensions"], cfg["llm"], client=cli,
+        # v027+ 提示词含 {{chunk_time}}，缺锚即 RefineError；单块给一个锚即可。
+        chunk_ts=_TS,
     )
     assert provider == "agnes"  # 非 chunked；链首为 agnes（2026-08-22 主序，B121 后维持）
     assert len(memories) == 1
