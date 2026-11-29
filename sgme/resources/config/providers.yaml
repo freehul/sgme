@@ -75,3 +75,20 @@ providers:
     timeout_s: 60
     max_retries: 3
     vector_capable: true
+  # 本地提炼档连接（2026-11-29，口径 P1：内容零出本机）
+  # ollama 的 OpenAI 兼容口。生产部署把 base_url 指到跑模型那台机器——写在**部署覆盖层**
+  # （<SGME_HOME>/config/providers.yaml，按 _config_overlay_dir 优先读取），别把实机地址
+  # 提交进仓库（数据卫生）。本机 ollama 不校验鉴权：不配 api_key_env（provider.py 缺省填占位）。
+  # 超时取 600s：4B 模型 3000 字块在 8K 上下文下单片可能要数分钟，与云端档差异属刻意。
+  local-extract:
+    name: local-extract
+    display_name: 本地提炼（ollama）
+    base_url: http://127.0.0.1:11434/v1
+    provider_type: openai_compat
+    default_model: sgme-q3s8
+    context_window: 8192
+    timeout_s: 600
+    max_retries: 0
+    health_endpoint: /models
+    health_interval_s: 60
+    vector_capable: false

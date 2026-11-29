@@ -62,9 +62,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 S = ROOT / "sgme"
 
-# 决策全集条数（D-1～D-93：D-38～D-42 与 D-81～D-84 保留未用；
+# 决策全集条数（D-1～D-96：D-38～D-42 与 D-81～D-84 保留未用；
 # D-85～D-93 = 三平面 9 项补编（G-3，2026-11-16）；D-86/88/89/90/92 已补断言（T-400 第四批），
-# 余 D-85/87/91/93 仍为人工验——见台账 §二 三档分类）
+# 余 D-85/87/91/93 仍为人工验——见台账 §二 三档分类；
+# D-94～D-96 = 本地提炼档三项机制补编（T-452，2026-11-29），均已补断言）
 TOTAL_DECISIONS = 87
 
 # 常用文件（断言按需取用；文件不存在 → 该断言判失败，并给出预期路径）
@@ -106,6 +107,7 @@ FILES = {
     "routes_skills": S / "server" / "routes_skills.py",
     "cache": S / "operations" / "skill_cache.py",
     "refine": S / "engine" / "refine.py",
+    "local_tier": S / "engine" / "local_tier.py",   # T-452：D-94～D-96 本地提炼档断言用
     "pipeline": S / "engine" / "pipeline.py",
     # D-80（2026-11-06）：块级成本治理（缓存 / 失败块补跑）
     "chunk_cache_dao": S / "data" / "chunk_cache_dao.py",
@@ -1211,6 +1213,67 @@ def _(self):
         ("L0 写入层无删除原件路径", no_delete,
          "sgme/raw/store.py: 无 os.remove/unlink(/rmtree" if no_delete
          else "sgme/raw/store.py: 出现删除调用（违反 D-17 原件不删）"),
+    ]
+
+
+# ---------- 本地提炼档（口径 P1：内容零出本机；T-452 2026-11-29） ----------
+@check("D-94", "本地提炼档分档点：早于 override / 单节点链 / 不降级云端", "done")
+def _(self):
+    # 顺序断言是关键：分档必须排在 apply_llm_override 之前，且早于云端健康闸。
+    # 排反了本地档会被云端 override 静默覆盖，而 mock 测试仍然全绿（审查意见 v3 接线陷阱）。
+    refine_src = src("refine")
+    lt_src = src("local_tier")
+    i_tier = refine_src.find("local_tier.l1_status(cfg)")
+    i_ovr = refine_src.find("cfg = apply_llm_override(cfg)")
+    i_cost = refine_src.find("is_refine_blocked(cfg)")
+    ordered_override = 0 <= i_tier < i_ovr
+    ordered_before_cloud_gates = (
+        0 <= i_tier and i_cost >= 0 and i_tier < i_cost
+    )
+    return [
+        ("local_tier 模块存在", *exists("sgme/engine/local_tier.py")),
+        ("L1/L3 两个独立档位判定", *has("local_tier", "def l1_status", "def l3_status")),
+        ("本地链只有单节点（无云端兜底节点）",
+         'chains["refinement"] = [node]' in lt_src,
+         "sgme/engine/local_tier.py: 单节点赋值缺失"),
+        ("本地链不追加 rule/fallback 兜底",
+         '"provider": "rule"' not in lt_src,
+         "sgme/engine/local_tier.py: 出现 rule 兜底节点（违反零出本机）"),
+        ("分档早于 apply_llm_override", ordered_override,
+         f"sgme/engine/refine.py: 顺序 tier@{i_tier} vs override@{i_ovr}"),
+        ("分档早于云端健康/成本闸", ordered_before_cloud_gates,
+         f"sgme/engine/refine.py: 顺序 tier@{i_tier} vs cost_gate@{i_cost}"),
+        ("L1 档位落地（构造本地链 + 钉版提示词 + 块长）",
+         *has("refine", "local_tier.build_local_llm_cfg", "local_tier.local_prompt_overrides",
+               "local_tier.local_chunk_size")),
+        ("L3 用本地链调用（llm_cfg_for_call）", *has("l3_adjudicate", "llm_cfg_for_call")),
+    ]
+
+
+@check("D-95", "写动作硬前置：相似度 0.70 + 同维度 + 单批上限 → 不满足降 store", "done")
+def _(self):
+    return [
+        ("前置判定函数", *has("l3_adjudicate", "def _local_write_precondition")),
+        ("向量缓存（同批不重复编码）", *has("l3_adjudicate", "def _embed_cached")),
+        ("余弦用 local_tier 纯 Python 实现", *has("local_tier", "def cosine_similarity")),
+        ("阈值默认 0.70", *has("l3_adjudicate", "DEFAULT_LOCAL_L3_THRESHOLD = 0.70")),
+        ("三类拒绝原因可回算（相似度/维度/超批）",
+         *has("l3_adjudicate", '"similarity"', '"dimension"', '"batch_cap"')),
+        ("降级留痕 local_precondition:", *has("l3_adjudicate", "local_precondition:")),
+        ("降级计数 precondition_downgraded", *has("l3_adjudicate", "precondition_downgraded")),
+        ("云端档不进入护栏分支", *has("l3_adjudicate", "local_l3_on and i in batch_of_index")),
+    ]
+
+
+@check("D-96", "skip 改软跳过：needs_review=1 延迟入库（不走 quarantine）", "done")
+def _(self):
+    return [
+        ("软跳过标记", *has("l3_adjudicate", "local_soft_skip")),
+        ("落 needs_review=1 的副本（不动原对象）",
+         *has("l3_adjudicate", 'store_mem["needs_review"] = 1')),
+        ("独立计数 soft_skipped（不计入 stored/skipped）",
+         *has("l3_adjudicate", "result.soft_skipped += 1")),
+        ("读配置 soft_skip（默认开）", *has("l3_adjudicate", '"soft_skip": bool(')),
     ]
 
 

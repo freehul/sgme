@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sgme import config
-from sgme.engine import json_repair, normalize
+from sgme.engine import json_repair, local_tier, normalize
 from sgme.migration import dual_write_enabled
 from sgme.llm import chain as llm_chain
 from sgme.llm import provider as llm_provider
@@ -109,6 +109,14 @@ class AdjudicationResult:
     #: 此前只有批次级 action_counts 聚合，无法逐条定位是「哪条新记忆被判成了别的动作」。
     #: ⚠️ 仅进程内返回，**不落库**（无新表/新列，零迁移）。
     decisions: list[dict] = field(default_factory=list)
+    #: 口径 P1（2026-11-29）L3 本地档观测计数（**不新增库表/列**，仅进程内 + 日志）：
+    #: - local_decisions：本次由本地 LLM 档产出裁决的新记忆数（规则已决/无候选项不计）；
+    #: - precondition_downgraded：update/merge 被写动作硬前置降级为 store 的条数；
+    #: - soft_skipped：本地判 skip 但 soft_skip=true → 落 needs_review=1 的条数
+    #:   （不计入 stored/skipped，独立口径供事后回算）。
+    local_decisions: int = 0
+    precondition_downgraded: int = 0
+    soft_skipped: int = 0
 
 
 @dataclass
@@ -1648,6 +1656,135 @@ def _apply_l3_rules(
     return decisions, remaining
 
 
+# ---------- L3 本地档（口径 P1：内容零出本机）+ 三条护栏（2026-11-29） ----------
+
+#: 本地档需要过「写动作硬前置」的动作（都是**不可逆归档**：update 归档单候选，merge 归档多候选）
+_LOCAL_WRITE_ACTIONS: tuple[str, ...] = ("update", "merge")
+
+#: 出厂兜底（配置层已有同名默认；这里再兜一层，允许直调方传最小 cfg / 未来配置漂移）
+DEFAULT_LOCAL_L3_THRESHOLD = 0.70
+DEFAULT_LOCAL_L3_MAX_WRITES = 3
+
+
+def _dimension_ids_of(mem: dict | None) -> list[str]:
+    """取一条记忆的维度 id 列表（兼容 dimension_ids / dimensions / tags 三种键）。"""
+    raw = (mem or {}).get("dimension_ids")
+    if not raw:
+        raw = (mem or {}).get("dimensions")
+    if not raw:
+        raw = (mem or {}).get("tags")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(x) for x in raw if x]
+
+
+def _local_l3_settings(cfg: dict) -> dict:
+    """读本地档 L3 护栏参数（soft_skip / 写前置开关+阈值 / 单批上限）。
+
+    配置层（config._merge_refine_config）已做类型校验；本函数再做一次兜底——
+    ``resolve_conflicts`` 允许被脚本/评测直调，不能假设调用方一定先过配置合并。
+    """
+    lm = local_tier.local_model_cfg(cfg)
+    raw_l3 = lm.get("l3")
+    l3: dict = raw_l3 if isinstance(raw_l3, dict) else {}
+    raw_wp = l3.get("write_preconditions")
+    wp: dict = raw_wp if isinstance(raw_wp, dict) else {}
+    threshold = wp.get("threshold")
+    if (not isinstance(threshold, (int, float)) or isinstance(threshold, bool)
+            or not 0.0 <= float(threshold) <= 1.0):
+        threshold = DEFAULT_LOCAL_L3_THRESHOLD
+    cap = l3.get("max_write_per_batch")
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+        cap = DEFAULT_LOCAL_L3_MAX_WRITES
+    return {
+        "soft_skip": bool(l3.get("soft_skip", True)),
+        "preconditions_enabled": bool(wp.get("enabled", True)),
+        "threshold": float(threshold),
+        "max_write_per_batch": cap,
+    }
+
+
+def _embed_cached(content: str, cfg: dict,
+                  cache: dict[str, list[float] | None]) -> list[float] | None:
+    """同一次裁决内按 content 缓存 embedding（新记忆与候选可能互为对方，避免重复编码）。
+
+    embed 返回 None（端点不可达）或抛异常 → 缓存 None；调用方按「前置不满足」处理
+    ——宁可降级 store，也不在相似度未知时做不可逆归档。
+    """
+    if content in cache:
+        return cache[content]
+    try:
+        vec = vector_mod.embed(content or "", cfg)
+    except Exception as e:  # noqa: BLE001 —— 前置判定 fail-closed，不阻塞主链
+        logger.warning("L3 本地档写前置：embed 异常，视为不满足: %s", e)
+        vec = None
+    cache[content] = vec
+    return vec
+
+
+def _local_write_precondition(
+    mem_conn: sqlite3.Connection,
+    new_mem: dict,
+    candidate_ids: list[str],
+    cfg: dict,
+    threshold: float,
+    embed_cache: dict[str, list[float] | None],
+    candidate_map: dict[str, dict],
+) -> tuple[bool, str]:
+    """本地档 update/merge 写动作硬前置：**相似度 ≥ 阈值 + 同维度**（条数上限在调用侧累计）。
+
+    判据（两条必须同时满足，且**每个**候选都要满足——merge 会把多个候选合并成一条，
+    只要有一条候选和这条新记忆不像，合并文本就失真；宁可降级 store 留重复）：
+    1. ``cosine_similarity(embed(new), embed(cand)) >= threshold``；embed 返回 None →
+       不满足（相似度未知时不做不可逆归档）；
+    2. ``new_mem.dimension_ids ∩ cand.dimension_ids`` 非空；候选取不到维度 → 不满足。
+
+    候选正文/维度优先用候选池 dict（裁决时已带 tags），缺失或为空再按 candidate_id
+    从 memory 表取（``memory_dao.get_memory``，不裸写 SQL）。
+
+    Returns:
+        (allowed, deny_reason)；deny_reason ∈
+        ``no_candidate`` / ``embed_unavailable`` / ``similarity`` / ``dimension``。
+    """
+    if not candidate_ids:
+        return False, "no_candidate"
+    new_dims = set(_dimension_ids_of(new_mem))
+    new_vec = _embed_cached(new_mem.get("content", ""), cfg, embed_cache)
+    if new_vec is None:
+        return False, "embed_unavailable"
+
+    deny = ""
+    for cid in candidate_ids:
+        cand = candidate_map.get(cid) or {}
+        if not cand.get("content") or not _dimension_ids_of(cand):
+            fetched = memory_dao.get_memory(mem_conn, cid)  # 候选池外/字段缺失 → 表里取
+            if fetched:
+                cand = {**cand, **fetched}
+        if not cand:
+            deny = deny or "no_candidate"
+            break
+        cand_dims = set(_dimension_ids_of(cand))
+        if not cand_dims or not (new_dims & cand_dims):
+            deny = "dimension"
+            break
+        cand_vec = _embed_cached(cand.get("content", ""), cfg, embed_cache)
+        if cand_vec is None:
+            deny = "embed_unavailable"
+            break
+        sim = local_tier.cosine_similarity(new_vec, cand_vec)
+        if sim is None or sim < threshold:
+            # 记下真实余弦：阈值 0.70 是离线分布标定的，上线后要能按实际分布回算
+            logger.info(
+                "L3 本地档相似度不足: cand=%s sim=%s < %.2f",
+                cid, ("%.3f" % sim) if sim is not None else "None", threshold,
+            )
+            deny = "similarity"
+            break
+    if deny:
+        return False, deny
+    return True, ""
+
+
 def resolve_conflicts(
     new_memories: list[dict],
     mem_conn: sqlite3.Connection,
@@ -1677,6 +1814,37 @@ def resolve_conflicts(
     if not new_memories:
         return result
 
+    # 0.0 本地档判定（口径 P1，2026-11-29）：L3 开关独立于 L1。
+    #     - reason 非空 = 配置点名要本地档但 provider/model 不完整 → ERROR + 本批不调
+    #       LLM，返回 error 让 pipeline 走 _fallback_direct_store（保守直存）；
+    #       **绝不**静默回云端（内容零出本机是硬口径）。
+    #     - 启用 → 只把 refinement 链换成本地单节点；cfg 原对象不动（answer/care 等
+    #       其余链路不受影响），本地不可达由 LLMUnavailable 分支处理（不降级云端）。
+    local_l3_on, local_l3_reason = local_tier.l3_status(cfg)
+    lm = local_tier.local_model_cfg(cfg)
+    local_llm_cfg: dict | None = None
+    if local_l3_reason:
+        logger.error(
+            "L3 本地档配置不可用（不调 LLM、不降级云端，交上层降级直存）: %s", local_l3_reason,
+        )
+        result.error = f"local_tier_unavailable: {local_l3_reason}"
+        result.anomaly_warn = True
+        return result
+    if local_l3_on:
+        try:
+            local_llm_cfg = local_tier.build_local_llm_cfg(cfg["llm"], lm)
+        except local_tier.LocalTierError as e:
+            logger.error(
+                "L3 本地档链构造失败（不调 LLM、不降级云端，交上层降级直存）: %s", e,
+            )
+            result.error = f"local_tier_unavailable: {e}"
+            result.anomaly_warn = True
+            return result
+        logger.info(
+            "L3 裁决走本地档: tier=local provider=%s model=%s",
+            lm.get("provider"), lm.get("model"),
+        )
+
     # 0. 幂等预检（2026-08-22 修复）：同一 source_ref 重试抽出的「同源 + 同内容」记忆
     #    直接跳过落库（复用既有 active 记忆），杜绝重试造重复。确定性守卫，不依赖 LLM。
     #    source_ref 一个文件所有记忆共享 → 命中即「本文件此前已提炼出同一条记忆」。
@@ -1696,10 +1864,14 @@ def resolve_conflicts(
 
     dimensions = cfg["dimensions"]
     llm_cfg = cfg["llm"]
+    # 本地档只替换 refinement 链（本地单节点）；其余链路仍走 cfg["llm"]，原对象不改
+    llm_cfg_for_call = local_llm_cfg if (local_l3_on and local_llm_cfg) else llm_cfg
     bucket_key = bucket_ctx.bucket_key if (bucket_ctx and bucket_ctx.bucket_key) else "unknown"
 
     # 1. 上下文预算（tokens，链首节点 context_window 折算；失败回退默认）
-    budget = _resolve_batch_budget(llm_cfg)
+    #    本地档必须按**本地** context_window（8K）算预算，否则按云端 200K 装箱的批
+    #    到了本地必然超上下文（表现为截断/解析失败），护栏等于白做。
+    budget = _resolve_batch_budget(llm_cfg_for_call)
     # B1'（ST-58/T-300）：候选元数据行裁剪开关——只压缩呈现体积，候选集与正文均不动
     candidate_fields = resolve_candidate_fields(cfg.get("l3_adjudicate"))
 
@@ -1866,7 +2038,7 @@ def resolve_conflicts(
         try:
             try:
                 text, provider_name, usage = llm_chain.call_with_fallback(
-                    llm_cfg, prompt, chain_name="refinement", client=client,
+                    llm_cfg_for_call, prompt, chain_name="refinement", client=client,
                 )
             except llm_provider.LLMUnavailable as e:
                 result.error = str(e)
@@ -1888,7 +2060,7 @@ def resolve_conflicts(
                 try:
                     retry_prompt = prompt + "\n\n# 注意\n上次输出无法解析为 JSON 数组，请只输出纯 JSON 数组，无其他文字。"
                     text, provider_name, usage = llm_chain.call_with_fallback(
-                        llm_cfg, retry_prompt, chain_name="refinement", client=client,
+                        llm_cfg_for_call, retry_prompt, chain_name="refinement", client=client,
                     )
                     decisions = parse_adjudication_output(text)
                     for d in decisions:
@@ -1922,9 +2094,13 @@ def resolve_conflicts(
                     "（装箱估算失准，复核 packing_estimate_mode 与 B3a 常量）",
                     _pt, budget,
                 )
-            logger.info("L1.5 批完成: version=%s variant=%s provider=%s actions=%s",
-                        pv.version, pv.variant, provider_name,
-                        dict(_batch_counts or {}))
+            logger.info(
+                "L1.5 批完成: tier=%s version=%s variant=%s provider=%s model=%s actions=%s",
+                "local" if local_l3_on else "cloud",
+                pv.version, pv.variant, provider_name,
+                lm.get("model") if local_l3_on else "-",
+                dict(_batch_counts or {}),
+            )
             if result.prompt_meta is None:
                 result.prompt_meta = {"stage": "l1_conflict", "version": pv.version, "variant": pv.variant}
         finally:
@@ -1944,6 +2120,25 @@ def resolve_conflicts(
         if d.new_memory_index not in by_index:
             by_index[d.new_memory_index] = d
 
+    # 4.0 本地档护栏状态（口径 P1，2026-11-29）：
+    # - batch_of_index：哪些新记忆由本地 LLM 批裁决（规则已决/无候选项不在其中——
+    #   它们天然不过护栏，云端/规则行为不变）；
+    # - batch_writes：单批已放行的**写动作**数（update/merge 都是不可逆归档，共用上限）；
+    # - embed_cache：同一次调用内按 content 缓存向量（新记忆与候选互查不重复编码）。
+    local_settings = _local_l3_settings(cfg)
+    batch_of_index: dict[int, int] = {}
+    for _bi, _b in enumerate(batches):
+        for _k in range(len(_b.new_memories)):
+            batch_of_index[_b.start_index + _k] = _bi
+    batch_writes: Counter = Counter()
+    embed_cache: dict[str, list[float] | None] = {}
+    candidate_map: dict[str, dict] = {}
+    for _b in batches:
+        for _c in _b.candidates:
+            _cid = _c.get("memory_id")
+            if _cid:
+                candidate_map.setdefault(_cid, _c)
+
     for i, new_mem in enumerate(new_memories):
         # 幂等跳过：同源同内容已存在 → 不落库（确定性守卫，覆盖 LLM 漏判 skip 的场景）
         if i in idem_skip:
@@ -1955,12 +2150,50 @@ def resolve_conflicts(
             continue
         decision = by_index.get(i, ConflictDecision(i, [], "store", reason="无裁决默认 store"))
         action = decision.action
+        reason = decision.reason
+        soft_skip = False
+        if local_l3_on and i in batch_of_index:
+            result.local_decisions += 1
+            # B. 写动作硬前置：本地档的 update/merge 必须过「相似度 + 同维度 + 单批上限」，
+            #    任一不满足 → 降级 store（只改 action，落库复用下面唯一 store 分支）。
+            if action in _LOCAL_WRITE_ACTIONS and local_settings["preconditions_enabled"]:
+                allowed, deny = _local_write_precondition(
+                    mem_conn, new_mem, list(decision.candidate_ids or []),
+                    cfg, local_settings["threshold"], embed_cache, candidate_map,
+                )
+                if allowed and batch_writes[batch_of_index[i]] >= local_settings["max_write_per_batch"]:
+                    allowed, deny = False, "batch_cap"
+                if allowed:
+                    batch_writes[batch_of_index[i]] += 1
+                else:
+                    result.precondition_downgraded += 1
+                    reason = (
+                        f"{reason} | local_precondition:{deny}" if reason
+                        else f"local_precondition:{deny}"
+                    )
+                    logger.info(
+                        "L3 本地档写前置不满足 → 降级 store: new_memory#%d action=%s "
+                        "deny=%s candidates=%d",
+                        i, action, deny, len(decision.candidate_ids or []),
+                    )
+                    action = "store"
+            # C. skip 软跳过：本地档判 skip 且 soft_skip=true → **不丢弃**，
+            #    以 needs_review=1 落库（不进注入/检索，属「延迟入库」）；云端档不变。
+            elif action == "skip" and local_settings["soft_skip"]:
+                soft_skip = True
+                action = "store"
+                reason = (
+                    f"{reason} | local_soft_skip:skip→store(needs_review=1)" if reason
+                    else "local_soft_skip:skip→store(needs_review=1)"
+                )
+                logger.info("L3 本地档软跳过: new_memory#%d → needs_review=1 落库（不丢弃）", i)
         # ST-58/T-296：逐条决策留痕（G3-c「L1.5 决策一致率」门禁的必要使能——
         # 此前只有批次级 action_counts 聚合，无法逐条比对 A/B 两臂的裁决差异）。
+        # 护栏改写后的 action/reason 在此留痕，便于事后回算降级/软跳过比例。
         result.decisions.append({
             "new_memory_index": i, "action": action,
             "candidate_ids": list(decision.candidate_ids or []),
-            "reason": decision.reason, "idempotent_skip": False,
+            "reason": reason, "idempotent_skip": False,
         })
         if action == "store":
             if _exact_dup_check(mem_conn, new_mem.get("content")):  # T-167 全池查重短路
@@ -1969,16 +2202,25 @@ def resolve_conflicts(
             if _quarantine_if_near_dup(mem_conn, new_mem, cfg, result, source_ref):  # L1.5 F1（T1.6）
                 result.skipped.append(i)
                 continue
+            # 软跳过落副本（needs_review=1），不动 new_mem 原对象（下游还要用它）
+            if soft_skip:
+                store_mem: dict = dict(new_mem)
+                store_mem["needs_review"] = 1
+            else:
+                store_mem = new_mem
             new_id = _store_memory(
-                mem_conn, new_mem, dimensions, source_ref,
+                mem_conn, store_mem, dimensions, source_ref,
                 prompt_version=prompt_version,
-                write_2_0=dual_write_enabled(cfg, new_mem.get("agent_tag")),
+                write_2_0=dual_write_enabled(cfg, store_mem.get("agent_tag")),
                 cfg=cfg,
             )
             new_mem["memory_id"] = new_id  # 写回，供 L2 场景关联
-            result.stored.append(new_id)
-            if i in no_cand_indices:  # T-321：无候选默认 store，独立留痕
-                no_cand_store_n += 1
+            if soft_skip:
+                result.soft_skipped += 1  # 独立计数（不计入 stored/skipped）
+            else:
+                result.stored.append(new_id)
+                if i in no_cand_indices:  # T-321：无候选默认 store，独立留痕
+                    no_cand_store_n += 1
         elif action == "skip":
             result.skipped.append(i)
         elif action == "update":
@@ -2049,6 +2291,15 @@ def resolve_conflicts(
     # T-321：无候选默认 store 独立留痕（有信号才写——此后「记忆已落库但零裁决
     # 记录」不再可能出现：至少有一条 no_candidate run 承载）
     _record_no_candidate_run(mem_conn, bucket_key, no_cand_store_n, bucket_ctx)
+
+    # 本地档观测汇总（一行；不新增库表/列，供日志侧回算护栏触发率）
+    if local_l3_on:
+        logger.info(
+            "L3 本地档汇总: tier=local provider=%s model=%s local_decisions=%d "
+            "precondition_downgraded=%d soft_skipped=%d",
+            lm.get("provider"), lm.get("model"),
+            result.local_decisions, result.precondition_downgraded, result.soft_skipped,
+        )
 
     logger.info(
         "L1.5 完成: store=%d skip=%d update=%d merge=%d archived=%d warn=%s "

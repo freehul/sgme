@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 from sgme import config
-from sgme.engine import l2_extraction, normalize
+from sgme.engine import l2_extraction, local_tier, normalize
 from sgme.llm import provider as llm_provider
 from sgme.prompts import BucketCtx
 from sgme.raw import store
@@ -428,11 +428,34 @@ def refine_file(
         )
         return result
 
+    # 本地档判定（2026-11-29，口径 P1「内容零出本机」）：必须在
+    # apply_llm_override **之前**定档。resolve 规则 1 是 llm_override 优先，
+    # 生产 override 把提炼链钉死在云端——若先应用 override，本地档会被静默
+    # 覆盖，而 mock 测试（不校验真实链）仍会全绿。本地档下显式跳过 override
+    # 与 agent_model 分支：链只含本地单节点，绝不追加云端兜底。
+    #
+    # 位置早于「成本停摆 / 首链熔断」两道闸（2026-11-29 复核修正）：本地档不花
+    # 云端钱、不依赖云端健康——云端熔断或成本拉闸时仍要能提炼，否则一次云端故障
+    # 就把本地方案一起停掉，隐私目标反被云端状态绑架。
+    local_lm: dict | None = None
+    local_on, local_reason = local_tier.l1_status(cfg)
+    if local_reason:
+        # 点名要本地档但配置不完整：延后 + 告警，不猜、不计失败、不回退云端
+        result.status = "deferred"
+        result.deferred = True
+        result.error = "local_tier_misconfigured"
+        logger.error(
+            "提炼本地档点名启用但配置不完整（file=%s）：%s；保持 status=new，"
+            "不计失败、不降级云端", file_id, local_reason,
+        )
+        return result
+
     # 成本停摆开关（D-63 · T-421，2026-11-18）：拉闸期同暂停语义——不调 LLM、
     # 文件保持 status=new、不计 fail_count；解除后自动接着跑（同 is_paused 挂点）。
+    # 本地档不受此闸约束（本地调用零云端成本）。
     from sgme.engine.cost_alert import is_refine_blocked
 
-    if is_refine_blocked(cfg):
+    if not local_on and is_refine_blocked(cfg):
         result.status = "deferred"
         result.deferred = True
         result.error = "cost_circuit_breaker"
@@ -460,24 +483,54 @@ def refine_file(
 
     # 首链熔断（2026-11-05）：熔断期内直接延后——不解析/不分块/不调 LLM，
     # 文件保持 status=new、不计失败；冷却后自动恢复。
+    # 本地档跳闸（熔断的是云端首链，本地单节点链与之无关）。
     from sgme.llm import chain as llm_chain
-    if llm_chain.is_primary_open("refinement"):
+    if not local_on and llm_chain.is_primary_open("refinement"):
         result.status = "deferred"
         result.deferred = True
         result.error = "primary_circuit_open"
         logger.warning("首链熔断中，跳过提炼（file=%s，保持 status=new）", file_id)
         return result
 
-    # 动态提炼链（T-43 + 2026-11-06 修复）：llm_override 显式指定优先于
-    # agent_model；无 agent_model 也必须生效（此前被静默忽略）。
-    cfg = apply_llm_override(cfg)
-    agent_model = rf.get("agent_model")
-    override = (cfg.get("refine") or {}).get("llm_override") or {}
-    if agent_model and not override:
-        from sgme.llm.resolve import build_refinement_cfg
+    if local_on:
+        local_lm = local_tier.local_model_cfg(cfg)
+        try:
+            cfg = {
+                **cfg,
+                "llm": local_tier.build_local_llm_cfg(cfg.get("llm") or {}, local_lm),
+            }
+        except local_tier.LocalTierError as e:
+            # provider 连接缺失等配置错误：同「配置不完整」处置，不抛穿、不降级
+            result.status = "deferred"
+            result.deferred = True
+            result.error = "local_tier_misconfigured"
+            logger.error(
+                "提炼本地档配置不可用（file=%s）：%s；保持 status=new，"
+                "不计失败、不降级云端", file_id, e,
+            )
+            return result
+        logger.info(
+            "提炼档位: tier=local provider=%s model=%s chunk_size=%s "
+            "prompt_version=%s (file=%s)",
+            local_lm.get("provider"), local_lm.get("model"),
+            local_tier.local_chunk_size(
+                local_lm,
+                (cfg.get("l2_extraction") or {}).get("chunk_size", 6000),
+            ),
+            local_lm.get("prompt_version") or "跟随 manifest active",
+            file_id,
+        )
+    else:
+        # 动态提炼链（T-43 + 2026-11-06 修复）：llm_override 显式指定优先于
+        # agent_model；无 agent_model 也必须生效（此前被静默忽略）。
+        cfg = apply_llm_override(cfg)
+        agent_model = rf.get("agent_model")
+        override = (cfg.get("refine") or {}).get("llm_override") or {}
+        if agent_model and not override:
+            from sgme.llm.resolve import build_refinement_cfg
 
-        cfg = build_refinement_cfg(cfg, agent_model=agent_model)
-        logger.info("提炼动态链: agent_model=%s (file=%s)", agent_model, file_id)
+            cfg = build_refinement_cfg(cfg, agent_model=agent_model)
+            logger.info("提炼动态链: agent_model=%s (file=%s)", agent_model, file_id)
 
     try:
         parsed = store.parse_file(file_id, source_type=rf.get("source_type") or "session")
@@ -586,6 +639,9 @@ def refine_file(
     # 不拆散问答对（固定字符切块会切碎上下文导致提取无效）
     l1_cfg = cfg.get("l2_extraction", {}) or {}
     chunk_size = l1_cfg.get("chunk_size", 6000)
+    # 本地档块长（默认 3000，与训练/评测口径对齐）；云端档保持既有值
+    if local_lm is not None:
+        chunk_size = local_tier.local_chunk_size(local_lm, chunk_size)
     msg_chunks = l2_extraction.chunk_messages_by_turn(incremental, chunk_size=chunk_size)
     conversations = [
         _format_conversation(chunk_msgs, file_id) for chunk_msgs in msg_chunks
@@ -601,7 +657,11 @@ def refine_file(
 
     # L1 提取（多块逐块提炼 + 按 content 去重合并）
     # #33：bucket_ctx 携带 file_id（A/B 确定性分流）；mem_conn 记录 refine_run
-    bucket_ctx = BucketCtx(bucket_key=file_id)
+    # 本地档钉版提示词（refine.local_model.prompt_version，如 v029）；云端档不钉版
+    prompt_overrides = (
+        local_tier.local_prompt_overrides(local_lm) if local_lm is not None else {}
+    )
+    bucket_ctx = BucketCtx(bucket_key=file_id, overrides=prompt_overrides)
     try:
         raw_memories, provider, prompt_meta = l2_extraction.extract_memories(
             conversations, dimensions, cfg["llm"], client=client,

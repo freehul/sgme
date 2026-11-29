@@ -33,6 +33,23 @@ refine:
     provider: agnes
     model: agnes-2.5-flash
     max_tokens: 8192
+  # 本地提炼档（2026-11-29，口径 P1：会话原文/记忆/提炼产物零出本机）
+  # 默认全关；关 = 与云端档行为一致。开启条件：provider 在 providers.yaml 有连接
+  # 且 model 是本机实际 tag（`ollama list` 可查）。灰度不做，验证达标后一把切全量。
+  local_model:
+    enabled: false
+    provider: local-extract
+    model: ''
+    prompt_version: v029
+    chunk_size: 3000
+    max_tokens: 3400
+    l3:
+      enabled: false
+      max_write_per_batch: 3
+      soft_skip: true
+      write_preconditions:
+        enabled: true
+        threshold: 0.70
   batch_scan:
     enabled: true
     interval_min: 60   # 2026-08-20：10→60min，白天减少撞限流频率（会话结束 refine_trigger 仍即时提炼）

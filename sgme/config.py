@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -699,6 +700,35 @@ DEFAULT_REFINE_CONFIG = {
     # 用户指定专用提炼 LLM 时填 {"provider": "...", "model": "...", "max_tokens": N}，
     # 此时 agent 声明模型降为备用。provider 必须在 providers.yaml 有连接。
     "llm_override": {},
+    # 本地提炼档（2026-11-29，口径：P1 内容零出本机）
+    # 目的不是省钱，是让会话原文 / 记忆内容 / 提炼产物**零出本机**：L1 抽提与 L3 裁决
+    # 各有一个独立开关，默认全关（关 = 行为与云端档字节一致）。
+    # ⚠️ 与 llm_override 的关系：生产 refine.llm_override 把提炼主链钉死在云端，而
+    # resolve 规则 1 是 override 优先——本地档必须在 apply_llm_override **之前**分档，
+    # 且显式跳过 override 与 agent_model，否则本地档永不生效、而且测试可能全绿
+    # （mock 不注入 override）。这是静默失效，不是报错。
+    # 失败处置（P3 留痕不留数据）：本地不可达 / 空输出 / 解析失败 → **不降级云端**，
+    # 走既有块级重试 + D-80 补跑队列，文件保持 status=new；配置不完整同款处置。
+    "local_model": {
+        "enabled": False,          # L1 抽提本地档
+        "provider": "",            # providers.yaml 连接名（如 local-extract）
+        "model": "",               # 供应商侧模型 tag（如 sgme-q3s8，须与 ollama list 一致）
+        "prompt_version": "",      # 钉版提示词（如 v029）；空 = 跟随 manifest active
+        "chunk_size": 3000,        # 与训练/评测口径一致（云端档 6000）
+        "max_tokens": 3400,        # 8K 上下文下的输出预算
+        "l3": {
+            "enabled": False,      # L3 裁决本地档（独立开关，晚于 L1 上线）
+            "max_write_per_batch": 3,   # 单批合并上限（治 21% 过度合并）
+            "soft_skip": True,          # skip 不丢弃 → 落 needs_review=1 待审
+            "write_preconditions": {
+                # update/merge 硬前置：相似度 + 同维度 + 条数上限，不满足降级 store
+                "enabled": True,
+                # 600 条生产真实 archive 配对标定：0.70 → 精确 95.1% / 召回 84.5%；
+                # 0.85 会漏 42% 真 update（253/600），故不复用 near_dup 灰区值
+                "threshold": 0.70,
+            },
+        },
+    },
     # 块级失败容忍度（2026-11-03）：单块提炼失败时，整份文件是否还算提炼完成。
     # 0.0（默认）= 零容忍，任何失败块都拦住提交、文件保持 status=new 待重跑；
     # >0 = 允许该比例的缺口（仍打 anomaly_warn + 告警日志，属显式接受）。
@@ -1730,6 +1760,42 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
     q_thr = user_cfg.get("queue_alert_threshold")
     if isinstance(q_thr, int) and not isinstance(q_thr, bool) and q_thr >= 1:
         base["queue_alert_threshold"] = q_thr
+    # 本地提炼档（2026-11-29，P1 内容零出本机）：新段不在合并白名单 → sgme.yaml 里
+    # 写了也会被静默丢弃（B121 系列同款缺陷）。逐键显式透传 + 类型校验。
+    # ⚠️ base 是 `dict(DEFAULT_REFINE_CONFIG)` 浅拷贝——嵌套字典与模块级默认值共享，
+    # 原地改会污染进程内后续所有加载（batch_scan/route_guard 已存在同款隐患）；
+    # 本段先 deepcopy 再改，不落这个坑。
+    lm = user_cfg.get("local_model")
+    if isinstance(lm, dict):
+        dst = copy.deepcopy(base["local_model"])
+        if isinstance(lm.get("enabled"), bool):
+            dst["enabled"] = lm["enabled"]
+        for key in ("provider", "model", "prompt_version"):
+            val = lm.get(key)
+            if isinstance(val, str):
+                dst[key] = val.strip()
+        for key, minimum in (("chunk_size", 200), ("max_tokens", 256)):
+            val = lm.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
+                dst[key] = val
+        l3 = lm.get("l3")
+        if isinstance(l3, dict):
+            if isinstance(l3.get("enabled"), bool):
+                dst["l3"]["enabled"] = l3["enabled"]
+            if isinstance(l3.get("soft_skip"), bool):
+                dst["l3"]["soft_skip"] = l3["soft_skip"]
+            cnt = l3.get("max_write_per_batch")
+            if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 1:
+                dst["l3"]["max_write_per_batch"] = cnt
+            wp = l3.get("write_preconditions")
+            if isinstance(wp, dict):
+                if isinstance(wp.get("enabled"), bool):
+                    dst["l3"]["write_preconditions"]["enabled"] = wp["enabled"]
+                thr = wp.get("threshold")
+                if (isinstance(thr, (int, float)) and not isinstance(thr, bool)
+                        and 0.0 <= float(thr) <= 1.0):
+                    dst["l3"]["write_preconditions"]["threshold"] = float(thr)
+        base["local_model"] = dst
     return base
 
 
@@ -2068,6 +2134,8 @@ SECTION_KEYS: dict[str, set[str]] = {
         # T-448④（2026-11-26）：队列积压告警阈值（不在白名单 → 接口写被静默过滤，
         # 与 B121 / 2026-11-05 那批同款缺陷）
         "queue_alert_threshold",
+        # 2026-11-29：本地提炼档（L1 抽提 + L3 裁决 + 写动作前置）
+        "local_model",
     },
     "search": {"vector", "rrf", "graph", "routing"},
     "backup": {"dir", "schedule", "raw_cold_days", "remote_dir"},

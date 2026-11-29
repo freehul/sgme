@@ -176,6 +176,11 @@ def persist_memories(
                 "l15_error": None,
                 "fallback": False,
                 "supersession_rejected": 0,
+                # 本地档护栏观测（2026-11-29，口径 P1）：只在进程内透传，不落库；
+                # 云端档下恒为 0（resolve_conflicts 不进入这几条分支）。
+                "local_decisions": getattr(l15_res, "local_decisions", 0),
+                "precondition_downgraded": getattr(l15_res, "precondition_downgraded", 0),
+                "soft_skipped": getattr(l15_res, "soft_skipped", 0),
             }
         # ST-18 替代联动：L1 supersedes 声明（「X 已被 Y 替代」）→ 旧主体 X 记忆标记
         # L1.5 成功与降级直存两条路径都会写回 memory_id，联动统一在落库后执行
