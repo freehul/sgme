@@ -6,6 +6,10 @@ mock LLM 用 httpx.MockTransport 注入固定 JSON 输出。
 from __future__ import annotations
 
 import json
+
+# v027+ 提示词含 {{chunk_time}}，缺锚即 RefineError（不允许空替换）；本文件用例
+# 只验提炼语义/重试路径，固定时间锚即可。
+_TS: list[str | None] = ["2026-11-29T00:00:00Z"]
 from pathlib import Path
 
 import httpx
@@ -198,7 +202,7 @@ def test_normalize_dedup(cfg, mem_conn):
 
 def test_render_extraction_replaces_placeholders(cfg):
     """render_extraction 替换 {{dimensions}} 与 {{conversation}}。"""
-    prompt = l2_extraction.render_extraction("这是会话内容", cfg["dimensions"])
+    prompt = l2_extraction.render_extraction("这是会话内容", cfg["dimensions"], chunk_time=_TS[0])
     assert "{{dimensions}}" not in prompt
     assert "{{conversation}}" not in prompt
     assert "这是会话内容" in prompt
@@ -212,7 +216,7 @@ def test_render_extraction_only_active_dimensions(cfg):
         {"id": "a", "display_name": "甲", "active": 1},
         {"id": "b", "display_name": "乙", "active": 0},
     ]
-    prompt = l2_extraction.render_extraction("conv", dims)
+    prompt = l2_extraction.render_extraction("conv", dims, chunk_time=_TS[0])
     assert "- a：甲" in prompt
     assert "- b：乙" not in prompt
 
@@ -224,7 +228,7 @@ def test_render_extraction_injects_boundaries(cfg):
          "boundaries": "vs 家庭：家庭=成员与关系"},
         {"id": "b", "display_name": "乙", "active": 1},  # 无 boundaries
     ]
-    prompt = l2_extraction.render_extraction("conv", dims)
+    prompt = l2_extraction.render_extraction("conv", dims, chunk_time=_TS[0])
     assert "- a：甲（边界：vs 家庭：家庭=成员与关系）" in prompt
     # b 无 boundaries → 不带括号
     assert "- b：乙" in prompt
@@ -393,7 +397,7 @@ def test_t201_short_conversation_empty_result_no_retry(cfg):
 
     cli = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
     short_conv = "user: 继续。\nassistant: 好的。"  # 远低于 EMPTY_RETRY_MIN_CONV_CHARS
-    memories, _, _ = l2_extraction.extract_memories(short_conv, cfg["dimensions"], cfg["llm"], client=cli)
+    memories, _, _ = l2_extraction.extract_memories(short_conv, cfg["dimensions"], cfg["llm"], client=cli, chunk_ts=_TS)
     assert memories == []
     assert calls["n"] == 1, "短会话空结果不应重试"
 
@@ -413,7 +417,7 @@ def test_t201_long_conversation_empty_result_still_retries(cfg):
 
     cli = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
     long_conv = "user: " + "内容" * 300  # 远超门槛
-    memories, _, _ = l2_extraction.extract_memories(long_conv, cfg["dimensions"], cfg["llm"], client=cli)
+    memories, _, _ = l2_extraction.extract_memories(long_conv, cfg["dimensions"], cfg["llm"], client=cli, chunk_ts=_TS)
     assert memories == []
     assert calls["n"] == 3, "长会话空结果应重试 2 次（T-440：max_attempts=3）"
 
@@ -427,7 +431,7 @@ def test_extract_memories_success(cfg):
          "priority": 80, "time_velocity": "static", "source_message_ids": [1]},
     ])
     cli = _mock_llm_client(body)
-    memories, provider, meta = l2_extraction.extract_memories("会话", cfg["dimensions"], cfg["llm"], client=cli)
+    memories, provider, meta = l2_extraction.extract_memories("会话", cfg["dimensions"], cfg["llm"], client=cli, chunk_ts=_TS)
     assert len(memories) == 1
     assert memories[0]["content"] == "用户用 Python"
     # v0.5 主模型已切云端：provider 名随配置首链（当前为 deepseek），不写死 lm-studio
@@ -447,7 +451,7 @@ def test_extract_memories_bad_json_retry_then_success(cfg):
                      "priority": 70, "time_velocity": "static"}]),
     ]
     cli = _mock_llm_client_sequence(bodies)
-    memories, _, _ = l2_extraction.extract_memories("会话", cfg["dimensions"], cfg["llm"], client=cli)
+    memories, _, _ = l2_extraction.extract_memories("会话", cfg["dimensions"], cfg["llm"], client=cli, chunk_ts=_TS)
     assert len(memories) == 1
     assert memories[0]["content"] == "ok"
 
@@ -456,7 +460,7 @@ def test_extract_memories_retry_still_fails_raises(cfg):
     """重试后仍失败 → RefineError。"""
     cli = _mock_llm_client("not json at all")
     with pytest.raises(l2_extraction.RefineError, match="重试"):
-        l2_extraction.extract_memories("会话", cfg["dimensions"], cfg["llm"], client=cli)
+        l2_extraction.extract_memories("会话", cfg["dimensions"], cfg["llm"], client=cli, chunk_ts=_TS)
 
 
 # ---------- refine.refine_file 测试 ----------

@@ -84,6 +84,9 @@ providers:
     name: local-extract
     display_name: 本地提炼（ollama）
     base_url: http://127.0.0.1:11434/v1
+    # 本机 ollama 不校验鉴权；按「供应商密钥只引用环境变量名」的铁律保留占位键，
+    # 不设该环境变量也能跑（provider 层缺省按无鉴权处理）。指到需要鉴权的端点时再填值。
+    api_key_env: LOCAL_EXTRACT_KEY
     provider_type: openai_compat
     default_model: sgme-q3s8
     context_window: 8192
