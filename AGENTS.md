@@ -47,38 +47,18 @@ gh api user/starred/freehul/sgme >/dev/null 2>&1 \
 
 
 | 文档 | 内容 |
-
 |---|---|
-
 | `docs/requirements/SGME-Backlog-v0.2.md` | **Backlog 锚文档（Epic/Story/Task 体系）——立项即有，持续更新，设计文档依附于此** |
-
-| `docs/design/SGME-架构设计-v1.0.md` | **架构总纲（v1.0 文档整理合并版：数据流/双库/维度/注入/鉴权/备份 + 接口契约/数据模型/LLM/模板/提示词/分词 并入）** |
+| `docs/design/SGME-设计总纲-v2.0.md` | **唯一主设计文档（2026-11-30 起）**：第一卷现行设计（含 2.1 现行规格）｜第二卷专项设计 12 节｜第三卷接口与数据模型细节｜第四卷 D-1~D-96 决策全表 |
 | `docs/design/SGME-实施变更记录-v0.9.md` | **实施变更记录（B 系列，含运维/排障知识）** |
-
-| `docs/design/SGME-L0文件格式-v0.1.md` | 原始层文件格式/增量段 |
-
-| `docs/design/SGME-评测基线-PRD-v0.1.md` | **#32 提炼质量评测基线：评测集设计 + L1/L2 度量定义 + RRF 调优方案** |
-
-| `docs/design/SGME-评测框架设计-v0.1.md` | **#32 评测框架：方案/文件列表/数据结构/调用流程/L1 F1 计算链路** |
-
-| `docs/design/eval-class-diagram.mermaid` | 评测框架类图 |
-
-| `docs/design/eval-sequence-diagram.mermaid` | 评测框架时序图 |
-
+| `docs/plans/D-决策施工台账.md` | 决策施工台账（每条 D 的实现状态与证据，**状态唯一权威**） |
 | `sgme/resources/templates/*.yaml` | 预定义 4 模式模板（2026-11-05 A5：根目录 `templates/` 已不存在） |
-
 | `sgme/resources/prompts/*.txt` | 提炼提示词与版本（含 {{占位符}}；A5：根目录 `prompts/` 已不存在） |
-
 | `sgme/resources/registry/*.yaml` | 维度注册表/别名表（运行时数据源；A5：根目录 `registry/` 已不存在） |
-
-| `docs/design/SGME2.0-设计方案-V1.0.md` | **2.0 设计总纲（现行口径：三层记忆/core 卡/场景冻结/D-决策全表）** |
-
-| `docs/plans/D-决策施工台账.md` | 决策施工台账（每条 D 的实现状态与证据） |
-
 | `config/llm.yaml` | LLM 降级链配置 |
 | `AI-INSTALL/README.md` | 给 AI 的部署/接入/初始化/日常标准流程（对外产品面，中英双语） |
 
-
+> 旧设计稿（三份总纲、2.1 改造方案四版、12 份专项稿、审查报告等）已于 2026-11-30 收敛进主设计文档，原件归档 `docs/design/_obsolete/`（只读）。
 
 ## 架构约束（不可违反，违反即返工）
 
@@ -163,7 +143,7 @@ gh api user/starred/freehul/sgme >/dev/null 2>&1 \
 
 ## 开发流程
 
-需求与任务以 Backlog 锚文档为锚（见「文档索引」），动手前读架构文档 `docs/design/SGME-架构设计-v1.0.md` 对应章节。项目由多 AI 工具协作（Hermes/Trae/WorkBuddy/笔记本会话），所有协作者遵守以下规范：
+需求与任务以 Backlog 锚文档为锚（见「文档索引」），动手前读主设计文档 `docs/design/SGME-设计总纲-v2.0.md` 对应章节。项目由多 AI 工具协作（Hermes/Trae/WorkBuddy/笔记本会话），所有协作者遵守以下规范：
 
 ### 任务锚定（Backlog 协作）
 
@@ -205,12 +185,12 @@ gh api user/starred/freehul/sgme >/dev/null 2>&1 \
 3. **官方权威**：涉及工具/SDK/API/框架 → 官方文档为准（不猜格式）
 4. **联网兜底**：实现前先找轮子——GitHub → 网页 → 库文档，优先成熟方案；页面抓取用专业工具（如 Firecrawl），不用裸 curl
 5. **三连败升级**：同一问题重试 3 次无效 → 停止重试，按 官方文档 → GitHub Issues → 社区 → 重评估方案 升级
-   > wiki 知识库（W1-W7）维护细节见 SGME 技能 `sgme-operations` / 文档 `docs/design/SGME-架构设计-v1.0.md`
+   > wiki 知识库（W1-W7）维护细节见 SGME 技能 `sgme-operations` / 主设计文档 `docs/design/SGME-设计总纲-v2.0.md` 第二卷 7.8
 
 ### 验收纪律
 
 - 每完成一个任务：跑该模块测试，再进下一个
-- ⚠️ **代码提交必须同批回写状态（2026-11-17 用户定，硬规则）**：任何提交若使某任务「完成 / 推进 / 变更 / 取消」，必须在**同一批提交**内同步回写 ① Backlog 状态行（`docs/requirements/SGME-Backlog-v0.2.md`）② `docs/plans/D-决策施工台账.md`（若涉及决策）③ `design/SGME-设计总纲-v1.0.md`（若影响未完成清单 / 计数 / 版本基线）。**只提交代码不改状态 = 未完成，退回重验。** 历史教训（2026-11-16 会话）：A-4、A-5、A-6、T-388/392/393/400/401 共 8 处已提交但状态未回写，导致下一轮按旧状态派单，差点重复劳动。
+- ⚠️ **代码提交必须同批回写状态（2026-11-17 用户定，硬规则）**：任何提交若使某任务「完成 / 推进 / 变更 / 取消」，必须在**同一批提交**内同步回写 ① Backlog 状态行（`docs/requirements/SGME-Backlog-v0.2.md`）② `docs/plans/D-决策施工台账.md`（若涉及决策）③ `design/SGME-设计总纲-v2.0.md`（若影响未完成清单 / 计数 / 版本基线）。**只提交代码不改状态 = 未完成，退回重验。** 历史教训（2026-11-16 会话）：A-4、A-5、A-6、T-388/392/393/400/401 共 8 处已提交但状态未回写，导致下一轮按旧状态派单，差点重复劳动。
 - ⚠️ **适配器平级对齐（2026-09-19 用户定，ST-42；2026-09-22 扩至 MiMo 与 WorkBuddy；2026-09-26 增 ZCode T-208；2026-09-30 增 Codex ST-51；2026-10-01 增 Claude Code）**：hermes / dsh / doubao / mimo / workbuddy / zcode / codex / claude-code 八个官方适配器**平级**。SGME 新增任何 agent 可消费能力（= 新增 MCP 工具）时，必须在同一批工作内评估八个适配器的对齐，**未评估不算完成**；每处缺口必须在 `scripts/adapter_parity_map.yaml` 显式声明（`exemptions` 写理由 / `passthrough` 写通道 / `dynamic_forwarder` 写源码守卫 / `pending` 挂任务号）。Codex 与 Claude Code 为动态 MCP 代理，靠 `remote.list_tools()` + `remote.call_tool(` 锚点证明完整透传。日常检查 `python scripts/adapter_parity.py`，发布前必须过 `--strict`（待补齐也算失败）。历史教训：能力面接入默认落在 DSH 名下，Hermes 适配器停了 20 天无人察觉，造成「技能收进 SGME 却调不到」的真实断点。
 - pytest 分档（2026-08-13 用户定）：**常规改动**提交前跑相关模块测试（`python scripts/test_fast.py <关键词>` 或按 git diff 自动推导，秒级）；**全量 pytest** 只在里程碑/发布/跨模块重构后跑（约 10 分钟，零 LLM/网络消耗）；两种都**汇报 passed/failed 数字**，仅 exit code 不算证据（2026-08-11 用户纠正）
 - 提炼相关改动必须真实 LLM 冒烟（`python scripts/e2e_smoke_v04.py`）+ 查 Server 日志无 `L1.5 输出解析失败` / `降级直存`（mock 全绿≠真实可用，见开发规范）

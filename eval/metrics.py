@@ -6,7 +6,7 @@
 - compute_l2_section_hitrate: 模板查询 Section 命中率
 - compute_profile_quality: F1 × hitrate
 
-L1 F1 计算链路详见 docs/design/SGME-评测框架设计-v0.1.md §1.3。
+L1 F1 计算链路详见 docs/design/SGME-设计总纲-v2.0.md（第二卷 7.5） §1.3。
 """
 
 from __future__ import annotations

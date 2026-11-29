@@ -1,6 +1,6 @@
 # SGME 评测基线 v001 样本（5 条，开发调试用）
 # 格式约定：字段英文，注释中文
-# 依据：docs/design/SGME-评测基线-PRD-v0.1.md §3.4
+# 依据：docs/design/SGME-设计总纲-v2.0.md（第二卷 7.4） §3.4
 
 meta:
   version: v001_sample

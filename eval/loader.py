@@ -4,7 +4,7 @@
 - load_labels: 维度注册表映射（dimension_id → display_name）
 - validate_case: 校验单条用例 schema
 
-YAML 格式见 docs/design/SGME-评测框架设计-v0.1.md §3。
+YAML 格式见 docs/design/SGME-设计总纲-v2.0.md（第二卷 7.5） §3。
 """
 
 from __future__ import annotations

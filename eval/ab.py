@@ -3,7 +3,7 @@
 - compare_reports: 读两份 report.json → 纯离线 diff → 输出 ΔF1/Δhitrate 表格
 - 不做自动裁决（与 #33 决策一致：结论留人工）
 
-设计依据：docs/design/SGME-评测框架设计-v0.1.md §1.6。
+设计依据：docs/design/SGME-设计总纲-v2.0.md（第二卷 7.5） §1.6。
 """
 
 from __future__ import annotations

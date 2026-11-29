@@ -6,7 +6,7 @@
   python -m eval.run --baseline --dry-run                 # dry-run 自检模式
   python -m eval.run --compare <report_a> <report_b>      # A/B 差分对比
 
-设计依据：docs/design/SGME-评测框架设计-v0.1.md §1.1、PRD §8.2。
+设计依据：docs/design/SGME-设计总纲-v2.0.md（第二卷 7.5） §1.1、PRD §8.2。
 """
 
 from __future__ import annotations

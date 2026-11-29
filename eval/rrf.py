@@ -4,7 +4,7 @@
 - `RRFGridSearch._diagnose`：★ 诚实区分度诊断（不伪造 best_k）
 - `_compute_ndcg`：独立的 NDCG@k 计算（可独立测试）
 
-设计依据：docs/design/SGME-评测框架设计-v0.1.md §1.5。
+设计依据：docs/design/SGME-设计总纲-v2.0.md（第二卷 7.5） §1.5。
 
 ★★ 最重要的约定：诚实诊断 ★★
 架构师在当前评测集上实证：`rrf_k` 对 NDCG 的极差 < 1e-6，即**零区分度**。

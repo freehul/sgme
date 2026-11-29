@@ -1,6 +1,6 @@
 # SGME 评测基线 v001（首版 50 条标注用例）
 # 格式约定：字段英文，注释中文
-# 依据：docs/design/SGME-评测基线-PRD-v0.1.md §3.1-3.5
+# 依据：docs/design/SGME-设计总纲-v2.0.md（第二卷 7.4） §3.1-3.5
 #
 # 规模分布：easy 15 / medium 23 / hard 12 = 50
 # 来源分布：real 20 / synthetic 20 / edge 10 = 50

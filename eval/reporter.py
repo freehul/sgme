@@ -3,7 +3,7 @@
 - generate_report_json: 输出 report.json（结构化指标 + 用例级明细）
 - generate_report_md: Markdown 基线报告（含目标对比表）
 
-设计依据：docs/design/SGME-评测框架设计-v0.1.md §1.1、PRD §7.2。
+设计依据：docs/design/SGME-设计总纲-v2.0.md（第二卷 7.5） §1.1、PRD §7.2。
 """
 
 from __future__ import annotations

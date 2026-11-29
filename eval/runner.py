@@ -3,7 +3,7 @@
 EvalRunner: 初始化干净 eval DB → 对每条用例调用现有引擎（或 mock）→
 收集结果 → 调用 metrics 计算 → 返回 EvalResult。
 
-设计依据：docs/design/SGME-评测框架设计-v0.1.md §1.1。
+设计依据：docs/design/SGME-设计总纲-v2.0.md（第二卷 7.5） §1.1。
 """
 
 from __future__ import annotations
