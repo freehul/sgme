@@ -153,6 +153,20 @@ def _base_record(
     }
 
 
+def _forget_raw(unit: dict) -> dict | None:
+    """取单元级 forget 字典（D-68 软遗忘）。
+
+    2.0 解析链此前整条丢弃该字段：模型明确输出 {"topic":"前任","kind":"preference"}，
+    落库却是 NULL —— 只记得「要求忘记」却不知道忘什么，遗忘机制等于空转。
+    这里原样交出 dict，交给 1.x 既有的 `_enforce_forget_content` 处理
+    （正文改写 / memory_type=forget_request / topic·kind 落列）。
+    """
+    raw = (unit or {}).get("forget")
+    if isinstance(raw, dict) and any(str(raw.get(k) or "").strip() for k in ("topic", "kind")):
+        return raw
+    return None
+
+
 def _collect_21_fields(src: dict) -> dict:
     """从单元/事实 dict 收集 2.1 白名单九字段（WP7 QA 缺陷 D1 的解析侧收口）。
 
@@ -348,6 +362,10 @@ def _flatten_unit(
                                   l2_extraction.VALID_MODALITY, "unknown"),
             "feeling": str(main.get("feeling") or "").strip() or None,
             "trait": trait or None,
+            # D-68 软遗忘：单元级 forget 字段（2026-11-29 补——2.0 解析链此前整条丢弃，
+            # 模型明明输出 {"topic":"前任","kind":"preference"}，落库却是 NULL，
+            # 结果只记得「要求忘记」却不知道忘什么，遗忘机制等于空转）
+            "forget": _forget_raw(unit),
             "needs_review": need_review,
             "l2_facts_json": json.dumps(
                 {"facts": kept_facts, "causes": causes}, ensure_ascii=False
@@ -491,7 +509,7 @@ def records_to_items(
         route = rec.get("route") or extra.get("route")
         if route is not None:
             item["route"] = route
-        for key in ("type", "subject", "certainty", "derivation", "modality"):
+        for key in ("type", "subject", "certainty", "derivation", "modality", "forget"):
             if extra.get(key) is not None:
                 item[key] = extra[key]
         # 2.1 白名单九字段（D1）：extra（拆条收集）或记录级 → item；

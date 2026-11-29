@@ -59,6 +59,10 @@ VALID_CERTAINTY = {"confirmed", "tentative", "discussing"}
 FIELDS_2_1: tuple[str, ...] = (
     "type_axis", "scope", "owner_role_id", "evidence_count", "stated_at",
     "occurred_at_source", "occurred_precision", "occurred_range", "seq",
+    # D-68 软遗忘（2026-11-29 补）：正文不复述被忘主题，只靠这两列回溯
+    # 「忘了什么」。此前 2.0 解析链在解析/归一化/落库三处静默丢弃，
+    # 结果只存下「用户要求忘记某主题」却不知道忘什么，遗忘机制空转。
+    "forget_topic", "forget_kind",
 )
 VALID_DERIVATION = {"fact", "reconstructed", "inferred"}
 VALID_MODALITY = {"done", "planned", "wished", "quoted", "unknown"}
