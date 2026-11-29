@@ -927,7 +927,10 @@ def _search_no_dims(
         FROM memories_fts f
         JOIN memories m ON m.rowid = f.rowid
         WHERE memories_fts MATCH ?
-          AND m.status != 'rejected'{time_sql}
+          AND m.status != 'rejected'
+          -- 软跳过（needs_review=1）不进检索：与 inject 口径一致（2026-11-29 实测
+          -- inject 已排除、/search 却召回，造成「半入库」）
+          AND COALESCE(m.needs_review, 0) = 0{time_sql}
         ORDER BY score ASC
         LIMIT ?
     """
@@ -956,7 +959,10 @@ def _search_with_dims(
         JOIN memory_tags t ON t.memory_id = m.memory_id
         WHERE memories_fts MATCH ?
           AND t.dimension_id IN ({placeholders})
-          AND m.status != 'rejected'{time_sql}
+          AND m.status != 'rejected'
+          -- 软跳过（needs_review=1）不进检索：与 inject 口径一致（2026-11-29 实测
+          -- inject 已排除、/search 却召回，造成「半入库」）
+          AND COALESCE(m.needs_review, 0) = 0{time_sql}
     """
     params: list[Any] = [fts_query, *time_params, *dimensions]
     if match == "all":
@@ -1012,7 +1018,8 @@ def _search_like_fallback(
     time_sql, time_params = _time_bounds_clause("", since, until)
     sql = (
         "SELECT memory_id, content, priority, updated_at, occurred_at, facts_json, 0.0 AS score "
-        f"FROM memories WHERE {like_clauses} AND status != 'rejected'{time_sql}"
+        f"FROM memories WHERE {like_clauses} AND status != 'rejected' "
+f"AND COALESCE(needs_review, 0) = 0{time_sql}"
     )
     params: list[Any] = [f"%{t}%" for t in terms]
     params.extend(time_params)
