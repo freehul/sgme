@@ -10,7 +10,7 @@
 services:
   sgme:
     build: .
-    image: sgme:2.5.0-nas-test
+    image: sgme:2.5.1-nas-test
     container_name: sgme
     restart: unless-stopped
     ports:
