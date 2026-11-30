@@ -97,6 +97,56 @@ def test_refine_normalization_keeps_2_0_fields(conns, monkeypatch):
         assert m.get(key) == expect, f"归一化丢了 {key}"
 
 
+# D-68 软遗忘：正文刻意不带 topic，`forget_topic`/`forget_kind` 是事后回溯
+# 「忘了什么」的唯一来源。这两列曾在这一层（refine 归一化白名单）被静默吃掉，
+# 解析层算得再对，落库也是全 NULL。
+FORGET_CASE_FIELDS = {
+    "forget_topic": "咖啡",
+    "forget_kind": "preference",
+}
+
+
+def test_refine_and_store_keeps_forget_fields(conns, monkeypatch):
+    """白名单第五连锁：forget_topic/forget_kind 须穿过归一化并落库非空。"""
+    cfg, mem, sess = conns
+    _seed(sess, file_id="f-t319-forget")
+
+    raw_memory = {
+        "content": "用户要求不再主动提及某主题（内容已按遗忘请求处理）",
+        "dimensions": ["preferences"],
+        "memory_type": "forget_request",
+        "priority": 50,
+        "time_velocity": "static",
+        "source_message_ids": [],
+        "occurred_at": None,
+        "supersedes": [],
+        "facts": [],
+        **FORGET_CASE_FIELDS,
+    }
+    monkeypatch.setattr(
+        l2_extraction, "extract_memories",
+        lambda *a, **kw: ([raw_memory], "fake-provider", {"stage": "l1_extraction", "version": "v013", "variant": None}),
+    )
+
+    result = refine.refine_file("f-t319-forget", mem, sess, cfg)
+    assert result.status == "refined", result.error
+    assert result.memories, "应当产出至少一条记忆"
+    m = result.memories[0]
+    for key, expect in FORGET_CASE_FIELDS.items():
+        assert m.get(key) == expect, f"归一化丢了 {key}"
+
+    mid = l3_adjudicate._store_memory(
+        mem, m, cfg["dimensions"], source_ref=None, prompt_version="v-test",
+    )
+    row = mem.execute(
+        "SELECT memory_type, forget_topic, forget_kind FROM memories WHERE memory_id=?",
+        (mid,),
+    ).fetchone()
+    assert row["memory_type"] == "forget_request"
+    for key, expect in FORGET_CASE_FIELDS.items():
+        assert row[key] == expect, f"落库丢了 {key}"
+
+
 def test_store_memory_passes_extra(conns, monkeypatch):
     """L1.5 落库必须把 2.0 字段以 extra= 交给 insert_memory。"""
     cfg, mem, sess = conns

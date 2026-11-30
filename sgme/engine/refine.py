@@ -356,6 +356,13 @@ def normalize_memories(
             **{k: rm[k] for k in (
                 "type", "subject", "certainty", "derivation", "modality", "route",
                 "feeling", "trait", "scene_key", "needs_review", "l2_facts_json",
+                # D-68 软遗忘：正文刻意不带 topic，forget_topic/forget_kind 是
+                # 事后回溯「忘了什么」的唯一来源（2026-11-30 实测：2.0 链此处
+                # 漏掉两字段 → memory_type=forget_request 已落库但两列全 NULL）。
+                # 白名单**第五处连锁**：解析 → refine 归一化（本处）→ L3 extra →
+                # 直存 extra → INSERT 列。前四处已修，此锁见
+                # tests/test_l2_field_passthrough.py::test_refine_and_store_keeps_forget_fields
+                "forget_topic", "forget_kind",
                 # ---- 2.1 追加（2026-11-25）：双轴 + 时间线五字段 + 证据 ----
                 # 白名单四连锁之一（refine 归一化）——任一路径丢字段即红
                 # （历史上「白名单吃掉字段」已复发两次，机器锁见
