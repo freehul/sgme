@@ -980,6 +980,7 @@ def _extract_chunk_with_retry(
     chunk_time: str | None = None,
     empty_retry_max_attempts: int | None = None,
     fallback_llm_cfg: dict | None = None,
+    fallback_max_attempts: int = 3,
 ):
     """单块提炼 + 退避重试（2026-11-03）。
 
@@ -993,8 +994,9 @@ def _extract_chunk_with_retry(
     本地档可配 1 只问一次；None = 现行 3 次）。
 
     ``fallback_llm_cfg``（2026-11-30 可选开关）：本地档某块重试耗尽仍为空 /
-    解析失败时，用云端 refinement 链**只重跑该块一次**。None（默认）= 现行
+    解析失败时，用云端 refinement 链**仅重跑该块**。None（默认）= 现行
     「本地链尾部不追加云端兜底」行为，零行为变化、零云端调用。
+    ``fallback_max_attempts``：回退的有界重试预算（默认 3，有效 1..3）。
     """
     times = max(0, int(retry_times))
     last_err: RefineError | None = None
@@ -1021,7 +1023,7 @@ def _extract_chunk_with_retry(
                                label, attempt + 1, wait_s, e)
                 time.sleep(wait_s)
             continue
-        # 空结果：本地已按 empty_retry_max_attempts 重试耗尽 → 仅该块回退云端一次
+        # 空结果：本地已按 empty_retry_max_attempts 重试耗尽 → 仅该块回退云端
         if not result[0] and fallback_llm_cfg is not None:
             fb = _try_cloud_fallback(
                 chunk, dimensions, fallback_llm_cfg, local_llm_cfg=llm_cfg,
@@ -1030,12 +1032,13 @@ def _extract_chunk_with_retry(
                 cache_enabled=cache_enabled, cache_store_empty=cache_store_empty,
                 chunk_index=chunk_index, chunk_time=chunk_time,
                 attempts=len(attempt_log),
+                max_attempts=fallback_max_attempts,
             )
             if fb is not None:
                 return fb
             # 云端也空/失败：保持本地空结果（与开关关闭时同口径，不额外抛错）
         return result
-    # 本地重试耗尽（解析失败 / 提供商空响应等）→ 回退云端一次；
+    # 本地重试耗尽（解析失败 / 提供商空响应等）→ 回退云端（有界 max_attempts）；
     # 本地模型不可达（LLMUnavailable）不回退：静默出网违反隐私承诺，维持延后语义。
     if fallback_llm_cfg is not None and not _is_llm_unavailable(last_err):
         fb = _try_cloud_fallback(
@@ -1045,6 +1048,7 @@ def _extract_chunk_with_retry(
             cache_enabled=cache_enabled, cache_store_empty=cache_store_empty,
             chunk_index=chunk_index, chunk_time=chunk_time,
             attempts=len(attempt_log),
+            max_attempts=fallback_max_attempts,
         )
         if fb is not None:
             return fb
@@ -1080,6 +1084,7 @@ def extract_memories(
     chunk_ts: list[str | None] | None = None,
     empty_retry_max_attempts: int | None = None,
     fallback_llm_cfg: dict | None = None,
+    fallback_max_attempts: int = 3,
 ) -> tuple[list[dict], str, dict]:
     """完整 L1 提取：render → call_with_fallback → parse。
 
@@ -1091,7 +1096,8 @@ def extract_memories(
     - 再失败 → RefineError
     - bucket_ctx：A/B 分流上下文（提炼链路传 file_id）；mem_conn 提供时逐块记录 refine_run
     - fallback_llm_cfg：本地档可选开关（2026-11-30）——某块空/解析失败时仅该块
-      回退云端 refinement 链一次；None = 现行行为（零云端调用）
+      回退云端 refinement 链；None = 现行行为（零云端调用）。
+      ``fallback_max_attempts`` = 回退的有界重试预算（默认 3，有效 1..3）。
     - 返回 (记忆列表, provider_name, prompt_meta)
       prompt_meta = {"stage": "l1_extraction", "version": ..., "variant": ...}；
       分块混合版本时 version="chunked" 并附 chunks 明细；
@@ -1127,6 +1133,7 @@ def extract_memories(
             chunk_time=chunk_times[0] if chunk_times else None,
             empty_retry_max_attempts=empty_retry_max_attempts,
             fallback_llm_cfg=fallback_llm_cfg,
+            fallback_max_attempts=fallback_max_attempts,
         )
         _tag_chunk_ts(memories, chunk_ts[0] if chunk_ts else None)
         return memories, provider, meta
@@ -1154,6 +1161,7 @@ def extract_memories(
                 chunk_time=chunk_times[idx] if idx < len(chunk_times) else None,
                 empty_retry_max_attempts=empty_retry_max_attempts,
                 fallback_llm_cfg=fallback_llm_cfg,
+                fallback_max_attempts=fallback_max_attempts,
             )
             chunk_metas.append(meta)
         except RefineError as e:
@@ -1434,39 +1442,78 @@ def _try_cloud_fallback(
     chunk_index: int = 0,
     chunk_time: str | None = None,
     attempts: int = 0,
+    max_attempts: int = 3,
 ) -> tuple[list[dict], str, dict] | None:
-    """本地档某块空/解析失败 → **仅该块**用云端 refinement 链重跑一次。
+    """本地档某块空/解析失败 → **仅该块**用云端 refinement 链有界重跑。
 
     开关 ``refine.local_model.fallback_on_empty``（默认 false）为 true 时才有调用方；
-    返回 None 表示回退没有产出可用结果，调用方保持原有本地语义。``single_attempt``
-    保证只重跑一次（不是把本地那套 3 次重试原样搬到云端）；本地尝试轮数仍受
-    ``l1_max_retries`` 约束（由外层循环控制），不存在无限重试。
+    ``max_attempts`` = 回退预算（``refine.local_model.fallback_max_attempts``，
+    有效 1..3，越界/非法 → 3）。返回 None 表示回退没有产出可用结果，调用方保持
+    原有本地语义。
+
+    2026-11-30 生产实锤：回退原先只给一次机会（``single_attempt=True``），agnes
+    一次空响应（content 为空）就整块判死、该文件 0 条记忆；而云端链本身有 3 次
+    重试预算。现改为**块级有界重试**：每次调用仍只跑一轮（``single_attempt=True``，
+    不在 ``_extract_memories_chunk`` 内部叠加解析/空数组重试），由本函数控制总
+    调用次数——空响应、解析失败、空数组都各消耗一次预算，总云端调用 ≤
+    ``max_attempts``，绝不无限重试。之所以在块级循环而不是放大单次内部重试：
+    ``_extract_memories_chunk`` 对 content 为空是**立即抛错**（T-442 交外层重试），
+    内部尝试无法覆盖本次故障形态；且 1..3 的中间值（2）需要精确生效。
 
     ``PrimaryUnavailable``（云端首链熔断）原样上抛，交给 refine_file 的统一
     「延后」路径——不把熔断错误吞成块失败。
     """
-    # 事件记录本地档 provider/model（决策主体）；云端 provider 由 refine_runs 行留痕
+    # 有效范围 1..3；bool/字符串/None/越界 → 默认 3（零行为变化）
+    budget: int | None = None
+    if not isinstance(max_attempts, bool):
+        try:
+            budget = int(max_attempts)
+        except (TypeError, ValueError):
+            budget = None
+    if budget is None or not (1 <= budget <= 3):
+        budget = 3
+    # 事件记录本地档 provider/model（决策主体）；云端 provider 由 refine_runs 行留痕。
+    # 重试不重复记事件：一次回退 = 一条事件（detail.attempts 是本地尝试轮数）。
     _record_cloud_fallback_event(mem_conn, local_llm_cfg, bucket_ctx, chunk_index, attempts)
     logger.warning(
-        "L1 本地档块空/解析失败，回退云端 refinement 链一次: file=%s chunk=%s attempts=%s",
-        getattr(bucket_ctx, "bucket_key", None), chunk_index, attempts,
+        "L1 本地档块空/解析失败，回退云端 refinement 链（最多 %d 次）: file=%s chunk=%s attempts=%s",
+        budget, getattr(bucket_ctx, "bucket_key", None), chunk_index, attempts,
     )
-    try:
-        return _extract_memories_chunk(
-            chunk, dimensions, fallback_llm_cfg, client=client,
-            bucket_ctx=bucket_ctx, mem_conn=mem_conn,
-            sunk_refs_text=sunk_refs_text,
-            cache_enabled=cache_enabled,
-            cache_store_empty=cache_store_empty,
-            chunk_index=chunk_index,
-            chunk_time=chunk_time,
-            single_attempt=True,
-        )
-    except llm_provider.PrimaryUnavailable:
-        raise
-    except (RefineError, llm_provider.LLMUnavailable) as e:
-        logger.warning("L1 云端回退失败（保持本地结果）: %s", e)
-        return None
+    for fb_attempt in range(1, budget + 1):
+        try:
+            result = _extract_memories_chunk(
+                chunk, dimensions, fallback_llm_cfg, client=client,
+                bucket_ctx=bucket_ctx, mem_conn=mem_conn,
+                sunk_refs_text=sunk_refs_text,
+                cache_enabled=cache_enabled,
+                cache_store_empty=cache_store_empty,
+                chunk_index=chunk_index,
+                chunk_time=chunk_time,
+                single_attempt=True,
+                empty_retry_max_attempts=1,
+            )
+        except llm_provider.PrimaryUnavailable:
+            raise
+        except (RefineError, llm_provider.LLMUnavailable) as e:
+            if fb_attempt < budget:
+                logger.warning(
+                    "L1 云端回退第 %d/%d 次失败，重试: %s", fb_attempt, budget, e,
+                )
+                continue
+            logger.warning(
+                "L1 云端回退失败（保持本地结果，已试 %d 次）: %s", budget, e,
+            )
+            return None
+        if result[0]:
+            return result
+        # 空数组同样视为抖动：本地档空块本就要回退，还有预算就再试一次
+        if fb_attempt < budget:
+            logger.warning(
+                "L1 云端回退返回空结果（%d/%d），重试", fb_attempt, budget,
+            )
+            continue
+        return result
+    return None
 
 
 def _extract_memories_chunk(
@@ -1540,7 +1587,8 @@ def _extract_memories_chunk(
     # T-440（2026-11-23）：解析/空结果重试 1 → 2 次（最多 3 次调用）。
     # 依据：空产出多为抖动（同内容 fresh 调用可产出记忆），多一次带提示的重试能捞回；
     # 空结果不再进缓存后，「只重试一次」的容错也相应放宽。
-    # 2026-11-30：云端回退调用只重跑一次（single_attempt=True）；本地档正常路径
+    # 2026-11-30：云端回退每次调用只跑一轮（single_attempt=True），总次数由
+    # _try_cloud_fallback 的 max_attempts 预算控制（默认 3）；本地档正常路径
     # 仍是现行 3 次（默认值不变，零行为变化）。
     max_attempts = 1 if single_attempt else 3
     # 缺口三（2026-11-30）：**空结果**重试上限可单独收窄（本地档 l1_max_retries）：
