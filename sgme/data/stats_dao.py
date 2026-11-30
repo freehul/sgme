@@ -413,3 +413,60 @@ def occurred_reliability(conn: sqlite3.Connection, *, recent_days: int = 7) -> d
         "recent_equal_to_created": r_equal,
         "recent_ratio": round(r_equal / r_comparable, 4) if r_comparable else None,
     }
+
+
+# ---------- 本地提炼档护栏事件计数（2026-11-30） ----------
+
+def local_tier_event_counts(
+    conn: sqlite3.Connection,
+    *,
+    stage: str | None = None,
+    kind: str | None = None,
+    since: str | None = None,
+) -> dict:
+    """本地档护栏事件计数（健康 / 看板取数出口）。
+
+    背景：口径 P1 的三类护栏计数（``local_decisions`` / ``precondition_downgraded`` /
+    ``soft_skipped``）原只在进程内与日志里；落库后由本函数给出稳定的聚合形态，
+    健康面与前端不必各自拼 SQL。
+
+    分层说明：表内聚合 SQL 归 ``local_tier_event_dao.counts_by_stage_kind``（该表的
+    唯一属主，也是采集侧 DAO）；本函数只做**展示层整形**（total / by_stage /
+    by_kind），不重写第二份 SQL——避免两处口径漂移。这与「统计查询唯一出口是
+    stats_dao」并不冲突：口径计算只有一份，stats_dao 是面向健康/看板的门面。
+
+    Args:
+        conn: memory.db 连接。
+        stage: 可选阶段过滤（l1 / l3 / evolve）。
+        kind: 可选事件类型过滤。
+        since: 可选 ``created_at`` 下界（ISO 字符串，字典序可比）。
+
+    Returns:
+        ``{"total": int, "by_stage": {stage: n}, "by_kind": {kind: n},
+        "items": [{stage, kind, count, last_at}, ...]}``；表缺失 / 查询失败时
+        返回全零空形态（健康检查绝不因此 500）。
+    """
+    from sgme.data import local_tier_event_dao
+
+    try:
+        items = local_tier_event_dao.counts_by_stage_kind(
+            conn, stage=stage, kind=kind, since=since,
+        )
+    except Exception:  # noqa: BLE001 —— 统计是增强面，绝不上抛
+        logger.warning("本地档事件计数失败，降级为空", exc_info=True)
+        items = []
+
+    by_stage: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
+    total = 0
+    for item in items:
+        n = int(item.get("count") or 0)
+        total += n
+        by_stage[item["stage"]] = by_stage.get(item["stage"], 0) + n
+        by_kind[item["kind"]] = by_kind.get(item["kind"], 0) + n
+    return {
+        "total": total,
+        "by_stage": by_stage,
+        "by_kind": by_kind,
+        "items": items,
+    }

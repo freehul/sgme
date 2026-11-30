@@ -1127,6 +1127,48 @@ def _record_local_precondition_run(
     )
 
 
+def _flush_local_guard_events(
+    mem_conn: sqlite3.Connection,
+    bucket_key: str,
+    events: list[dict],
+    new_memories: list[dict],
+    lm: dict,
+) -> None:
+    """2026-11-30：把本次裁决收集的本地档护栏事件落 ``local_tier_events``。
+
+    为什么循环后才写：事件要带 ``memory_id``，而软跳过 / 前置降级的实际落库 id
+    在四动作分支执行后才写回 ``new_memories[i]["memory_id"]``。循环内只收集
+    （记录 index），循环结束统一补 id、一次 executemany——避免 N 次 commit。
+
+    审计面纪律：任何异常只 WARNING，绝不阻塞提炼主链（参考 l1_truncated_dao）。
+    """
+    if not events:
+        return
+    try:
+        from sgme.data import local_tier_event_dao
+
+        rows: list[dict] = []
+        for e in events:
+            idx = e.get("index")
+            mem_id = None
+            if isinstance(idx, int) and 0 <= idx < len(new_memories):
+                mem_id = new_memories[idx].get("memory_id")
+            detail = dict(e.get("detail") or {})
+            detail.setdefault("provider", lm.get("provider"))
+            detail.setdefault("model", lm.get("model"))
+            rows.append({
+                "stage": "l3",
+                "kind": e.get("kind"),
+                "file_id": bucket_key,
+                "reason": e.get("reason"),
+                "memory_id": mem_id,
+                "detail": detail,
+            })
+        local_tier_event_dao.record_many(mem_conn, rows)
+    except Exception:  # noqa: BLE001 —— 审计面不阻塞主链
+        logger.warning("L3 本地档护栏事件落库异常（不阻塞主链）", exc_info=True)
+
+
 def _record_l3_rules_run(
     mem_conn: sqlite3.Connection,
     bucket_key: str,
@@ -2175,6 +2217,9 @@ def resolve_conflicts(
         for _k in range(len(_b.new_memories)):
             batch_of_index[_b.start_index + _k] = _bi
     batch_writes: Counter = Counter()
+    #: 2026-11-30：本次裁决收集的护栏事件（循环内只有 index；memory_id 在落库分支
+    #: 执行后才知道，故循环结束统一补 id 再落库，见 _flush_local_guard_events）。
+    local_events: list[dict] = []
     embed_cache: dict[str, list[float] | None] = {}
     candidate_map: dict[str, dict] = {}
     for _b in batches:
@@ -2216,6 +2261,17 @@ def resolve_conflicts(
                     # 法回算，且日志看不出是哪一类在推高重复率。
                     result.precondition_denials[deny] = \
                         result.precondition_denials.get(deny, 0) + 1
+                    # 2026-11-30：护栏事件逐条落库（原因 + 原动作可事后回算）
+                    local_events.append({
+                        "kind": "precondition_downgraded",
+                        "index": i,
+                        "reason": deny,
+                        "detail": {
+                            "original_action": action,
+                            "candidate_ids": list(decision.candidate_ids or []),
+                            "batch_index": batch_of_index[i],
+                        },
+                    })
                     reason = (
                         f"{reason} | local_precondition:{deny}" if reason
                         else f"local_precondition:{deny}"
@@ -2245,6 +2301,18 @@ def resolve_conflicts(
                     else "local_soft_skip:skip→store(needs_review=1)"
                 )
                 logger.info("L3 本地档软跳过: new_memory#%d → needs_review=1 落库（不丢弃）", i)
+            # 2026-11-30：本地档逐条裁决留痕（落库版）——与 decisions 同口径，
+            # memory_id 由 _flush_local_guard_events 统一补（此时尚未落库）。
+            local_events.append({
+                "kind": "local_decision",
+                "index": i,
+                "reason": decision.reason or "",
+                "detail": {
+                    "action": action,
+                    "candidate_ids": list(decision.candidate_ids or []),
+                    "batch_index": batch_of_index[i],
+                },
+            })
         # ST-58/T-296：逐条决策留痕（G3-c「L1.5 决策一致率」门禁的必要使能——
         # 此前只有批次级 action_counts 聚合，无法逐条比对 A/B 两臂的裁决差异）。
         # 护栏改写后的 action/reason 在此留痕，便于事后回算降级/软跳过比例。
@@ -2275,6 +2343,31 @@ def resolve_conflicts(
             new_mem["memory_id"] = new_id  # 写回，供 L2 场景关联
             if soft_skip:
                 result.soft_skipped += 1  # 独立计数（不计入 stored/skipped）
+                # 2026-11-30：软跳过事件落库 + 理由持久化到 notes（此前只进日志与
+                # decisions.reason，复核的人看不到「为什么判 skip 却仍入库」）。
+                local_events.append({
+                    "kind": "soft_skipped",
+                    "index": i,
+                    "reason": decision.reason or "",
+                    "detail": {
+                        "action": "skip→store",
+                        "needs_review": 1,
+                        "candidate_ids": list(decision.candidate_ids or []),
+                    },
+                })
+                try:
+                    from sgme.data import local_tier_event_dao
+
+                    local_tier_event_dao.append_memory_note(
+                        mem_conn, new_id,
+                        f"软跳过：{decision.reason or '模型判 skip'}"
+                        "（needs_review=1，待人工复核）",
+                    )
+                except Exception:  # noqa: BLE001 —— 审计面不阻塞主链
+                    logger.warning(
+                        "L3 本地档软跳过理由写 notes 异常（不阻塞）: memory=%s",
+                        new_id, exc_info=True,
+                    )
             else:
                 result.stored.append(new_id)
                 if i in no_cand_indices:  # T-321：无候选默认 store，独立留痕
@@ -2340,6 +2433,10 @@ def resolve_conflicts(
     # W05（W01 §4）：四动作（store / update / merge / 退化 store）全部落库完成、
     # 每条记忆的最终 memory_id 已确定后，按 L2 单元统一建归属/因果边。
     result.unit_edges = _write_unit_edges_safe(mem_conn, new_memories)
+
+    # 2026-11-30：本地档护栏事件落库（审计面；异步/云路径 local_events 恒空 →
+    # 零写入、零回归）。放在四动作落库完成之后：软跳过/降级的 memory_id 已写回。
+    _flush_local_guard_events(mem_conn, bucket_key, local_events, new_memories, lm)
 
     # T1.6：F1 独立计数记录（拦截/灰区有信号才写；出口与全空短路分支互斥，
     # 覆盖 batches 为空的落库段路径）

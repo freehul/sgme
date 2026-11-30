@@ -48,6 +48,46 @@ def _local_empty_retry_attempts(lm: dict | None) -> int:
     return DEFAULT_LOCAL_L1_MAX_RETRIES
 
 
+def _record_local_l1_event(
+    mem_conn: sqlite3.Connection,
+    file_id: str,
+    local_lm: dict,
+    result: "RefineResult",
+    memories_count: int,
+) -> None:
+    """2026-11-30：本地档 L1 抽提事件落库（stage=l1 / kind=local_decision）。
+
+    背景：L3 侧已有逐条护栏账，L1 侧此前**完全没有落库观测**——「本地模型这次抽了
+    几条 / 多少块失败 / 输出是否被截」只能翻日志，重启即散。按文件记一行，
+    空结果（0 条）同样记：本地小模型连返 ``[]`` 正是要盯的形态。
+
+    审计面纪律：任何异常只 DEBUG（不阻塞提炼主链，也不污染告警）。
+    """
+    try:
+        from sgme.data import local_tier_event_dao
+
+        local_tier_event_dao.record(
+            mem_conn,
+            stage="l1",
+            kind="local_decision",
+            file_id=file_id,
+            reason="local_l1_extraction",
+            detail={
+                "provider": local_lm.get("provider"),
+                "model": local_lm.get("model"),
+                "memories_count": memories_count,
+                "chunk_total": result.chunk_total,
+                "failed_chunks": result.failed_chunks,
+                "truncated_chunks": result.truncated_chunks,
+                "prompt_versions": dict(result.prompt_versions or {}),
+            },
+        )
+    except Exception:  # noqa: BLE001 —— 审计面不阻塞主链
+        logger.debug(
+            "本地档 L1 事件落库异常（不阻塞）: file=%s", file_id, exc_info=True,
+        )
+
+
 def _publish_drop_batch_alert(mem_conn: sqlite3.Connection, file_id: str, error: str) -> None:
     """drop_batch（LLM 全链失败、整块内容被丢弃）发布 anomaly_warn（R1）。
 
@@ -783,6 +823,12 @@ def refine_file(
     result.memories = normalized_memories
     result.stats = batch_stats
     result.anomaly_warn = normalize.should_warn(batch_stats)
+    # 2026-11-30：本地档 L1 抽提按文件留痕（stage=l1）——空结果也记，供事后统计
+    # 「本地模型抽了几条 / 多少块失败」，不再只能翻日志。云端档零写入。
+    if local_on and local_lm is not None:
+        _record_local_l1_event(
+            mem_conn, file_id, local_lm, result, len(normalized_memories),
+        )
 
     # 2026-08-18（T-53 免费托底）：提炼走了付费备用模型（deepseek）→ 记 anomaly_warn，
     # 供用户发现「免费主链被跳过/降级在烧钱」——降级成功不报错，此前无任何告警
