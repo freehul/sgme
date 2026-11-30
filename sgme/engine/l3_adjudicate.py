@@ -1769,6 +1769,10 @@ def _local_l3_settings(cfg: dict) -> dict:
 
     配置层（config._merge_refine_config）已做类型校验；本函数再做一次兜底——
     ``resolve_conflicts`` 允许被脚本/评测直调，不能假设调用方一定先过配置合并。
+
+    ``local_threshold``（2026-11-30，D-95 补丁）：本地档专用相似度阈值，
+    ``None`` = 未配 / 非法 → 调用方回落 ``threshold``（现行为，零回归）；
+    仅 ``config.LOCAL_L3_THRESHOLD_MIN..MAX`` 内的数值透出。
     """
     lm = local_tier.local_model_cfg(cfg)
     raw_l3 = lm.get("l3")
@@ -1779,6 +1783,20 @@ def _local_l3_settings(cfg: dict) -> dict:
     if (not isinstance(threshold, (int, float)) or isinstance(threshold, bool)
             or not 0.0 <= float(threshold) <= 1.0):
         threshold = DEFAULT_LOCAL_L3_THRESHOLD
+    # 本地档专用阈值：非法值不静默变成 0（那会把闸门拆了），回落 threshold。
+    raw_local = wp.get("local_threshold")
+    if raw_local is None:
+        local_threshold: float | None = None
+    elif (isinstance(raw_local, (int, float)) and not isinstance(raw_local, bool)
+            and config.LOCAL_L3_THRESHOLD_MIN <= float(raw_local) <= config.LOCAL_L3_THRESHOLD_MAX):
+        local_threshold = float(raw_local)
+    else:
+        logger.warning(
+            "L3 本地档 local_threshold=%r 非法（需 %.2f–%.2f 数值）→ 回落 threshold=%.2f",
+            raw_local, config.LOCAL_L3_THRESHOLD_MIN, config.LOCAL_L3_THRESHOLD_MAX,
+            float(threshold),
+        )
+        local_threshold = None
     cap = l3.get("max_write_per_batch")
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         cap = DEFAULT_LOCAL_L3_MAX_WRITES
@@ -1786,6 +1804,7 @@ def _local_l3_settings(cfg: dict) -> dict:
         "soft_skip": bool(l3.get("soft_skip", True)),
         "preconditions_enabled": bool(wp.get("enabled", True)),
         "threshold": float(threshold),
+        "local_threshold": local_threshold,
         "max_write_per_batch": cap,
     }
 
@@ -1816,7 +1835,7 @@ def _local_write_precondition(
     threshold: float,
     embed_cache: dict[str, list[float] | None],
     candidate_map: dict[str, dict],
-) -> tuple[bool, str]:
+) -> tuple[bool, str, dict]:
     """本地档 update/merge 写动作硬前置：**相似度 ≥ 阈值 + 同维度**（条数上限在调用侧累计）。
 
     判据（两条必须同时满足，且**每个**候选都要满足——merge 会把多个候选合并成一条，
@@ -1828,18 +1847,26 @@ def _local_write_precondition(
     候选正文/维度优先用候选池 dict（裁决时已带 tags），缺失或为空再按 candidate_id
     从 memory 表取（``memory_dao.get_memory``，不裸写 SQL）。
 
+    ``threshold``：调用侧已决定用 ``threshold`` 还是 ``local_threshold``（见
+    ``resolve_conflicts`` 落库段），本函数只认一个最终值，不再自己读配置。
+
     Returns:
-        (allowed, deny_reason)；deny_reason ∈
+        ``(allowed, deny_reason, detail)``；deny_reason ∈
         ``no_candidate`` / ``embed_unavailable`` / ``similarity`` / ``dimension``。
+        ``detail`` 携带判定依据（实际阈值、候选 id、真实余弦），由调用方并入
+        ``local_tier_events.detail_json``——0.70 是离线标定的，线上必须能按实际
+        分布回算（此前只有一个 logger.info，重启即丢）。
     """
+    detail: dict = {"threshold": round(float(threshold), 3)}
     if not candidate_ids:
-        return False, "no_candidate"
+        return False, "no_candidate", detail
     new_dims = set(_dimension_ids_of(new_mem))
     new_vec = _embed_cached(new_mem.get("content", ""), cfg, embed_cache)
     if new_vec is None:
-        return False, "embed_unavailable"
+        return False, "embed_unavailable", detail
 
     deny = ""
+    min_sim: float | None = None
     for cid in candidate_ids:
         cand = candidate_map.get(cid) or {}
         if not cand.get("content") or not _dimension_ids_of(cand):
@@ -1848,14 +1875,17 @@ def _local_write_precondition(
                 cand = {**cand, **fetched}
         if not cand:
             deny = deny or "no_candidate"
+            detail["candidate_id"] = cid
             break
         cand_dims = set(_dimension_ids_of(cand))
         if not cand_dims or not (new_dims & cand_dims):
             deny = "dimension"
+            detail["candidate_id"] = cid
             break
         cand_vec = _embed_cached(cand.get("content", ""), cfg, embed_cache)
         if cand_vec is None:
             deny = "embed_unavailable"
+            detail["candidate_id"] = cid
             break
         sim = local_tier.cosine_similarity(new_vec, cand_vec)
         if sim is None or sim < threshold:
@@ -1865,10 +1895,16 @@ def _local_write_precondition(
                 cid, ("%.3f" % sim) if sim is not None else "None", threshold,
             )
             deny = "similarity"
+            detail["candidate_id"] = cid
+            detail["similarity"] = None if sim is None else round(float(sim), 4)
             break
+        if min_sim is None or float(sim) < min_sim:
+            min_sim = float(sim)
     if deny:
-        return False, deny
-    return True, ""
+        return False, deny, detail
+    if min_sim is not None:
+        detail["min_similarity"] = round(min_sim, 4)
+    return True, "", detail
 
 
 def resolve_conflicts(
@@ -2246,9 +2282,16 @@ def resolve_conflicts(
             # B. 写动作硬前置：本地档的 update/merge 必须过「相似度 + 同维度 + 单批上限」，
             #    任一不满足 → 降级 store（只改 action，落库复用下面唯一 store 分支）。
             if action in _LOCAL_WRITE_ACTIONS and local_settings["preconditions_enabled"]:
-                allowed, deny = _local_write_precondition(
+                # 阈值取用的唯一决策点（2026-11-30，D-95 补丁）：
+                # 配了合法 local_threshold → 本地档用它；未配/非法（已由
+                # _local_l3_settings 归一为 None）→ 回落 threshold（现行为，零回归）。
+                # 只在本地档分支里取，云端档根本走不到这里。
+                wp_threshold = local_settings["local_threshold"]
+                if wp_threshold is None:
+                    wp_threshold = local_settings["threshold"]
+                allowed, deny, wp_detail = _local_write_precondition(
                     mem_conn, new_mem, list(decision.candidate_ids or []),
-                    cfg, local_settings["threshold"], embed_cache, candidate_map,
+                    cfg, wp_threshold, embed_cache, candidate_map,
                 )
                 if allowed and batch_writes[batch_of_index[i]] >= local_settings["max_write_per_batch"]:
                     allowed, deny = False, "batch_cap"
@@ -2270,6 +2313,9 @@ def resolve_conflicts(
                             "original_action": action,
                             "candidate_ids": list(decision.candidate_ids or []),
                             "batch_index": batch_of_index[i],
+                            # 2026-11-30：把判定依据（实际阈值 / 候选 / 真实余弦）随事件落
+                            # detail_json，阈值调参可直接按线上分布回算，不再依赖瞬时日志。
+                            "write_precondition": wp_detail,
                         },
                     })
                     reason = (
