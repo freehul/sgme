@@ -108,6 +108,23 @@ def l3_status(cfg: dict) -> tuple[bool, str]:
     return True, ""
 
 
+def evolve_status(cfg: dict) -> tuple[bool, str]:
+    """wiki 自进化（evolve_extraction）是否走本地档 → (启用, 不启用原因)。
+
+    与 ``l1_status`` / ``l3_status`` 同构：第三个出网节点各有独立开关（默认关）。
+    reason 非空且 enabled 为 False 时，表示「配置点名要本地档、但配置不完整」——
+    调用方必须按延后 + 告警处置，**不得**静默回退云端档。
+    """
+    lm = local_model_cfg(cfg)
+    ev = lm.get("evolve") or {}
+    if not isinstance(ev, dict) or not ev.get("enabled"):
+        return False, ""
+    provider, model = _provider_model(lm)
+    if not provider or not model:
+        return False, "refine.local_model.evolve.enabled=true 但 provider/model 未配置"
+    return True, ""
+
+
 def local_prompt_overrides(lm: dict) -> dict[str, str]:
     """本地档的钉版提示词（BucketCtx.overrides 形态）；未配置返回空 dict。"""
     version = str(lm.get("prompt_version") or "").strip()
