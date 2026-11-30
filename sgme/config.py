@@ -721,6 +721,12 @@ DEFAULT_REFINE_CONFIG = {
         # l2_extraction 的 max_attempts（零行为变化）；4B 对部分块连返 [] 时每次
         # 都加提示重问，单块耗时 ×3，本地档可配 1 → 只问一次。仅本地档生效。
         "l1_max_retries": 3,
+        # 空结果/解析失败块「回退云端一次」开关（2026-11-30 A/B 实测驱动）。
+        # 默认 false = 完全保持现行「本地链尾部不追加云端兜底」行为（零回归：
+        # 本地空就空，不产生任何云端调用）。true = 某块本地重试耗尽仍为空 /
+        # 解析失败时，**仅该块**改用云端 refinement 链重跑一次；其它块仍走本地，
+        # 不把整文件改成云端。这是显式的隐私取舍（内容会出本机），默认关。
+        "fallback_on_empty": False,
         "l3": {
             "enabled": False,      # L3 裁决本地档（独立开关，晚于 L1 上线）
             "max_write_per_batch": 3,   # 单批合并上限（治 21% 过度合并）
@@ -1793,6 +1799,12 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
         lr = lm.get("l1_max_retries")
         if isinstance(lr, int) and not isinstance(lr, bool) and 1 <= lr <= 3:
             dst["l1_max_retries"] = lr
+        # 2026-11-30：空结果/解析失败块回退云端开关（默认 false = 零行为变化）。
+        # 只认布尔；字符串 "true" / 数字等一律回落默认 false——回退会让内容出
+        # 本机，非法配置绝不能把隐私口径「猜」成开。
+        fb = lm.get("fallback_on_empty")
+        if isinstance(fb, bool):
+            dst["fallback_on_empty"] = fb
         l3 = lm.get("l3")
         if isinstance(l3, dict):
             if isinstance(l3.get("enabled"), bool):

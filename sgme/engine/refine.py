@@ -502,6 +502,10 @@ def refine_file(
     # 云端钱、不依赖云端健康——云端熔断或成本拉闸时仍要能提炼，否则一次云端故障
     # 就把本地方案一起停掉，隐私目标反被云端状态绑架。
     local_lm: dict | None = None
+    # 回退云端开关（2026-11-30）：回退要用**原始云端链**，必须在下面把 cfg["llm"]
+    # 换成本地单节点之前留底。默认 false → 不读取、不产生任何云端调用（零回归）。
+    cloud_llm_cfg: dict | None = None
+    fallback_on_empty = False
     local_on, local_reason = local_tier.l1_status(cfg)
     if local_reason:
         # 点名要本地档但配置不完整：延后 + 告警，不猜、不计失败、不回退云端
@@ -558,6 +562,11 @@ def refine_file(
 
     if local_on:
         local_lm = local_tier.local_model_cfg(cfg)
+        # 空/解析失败块回退云端（可选开关，默认关）：只有显式 true 才留底云端链；
+        # 其它块仍走本地，回退仅针对失败的那一块（见 l2_extraction._try_cloud_fallback）。
+        fallback_on_empty = local_lm.get("fallback_on_empty") is True
+        if fallback_on_empty:
+            cloud_llm_cfg = cfg.get("llm") or {}
         try:
             cfg = {
                 **cfg,
@@ -747,6 +756,13 @@ def refine_file(
             chunk_ts=chunk_ts,
             # 缺口三：本地档空结果最多问几次（None = 云端档/旧行为，3 次）
             empty_retry_max_attempts=empty_retry_max_attempts,
+            # 2026-11-30：本地档空/解析失败块回退云端一次（默认关）。
+            # 仅本地档 + 开关 true + 云端链存在时才传；否则 None = 零行为变化。
+            fallback_llm_cfg=(
+                cloud_llm_cfg
+                if (local_on and fallback_on_empty and cloud_llm_cfg)
+                else None
+            ),
         )
         result.prompt_versions["l1_extraction"] = prompt_meta
         # 块级失败（2026-11-03）：单块失败被 continue 吞掉，整份仍会标 refined →
