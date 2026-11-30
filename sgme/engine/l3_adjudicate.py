@@ -1546,6 +1546,13 @@ def _update_memory(
     独有细节（端口 / 班级 / 时间 / 条件）随归档永久消失。非空时新行正文用并集。
     **不改共享的 ``new_mem`` 字典**（下游 unit_edges / 场景关联还要用它），
     只对副本替换 content。
+
+    归档范围（2026-11-30 记账口径）：**只归档 ``candidate_id`` 一个**，其余
+    candidate_ids 不归档。原因：update 语义是「一条新记忆替换一条旧记忆」，
+    ``superseded_by`` 也只能指向一个新行；模型在 update 时会把多条相关候选一并
+    列出（真链路实测给了 5 个），但它们并未被替换，一并归档属过度删除。因此
+    调用侧 ``result.archived`` 记账必须只记 ``candidate_id``，与实际
+    ``memory_archive`` 新增行数严格一致。
     """
     store_mem = new_mem
     if merged_content and isinstance(merged_content, str) and merged_content.strip():
@@ -2913,7 +2920,12 @@ def resolve_conflicts(
                 )
                 new_mem["memory_id"] = new_id
                 result.updated.append(new_id)
-                result.archived.extend(decision.candidate_ids)
+                # 记账必须等于**实际归档行数**：`_update_memory` 只归档
+                # candidate_ids[0]（update = 一条新记忆替换一条旧记忆），其余
+                # 候选保持 active、不归档 → 这里只能记第一个。此前 extend
+                # 全量导致真链路 5 个候选报 archived=5、memory_archive 实际
+                # 只增 1 行（2026-11-30 可观测性缺陷，会误导运维判断）。
+                result.archived.append(decision.candidate_ids[0])
             else:
                 # 无候选 → 退化为 store（T-167：仍做全池查重短路）
                 if _exact_dup_check(mem_conn, new_mem.get("content")):
