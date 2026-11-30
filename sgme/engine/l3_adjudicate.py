@@ -26,6 +26,7 @@ import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sgme import config
@@ -58,6 +59,19 @@ DEFAULT_BATCH_BUDGET = 24000
 # 候选池全量召回上限（铁律 #7 不截断）：data 层 LIMIT 参数不接受 NULL，
 # 用最大有符号整数等效「不限」；万级候选池远达不到该值
 _UNLIMITED_RECALL_LIMIT = 2**31 - 1
+#: 候选召回补强（2026-11-30）：向量近邻通道默认参数（配置键
+#: ``l3_adjudicate.candidate_recall.vector_neighbors``，默认关闭 = 零回归）。
+#: 背景（ab3 实测）：旧商业模式条 a2fc9aca 只打 focus 维，新条 cc8b9f57 打
+#: goals/status；两者余弦 0.8777（全池排名第 2），但维度 OR 召回无交集 →
+#: 旧值从未进候选池，模型连「可以 update 它」都看不到。
+#: top_n=5 / min_similarity=0.70：600 条生产 archive 配对标定，0.70 处精确
+#: 95.1% / 召回 84.5%；Top-5 是候选**补强**不是全量，控制 prompt 增量。
+#: 默认值以 config 为唯一口径（engine → config 单向依赖，反向会循环）。
+_VN_DEFAULTS = config.DEFAULT_L3_ADJUDICATE_CONFIG["candidate_recall"]["vector_neighbors"]
+DEFAULT_VECTOR_NEIGHBOR_TOP_N = int(_VN_DEFAULTS["top_n"])
+DEFAULT_VECTOR_NEIGHBOR_MIN_SIMILARITY = float(_VN_DEFAULTS["min_similarity"])
+#: 候选 dict 上的来源标记（仅内存态，不参与 prompt 渲染）。
+VECTOR_NEIGHBOR_CHANNEL = "vector_neighbor"
 
 
 class AdjudicationError(Exception):
@@ -383,6 +397,142 @@ def _memory_tags(mem_conn: sqlite3.Connection, memory_id: str, cache: dict[str, 
     return cache[memory_id]
 
 
+def _memory_ttl_expired(mem: dict) -> bool:
+    """按 D-52 口径判断记忆是否已过 TTL（只用于候选池准入，不改任何存储状态）。
+
+    与 ``memory_dao.list_memories_by_dimension(include_expired=False)`` 的 SQL 同义：
+    ``COALESCE(ttl_renewed_at, updated_at) + ttl_days > now`` 才算未过期。
+    时间戳解析失败按「未过期」处理（宁多召回一条，不因脏数据静默丢候选）。
+    """
+    ttl = mem.get("ttl_days")
+    if ttl is None:
+        return False
+    try:
+        days = float(ttl)
+    except (TypeError, ValueError):
+        return False
+    if days < 0:
+        return False
+    base = mem.get("ttl_renewed_at") or mem.get("updated_at")
+    if not isinstance(base, str) or not base:
+        return False
+    try:
+        dt = datetime.fromisoformat(base.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt).total_seconds() > days * 86400
+
+
+def _resolve_vector_neighbor_cfg(cfg: dict | None) -> dict | None:
+    """解析 ``l3_adjudicate.candidate_recall.vector_neighbors``（未启用返回 None）。
+
+    默认（缺配置 / enabled=false）→ None，候选池行为与改造前逐字节一致。
+    非法 top_n / min_similarity 回落默认值，不静默关闭通道（显式开了就按安全默认跑）。
+    """
+    l3_cfg = (cfg or {}).get("l3_adjudicate") or {}
+    if not isinstance(l3_cfg, dict):
+        return None
+    recall = l3_cfg.get("candidate_recall") or {}
+    if not isinstance(recall, dict):
+        return None
+    vn = recall.get("vector_neighbors") or {}
+    # 只认字面 True：直调方传 "false" 这类真值字符串时不能把通道打开
+    if not isinstance(vn, dict) or vn.get("enabled") is not True:
+        return None
+    top_n = vn.get("top_n")
+    if not isinstance(top_n, int) or isinstance(top_n, bool) or not 1 <= top_n <= 50:
+        top_n = DEFAULT_VECTOR_NEIGHBOR_TOP_N
+    min_sim = vn.get("min_similarity")
+    if (not isinstance(min_sim, (int, float)) or isinstance(min_sim, bool)
+            or not 0.0 <= float(min_sim) <= 1.0):
+        min_sim = DEFAULT_VECTOR_NEIGHBOR_MIN_SIMILARITY
+    return {"top_n": top_n, "min_similarity": float(min_sim)}
+
+
+def _build_vector_neighbor_candidates(
+    mem_conn: sqlite3.Connection,
+    new_mem: dict,
+    cfg: dict,
+    vec_cfg: dict,
+    tags_cache: dict[str, list[str]],
+) -> list[dict]:
+    """向量近邻补强候选：**不要求维度交集**，按余弦 Top-N 召回旧记忆。
+
+    与 ``prescreen`` 的区别：
+    - 本通道是**加法**——只在既有维度 OR 全量召回之上补人，永不替换/截断原候选集；
+    - embed 不可达 / 向量检索异常 → 返回空列表，原候选集原样保留（绝不清空、
+      也不触发 skip_conflict 短路）；
+    - 带 ``_recall_channel=vector_neighbor`` 标记，便于排障与后续差异化策略。
+
+    过滤与主候选池同一口径：status=rejected 排除；TTL 过期排除（D-52）；自身排除。
+    """
+    top_n = int(vec_cfg["top_n"])
+    min_sim = float(vec_cfg["min_similarity"])
+    try:
+        vec = vector_mod.embed((new_mem.get("content", "") or ""), cfg)
+    except Exception as e:  # noqa: BLE001 —— 补强通道 fail-open，不阻塞主链
+        logger.warning("L3 向量近邻召回不可用（embed 异常）→ 保持原候选集: %s", e)
+        return []
+    if vec is None:
+        logger.warning("L3 向量近邻召回不可用（embedding 端点不可达）→ 保持原候选集")
+        return []
+    try:
+        # 多取几条，抵消自身 / 过期 / rejected 过滤造成的损耗
+        rows = vector_mod.vector_search(mem_conn, vec, limit=top_n + 5)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("L3 向量近邻召回不可用（vector_search 异常）→ 保持原候选集: %s", e)
+        return []
+
+    self_id = str(new_mem.get("memory_id") or "")
+    out: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("memory_id") or "")
+        if not mid or mid == self_id:
+            continue
+        score_val = row.get("score")
+        if not isinstance(score_val, (int, float)) or isinstance(score_val, bool):
+            continue
+        score = float(score_val)
+        if score < min_sim:
+            continue
+        mem = memory_dao.get_memory(mem_conn, mid)
+        if not mem or mem.get("status") == "rejected":
+            continue
+        if _memory_ttl_expired(mem):
+            continue
+        tags = mem.get("tags") or []
+        tags_cache[mid] = tags
+        out.append({
+            "memory_id": mid,
+            "content": mem.get("content") or row.get("content") or "",
+            "priority": mem.get("priority") if mem.get("priority") is not None else row.get("priority"),
+            "updated_at": mem.get("updated_at") or row.get("updated_at"),
+            "score": score,
+            "tags": tags,
+            "_recall_channel": VECTOR_NEIGHBOR_CHANNEL,
+        })
+        if len(out) >= top_n:
+            break
+    return out
+
+
+def _merge_candidate_lists(primary: list[dict], secondary: list[dict]) -> list[dict]:
+    """两路候选按 memory_id 去重合并（primary 在前，重复时保留 primary 的来源标记）。"""
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for c in list(primary) + list(secondary):
+        mid = str((c or {}).get("memory_id") or "")
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        merged.append(c)
+    return merged
+
+
 #: 预筛降级哨兵：embed 不可达且 fallback=skip_conflict 时的返回标记。
 #: 调用方（build_candidate_groups）识别后清空该新记忆候选 → resolve_conflicts
 #: 短路直接 store（零 LLM 调用）。区别于 None（回退全量召回，宁贵勿漏）。
@@ -513,11 +663,18 @@ def build_candidate_groups(
     - embed 不可达 / 向量检索异常 → 自动回退全量召回（宁贵勿漏）
     - prescreen 未配置或 enabled=false → 完全现状（全量召回 + 预算 top-k）
 
+    向量近邻补强（2026-11-30，``l3_adjudicate.candidate_recall.vector_neighbors``，
+    默认关 = 零回归）：
+    - 仅在 prescreen 未尝试时挂载（prescreen 自带向量通道，不重复编码）；
+    - 在维度 OR 全量召回之外**追加**余弦 Top-N 候选（不要求维度交集）；
+    - embed / 向量检索不可用 → 补强为空，原候选集原样保留（fail-open，绝不清空）。
+
     per_memory_budget_tokens=None → 用 DEFAULT_CHAR_BUDGET 字符预算折算（兼容直调入口）。
     返回 (groups, any_truncated)。
 
     stats（可选）：调用方传入的 dict，本函数填充 ``prescreen_skipped``（因 embed
-    不可达走 skip_conflict 降级、清空候选的新记忆数）——T-132 预筛降级可观测标记。
+    不可达走 skip_conflict 降级、清空候选的新记忆数）与 ``vector_neighbor_added``
+    （向量近邻补强新增的候选条数）。
     """
     if per_memory_budget_tokens is None:
         per_memory_budget_tokens = int(DEFAULT_CHAR_BUDGET / CHARS_PER_TOKEN)
@@ -525,11 +682,14 @@ def build_candidate_groups(
     groups: list[CandidateGroup] = []
     any_truncated = False
     prescreen_skipped = 0
+    vector_neighbor_added = 0
     for i, new_mem in enumerate(new_memories):
         dims = new_mem.get("dimension_ids", new_mem.get("dimensions", []))
         cands: list[dict] = []
         prescreen_used = False
+        prescreen_attempted = False
         if prescreen and cfg and prescreen.get("enabled", False):
+            prescreen_attempted = True
             pc = _build_prescreened_candidates(mem_conn, new_mem, cfg, prescreen, tags_cache, dims)
             if pc is PRESCREEN_SKIP_CONFLICT:
                 # fallback=skip_conflict：向量链路异常 → 清空候选（无候选 = 短路直接 store，
@@ -553,6 +713,21 @@ def build_candidate_groups(
             cands.sort(key=lambda c: (c.get("priority", 0) or 0), reverse=True)
             for c in cands:
                 c["tags"] = _memory_tags(mem_conn, c["memory_id"], tags_cache)
+        # 候选召回补强（默认关）：prescreen 未尝试时，追加「无维度交集但语义近」的
+        # 向量 Top-N。放在维度候选之前——单组超预算 top-k 截断时先保语义近邻。
+        if not prescreen_attempted and cfg:
+            vn_cfg = _resolve_vector_neighbor_cfg(cfg)
+            if vn_cfg:
+                vec_extra = _build_vector_neighbor_candidates(
+                    mem_conn, new_mem, cfg, vn_cfg, tags_cache,
+                )
+                if vec_extra:
+                    vector_neighbor_added += len(vec_extra)
+                    logger.info(
+                        "L3 向量近邻召回补强: 新记忆#%d +%d 条（top_n=%d, min_similarity=%.2f）",
+                        i, len(vec_extra), vn_cfg["top_n"], vn_cfg["min_similarity"],
+                    )
+                    cands = _merge_candidate_lists(vec_extra, cands)
         truncated = False
         group = CandidateGroup(i, new_mem, cands)
         if cands and estimate_group_tokens(group) > per_memory_budget_tokens:
@@ -566,6 +741,7 @@ def build_candidate_groups(
         groups.append(group)
     if stats is not None:
         stats["prescreen_skipped"] = prescreen_skipped
+        stats["vector_neighbor_added"] = vector_neighbor_added
     return groups, any_truncated
 
 

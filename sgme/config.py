@@ -629,6 +629,27 @@ DEFAULT_L3_ADJUDICATE_CONFIG = {
         "dimension_top_n": 50,
         "fallback": "full_recall",
     },
+    # 候选召回补强（2026-11-30，默认关 = 零回归）：向量近邻通道。
+    # 背景（ab3 实测）：旧商业模式条 a2fc9aca 只打 focus 维，新条 cc8b9f57 打
+    # goals/status；两者余弦 0.8777（全池排名第 2），但维度 OR 召回无交集 →
+    # 旧值从未进候选池，模型连「可以 update 它」都看不到。本通道是**加法**：
+    # 在既有维度 OR 全量召回之外，再按向量余弦 Top-N 补入「无维度交集但语义近」
+    # 的旧记忆；不替换、不截断原候选集。
+    # - 仅在 prescreen 未尝试时生效（prescreen 自带向量通道，避免重复编码）；
+    # - embed 不可达 / 向量检索异常 → 补强为空，原候选集原样保留（fail-open，
+    #   绝不走 skip_conflict 清空）；
+    # - top_n 默认 5；min_similarity 默认 0.70（600 条生产 archive 配对：
+    #   精确 95.1% / 召回 84.5%，见 tmp-report.md 与 D-95 台账）。
+    # ⚠️ 与本地档写前置（refine.local_model.l3.write_preconditions）是两道独立闸：
+    #   本开关只让旧值「进候选池」；本地档 update/merge 仍须过 D-95 的相似度 +
+    #   同维度硬前置，跨维度候选默认会被降级 store（不在此开关内隐式放宽）。
+    "candidate_recall": {
+        "vector_neighbors": {
+            "enabled": False,
+            "top_n": 5,
+            "min_similarity": 0.70,
+        },
+    },
     # T-135 语义边（搭 l1_conflict 顺风车，零新增调用）：关系判定写入 memory_edges
     # source='l1_conflict' 可溯源关闭（delete_edges_by_source）；min_weight 为 LLM confidence
     # 阈值（脏边控制，见 l3_adjudicate.py _write_semantic_edges）
@@ -1626,6 +1647,12 @@ def _merge_l3_adjudicate_config(user_cfg: dict | None) -> dict:
     """
     base = {
         "prescreen": dict(DEFAULT_L3_ADJUDICATE_CONFIG["prescreen"]),
+        # 候选召回补强（2026-11-30）：嵌套 dict 需逐层拷贝，防可变默认共享
+        "candidate_recall": {
+            "vector_neighbors": dict(
+                DEFAULT_L3_ADJUDICATE_CONFIG["candidate_recall"]["vector_neighbors"]
+            ),
+        },
         "semantic_edges": dict(DEFAULT_L3_ADJUDICATE_CONFIG["semantic_edges"]),
         # dict() 浅拷贝防可变默认共享（near_dup 内层暂为标量，与 prescreen 同款）
         "near_dup": dict(DEFAULT_L3_ADJUDICATE_CONFIG["near_dup"]),
@@ -1654,6 +1681,21 @@ def _merge_l3_adjudicate_config(user_cfg: dict | None) -> dict:
         for k in ("enabled", "vector_top_k", "dimension_top_n", "fallback"):
             if k in ps:
                 base["prescreen"][k] = ps[k]
+    cr = user_cfg.get("candidate_recall")
+    if isinstance(cr, dict):
+        vn = cr.get("vector_neighbors")
+        if isinstance(vn, dict):
+            tgt = base["candidate_recall"]["vector_neighbors"]
+            if isinstance(vn.get("enabled"), bool):
+                tgt["enabled"] = vn["enabled"]
+            top_n = vn.get("top_n")
+            if (isinstance(top_n, int) and not isinstance(top_n, bool)
+                    and 1 <= top_n <= 50):
+                tgt["top_n"] = top_n
+            min_sim = vn.get("min_similarity")
+            if (isinstance(min_sim, (int, float)) and not isinstance(min_sim, bool)
+                    and 0.0 <= float(min_sim) <= 1.0):
+                tgt["min_similarity"] = float(min_sim)
     se = user_cfg.get("semantic_edges")
     if isinstance(se, dict):
         for k in ("enabled", "min_weight"):
@@ -2191,7 +2233,7 @@ CONFIG_SECTIONS = {"l2_extraction", "l3_adjudicate", "l3", "scene_aggregate", "r
 # 各段可写字段（防未知键注入；缺省 = 整段白名单）
 SECTION_KEYS: dict[str, set[str]] = {
     "l2_extraction": {"chunk_size", "overlap"},
-    "l3_adjudicate": {"prescreen", "semantic_edges", "near_dup", "candidate_fields", "candidate_dedup"},
+    "l3_adjudicate": {"prescreen", "candidate_recall", "semantic_edges", "near_dup", "candidate_fields", "candidate_dedup"},
     "l3": {"rules"},
     "scene_aggregate": {"enabled", "max_scenes", "warn_thresholds"},
     "refine": {

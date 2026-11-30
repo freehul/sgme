@@ -519,7 +519,62 @@ def test_config_merge_absent_local_threshold_stays_none():
     assert merged["local_model"]["l3"]["write_preconditions"]["local_threshold"] is None
 
 
-# ---------- 11. local_threshold 只在本地档生效：云端档零影响 ----------
+# ---------- 11. 候选召回补强与 D-95 维度硬前置是两道独立闸 ----------
+
+def test_vector_neighbor_in_pool_still_denied_by_dimension_gate(mem_conn, cfg, monkeypatch):
+    """召回开关只解决「旧值看不到」；跨维度 update 仍须过 D-95 同维度硬前置。
+
+    场景复刻 ab3：旧商业模式条只有 focus 维，新调整条是 goals/status 维，余弦 0.8777。
+    开候选召回补强后，旧条必须出现在送给 LLM 的 prompt 里（本测试核心断言）；
+    但本地档写前置仍按 D-95 判 dimension 不满足 → 降级 store（不隐式放宽安全闸）。
+    """
+    _base_cfg(cfg)
+    cfg["l3_adjudicate"]["candidate_recall"] = {
+        "vector_neighbors": {"enabled": True, "top_n": 5, "min_similarity": 0.70},
+    }
+    _enable_local(cfg, threshold=0.70)
+    old_content = "三方共赢商业模式基线：患者端会员费29.9元/月"
+    new_content = "三方共赢分成方案调整：患者每月会员费19.9元"
+    old = _seed(mem_conn, old_content, dims=["focus"])
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[old_content] = [1.0, 0.0]  # 余弦 1.0，仅维度不同
+
+    captured: dict = {}
+
+    def fake_call(llm_cfg, prompt, chain_name="refinement", client=None):
+        captured["prompt"] = prompt
+        return json.dumps([
+            {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+             "reason": "模型判更新"},
+        ]), "fake-provider", {"prompt_tokens": 10}
+
+    monkeypatch.setattr(l3_adjudicate.llm_chain, "call_with_fallback", fake_call)
+
+    def fake_search(conn, vec, limit=10, **kwargs):
+        if limit == 1:  # near_dup 落库守卫 → 无命中
+            return []
+        return [{"memory_id": old, "content": old_content, "priority": 60,
+                 "updated_at": "2026-01-01T00:00:00Z", "score": 0.8777}]
+
+    monkeypatch.setattr(vector_mod, "vector_search", fake_search)
+
+    result = l3_adjudicate.resolve_conflicts(
+        [_new(new_content, dims=["goals", "status"])], mem_conn, cfg,
+    )
+
+    # ① 召回已生效：旧值进池并真实出现在 LLM prompt 里
+    assert "candidate" in captured["prompt"]
+    assert old in captured["prompt"] and old_content in captured["prompt"]
+    # ② D-95 同维度硬前置仍拒绝跨维度 update → 降级 store（安全闸未被隐式放宽）
+    assert result.updated == [] and result.archived == []
+    assert len(result.stored) == 1
+    assert result.precondition_denials == {"dimension": 1}
+    assert "local_precondition:dimension" in result.decisions[0]["reason"]
+    assert _archive_count(mem_conn) == 0
+    assert memory_dao.get_memory(mem_conn, old) is not None
+
+
+# ---------- 12. local_threshold 只在本地档生效：云端档零影响 ----------
 
 def test_local_threshold_ignored_when_local_tier_disabled(mem_conn, cfg, monkeypatch):
     """配了 local_threshold=0.30 但本地档未启用 → 云端路径不受任何前置约束。"""
