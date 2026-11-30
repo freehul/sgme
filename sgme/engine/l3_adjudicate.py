@@ -1777,6 +1777,10 @@ def _local_l3_settings(cfg: dict) -> dict:
     ``local_threshold``（2026-11-30，D-95 补丁）：本地档专用相似度阈值，
     ``None`` = 未配 / 非法 → 调用方回落 ``threshold``（现行为，零回归）；
     仅 ``config.LOCAL_L3_THRESHOLD_MIN..MAX`` 内的数值透出。
+
+    ``dimension_escape_similarity``（2026-11-30）：维度逃生门，``None`` =
+    未配 / 非法 → 严格保持「维度必须交集」（零行为变化）；仅
+    ``config.LOCAL_L3_DIMENSION_ESCAPE_MIN..MAX`` 内的数值透出。
     """
     lm = local_tier.local_model_cfg(cfg)
     raw_l3 = lm.get("l3")
@@ -1801,6 +1805,22 @@ def _local_l3_settings(cfg: dict) -> dict:
             float(threshold),
         )
         local_threshold = None
+    # 维度逃生门：同上不猜——非法值一律不启用（维度必须交集）。
+    raw_escape = wp.get("dimension_escape_similarity")
+    if raw_escape is None:
+        dimension_escape: float | None = None
+    elif (isinstance(raw_escape, (int, float)) and not isinstance(raw_escape, bool)
+            and config.LOCAL_L3_DIMENSION_ESCAPE_MIN <= float(raw_escape)
+            <= config.LOCAL_L3_DIMENSION_ESCAPE_MAX):
+        dimension_escape = float(raw_escape)
+    else:
+        logger.warning(
+            "L3 本地档 dimension_escape_similarity=%r 非法（需 %.2f–%.2f 数值）"
+            "→ 不启用逃生门（维度必须交集）",
+            raw_escape, config.LOCAL_L3_DIMENSION_ESCAPE_MIN,
+            config.LOCAL_L3_DIMENSION_ESCAPE_MAX,
+        )
+        dimension_escape = None
     cap = l3.get("max_write_per_batch")
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         cap = DEFAULT_LOCAL_L3_MAX_WRITES
@@ -1809,6 +1829,7 @@ def _local_l3_settings(cfg: dict) -> dict:
         "preconditions_enabled": bool(wp.get("enabled", True)),
         "threshold": float(threshold),
         "local_threshold": local_threshold,
+        "dimension_escape_similarity": dimension_escape,
         "max_write_per_batch": cap,
     }
 
@@ -1839,14 +1860,22 @@ def _local_write_precondition(
     threshold: float,
     embed_cache: dict[str, list[float] | None],
     candidate_map: dict[str, dict],
+    dimension_escape_similarity: float | None = None,
 ) -> tuple[bool, str, dict]:
     """本地档 update/merge 写动作硬前置：**相似度 ≥ 阈值 + 同维度**（条数上限在调用侧累计）。
 
-    判据（两条必须同时满足，且**每个**候选都要满足——merge 会把多个候选合并成一条，
-    只要有一条候选和这条新记忆不像，合并文本就失真；宁可降级 store 留重复）：
+    判据（且**每个**候选都要满足——merge 会把多个候选合并成一条，只要有一条候选
+    和这条新记忆不像，合并文本就失真；宁可降级 store 留重复）：
     1. ``cosine_similarity(embed(new), embed(cand)) >= threshold``；embed 返回 None →
        不满足（相似度未知时不做不可逆归档）；
     2. ``new_mem.dimension_ids ∩ cand.dimension_ids`` 非空；候选取不到维度 → 不满足。
+
+    维度逃生门（2026-11-30，``dimension_escape_similarity``）：
+    - ``None``（默认）= 未配 / 非法 → 严格保持第 2 条，且维持原判定顺序（维度不交集
+      时**不额外 embed 候选**），零行为变化；
+    - 0.50–0.99 数值 = 候选维度不交集但 ``sim >= 该值`` → 放行该候选（逃生），
+      **相似度仍必须 ≥ threshold**（两个门槛同时满足才放行：相似度阈值 + 逃生门，
+      或相似度阈值 + 维度交集）。逃生依据写 ``detail["dimension_escape"]`` 供观测。
 
     候选正文/维度优先用候选池 dict（裁决时已带 tags），缺失或为空再按 candidate_id
     从 memory 表取（``memory_dao.get_memory``，不裸写 SQL）。
@@ -1857,11 +1886,28 @@ def _local_write_precondition(
     Returns:
         ``(allowed, deny_reason, detail)``；deny_reason ∈
         ``no_candidate`` / ``embed_unavailable`` / ``similarity`` / ``dimension``。
-        ``detail`` 携带判定依据（实际阈值、候选 id、真实余弦），由调用方并入
+        ``detail`` 携带判定依据（实际阈值、候选 id、真实余弦、逃生门），由调用方并入
         ``local_tier_events.detail_json``——0.70 是离线标定的，线上必须能按实际
         分布回算（此前只有一个 logger.info，重启即丢）。
     """
     detail: dict = {"threshold": round(float(threshold), 3)}
+    # 兜底校验（本函数允许被脚本/评测直调）：非法 → 等同未配，维度必须交集。
+    escape: float | None = dimension_escape_similarity
+    if escape is not None and (
+        not isinstance(escape, (int, float)) or isinstance(escape, bool)
+        or not config.LOCAL_L3_DIMENSION_ESCAPE_MIN <= float(escape)
+        <= config.LOCAL_L3_DIMENSION_ESCAPE_MAX
+    ):
+        logger.warning(
+            "L3 本地档写前置 dimension_escape_similarity=%r 非法（需 %.2f–%.2f）"
+            "→ 不启用逃生门",
+            escape, config.LOCAL_L3_DIMENSION_ESCAPE_MIN,
+            config.LOCAL_L3_DIMENSION_ESCAPE_MAX,
+        )
+        escape = None
+    elif escape is not None:
+        escape = float(escape)
+        detail["dimension_escape_threshold"] = round(escape, 3)
     if not candidate_ids:
         return False, "no_candidate", detail
     new_dims = set(_dimension_ids_of(new_mem))
@@ -1871,6 +1917,7 @@ def _local_write_precondition(
 
     deny = ""
     min_sim: float | None = None
+    escapes: list[dict] = []
     for cid in candidate_ids:
         cand = candidate_map.get(cid) or {}
         if not cand.get("content") or not _dimension_ids_of(cand):
@@ -1882,7 +1929,9 @@ def _local_write_precondition(
             detail["candidate_id"] = cid
             break
         cand_dims = set(_dimension_ids_of(cand))
-        if not cand_dims or not (new_dims & cand_dims):
+        dims_ok = bool(cand_dims) and bool(new_dims & cand_dims)
+        if not dims_ok and escape is None:
+            # 逃生门未配：保持原判定顺序（维度先于向量），候选不额外 embed。
             deny = "dimension"
             detail["candidate_id"] = cid
             break
@@ -1902,12 +1951,34 @@ def _local_write_precondition(
             detail["candidate_id"] = cid
             detail["similarity"] = None if sim is None else round(float(sim), 4)
             break
+        if not dims_ok:
+            # 逃生门已配（否则上面已 break）：相似度过槛后按逃生门放行或按维度拒绝。
+            escape_th = 2.0 if escape is None else escape  # None 不可达；2.0 = 恒拒
+            if float(sim) >= escape_th:
+                escapes.append({
+                    "candidate_id": cid,
+                    "similarity": round(float(sim), 4),
+                })
+                logger.info(
+                    "L3 本地档维度逃生门放行: cand=%s sim=%.3f >= %.2f（维度不交集）",
+                    cid, float(sim), escape_th,
+                )
+            else:
+                deny = "dimension"
+                detail["candidate_id"] = cid
+                detail["similarity"] = round(float(sim), 4)
+                break
         if min_sim is None or float(sim) < min_sim:
             min_sim = float(sim)
     if deny:
         return False, deny, detail
     if min_sim is not None:
         detail["min_similarity"] = round(min_sim, 4)
+    if escapes and escape is not None:
+        detail["dimension_escape"] = {
+            "threshold": round(float(escape), 3),
+            "candidates": escapes,
+        }
     return True, "", detail
 
 
@@ -2285,6 +2356,9 @@ def resolve_conflicts(
         action = decision.action
         reason = decision.reason
         soft_skip = False
+        #: 逃生门依据（仅本地档 + 配了 dimension_escape_similarity 且实际放行时非空），
+        #: 供 local_decision 事件 detail 留痕；其余路径恒 None。
+        escape_detail: dict | None = None
         if local_l3_on and i in batch_of_index:
             result.local_decisions += 1
             # B. 写动作硬前置：本地档的 update/merge 必须过「相似度 + 同维度 + 单批上限」，
@@ -2300,11 +2374,25 @@ def resolve_conflicts(
                 allowed, deny, wp_detail = _local_write_precondition(
                     mem_conn, new_mem, list(decision.candidate_ids or []),
                     cfg, wp_threshold, embed_cache, candidate_map,
+                    dimension_escape_similarity=local_settings["dimension_escape_similarity"],
                 )
                 if allowed and batch_writes[batch_of_index[i]] >= local_settings["max_write_per_batch"]:
                     allowed, deny = False, "batch_cap"
                 if allowed:
                     batch_writes[batch_of_index[i]] += 1
+                    # 2026-11-30：维度逃生门放行留痕（决策理由 + 事件 detail）——本项
+                    # 是「维度不交集仍放行」的唯一路径，必须可观测、可按线上分布回算。
+                    escaped = wp_detail.get("dimension_escape")
+                    if isinstance(escaped, dict) and escaped:
+                        escape_detail = escaped
+                        reason = (
+                            f"{reason} | local_precondition:dimension_escape" if reason
+                            else "local_precondition:dimension_escape"
+                        )
+                        logger.info(
+                            "L3 本地档维度逃生门放行: new_memory#%d action=%s escaped=%s",
+                            i, action, escaped.get("candidates"),
+                        )
                 else:
                     result.precondition_downgraded += 1
                     # 缺口二（2026-11-30）：按拒绝原因分桶——no_candidate（模型给
@@ -2359,17 +2447,21 @@ def resolve_conflicts(
                 logger.info("L3 本地档软跳过: new_memory#%d → needs_review=1 落库（不丢弃）", i)
             # 2026-11-30：本地档逐条裁决留痕（落库版）——与 decisions 同口径，
             # memory_id 由 _flush_local_guard_events 统一补（此时尚未落库）。
+            _local_decision_detail = {
+                "action": action,
+                "candidate_ids": list(decision.candidate_ids or []),
+                "batch_index": batch_of_index[i],
+            }
+            if escape_detail is not None:
+                # 维度逃生门放行依据（阈值 + 每个逃逸候选的真实余弦）
+                _local_decision_detail["dimension_escape"] = escape_detail
             local_events.append({
                 "kind": "local_decision",
                 "index": i,
                 # 关联该批 refine_runs.run_id（拿不到 → NULL，不阻塞）
                 "run_id": batch_run_ids.get(batch_of_index[i]),
                 "reason": decision.reason or "",
-                "detail": {
-                    "action": action,
-                    "candidate_ids": list(decision.candidate_ids or []),
-                    "batch_index": batch_of_index[i],
-                },
+                "detail": _local_decision_detail,
             })
         # ST-58/T-296：逐条决策留痕（G3-c「L1.5 决策一致率」门禁的必要使能——
         # 此前只有批次级 action_counts 聚合，无法逐条比对 A/B 两臂的裁决差异）。
