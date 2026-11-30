@@ -17,8 +17,8 @@
 # ============================================================================
 set -euo pipefail
 
-IMAGE_TAG="sgme:2.5.1-nas-test"
-TARBALL="sgme-2.5.1-nas-test.tar"
+IMAGE_TAG="sgme:2.5.2-nas-test"
+TARBALL="sgme-2.5.2-nas-test.tar"
 COMPOSE="docker compose"
 
 log()  { echo -e "\033[1;32m[SGME]\033[0m $*"; }
