@@ -79,6 +79,7 @@ def _set_local(
     enabled: bool = True,
     fallback: bool | None = None,
     max_retries: int | None = None,
+    fallback_max_attempts: int | None = None,
 ) -> dict:
     """显式给全本地档字段；fallback=None → 不写该键（走默认 false）。"""
     lm = {
@@ -94,6 +95,8 @@ def _set_local(
         lm["fallback_on_empty"] = fallback
     if max_retries is not None:
         lm["l1_max_retries"] = max_retries
+    if fallback_max_attempts is not None:
+        lm["fallback_max_attempts"] = fallback_max_attempts
     cfg["refine"]["local_model"] = lm
     # 测试内不等待块级退避
     cfg["refine"]["chunk_retry_times"] = 0
@@ -150,14 +153,16 @@ def _memory_body(content: str, dim_id: str) -> str:
 
 
 def _patch_llm(monkeypatch, dim_id: str, *, local_empty_markers: set[str] | None = None,
-               local_invalid: bool = False):
+               local_invalid: bool = False, cloud_responses: list[str] | None = None):
     """假 LLM：按链头 provider 区分本地/云端，记录每次调用。
 
     - 本地：prompt 命中 ``local_empty_markers`` → "[]"；``local_invalid`` → 非法 JSON；
       否则返回一条可落库记忆。
-    - 云端：一律返回一条「云端补回」记忆。
+    - 云端：按 ``cloud_responses`` 顺序返回（"" = 空响应；"[]" = 空数组；
+      其它字符串原样返回）；列表耗尽后一律返回一条「云端补回」记忆。
     """
     empty_markers = local_empty_markers or set()
+    cloud_script = list(cloud_responses or [])
     calls: list[dict] = []
 
     def fake_call(llm_cfg, prompt, chain_name="refinement", client=None):
@@ -169,6 +174,8 @@ def _patch_llm(monkeypatch, dim_id: str, *, local_empty_markers: set[str] | None
             if any(marker in prompt for marker in empty_markers):
                 return "[]", LOCAL_PROVIDER, {"prompt_tokens": 1}
             return _memory_body("本地提取：块的偏好事实", dim_id), LOCAL_PROVIDER, {"prompt_tokens": 1}
+        if cloud_script:
+            return cloud_script.pop(0), CLOUD_PROVIDER, {"prompt_tokens": 1}
         return _memory_body("云端补回：关键个人事实", dim_id), CLOUD_PROVIDER, {"prompt_tokens": 1}
 
     monkeypatch.setattr(l2_extraction.llm_chain, "call_with_fallback", fake_call)
@@ -361,3 +368,98 @@ def test_fallback_respects_l1_max_retries_budget(
     assert len(cloud_calls) == 1, "回退一次，不得无限重试"
     detail = json.loads(_fallback_events(mem_conn)[0]["detail_json"])
     assert detail["attempts"] == 1
+
+
+# ---------- 6. 回退有界重试：refine.local_model.fallback_max_attempts ----------
+
+def test_default_fallback_max_attempts_is_three():
+    merged = sgme_config._merge_refine_config(None)
+    assert merged["local_model"]["fallback_max_attempts"] == 3
+    assert sgme_config.DEFAULT_REFINE_CONFIG["local_model"]["fallback_max_attempts"] == 3
+
+
+@pytest.mark.parametrize("val", [1, 2, 3])
+def test_merge_accepts_fallback_max_attempts_in_range(val):
+    merged = sgme_config._merge_refine_config(
+        {"local_model": {"fallback_max_attempts": val}}
+    )
+    assert merged["local_model"]["fallback_max_attempts"] == val
+
+
+@pytest.mark.parametrize("bad", [0, 4, -1, "3", 2.5, True, None, [], {}])
+def test_merge_rejects_invalid_fallback_max_attempts(bad):
+    merged = sgme_config._merge_refine_config(
+        {"local_model": {"fallback_max_attempts": bad}}
+    )
+    assert merged["local_model"]["fallback_max_attempts"] == 3
+
+
+def test_fallback_default_retries_cloud_until_success(
+    raw_dir, mem_conn, session_conn, cfg, monkeypatch,
+):
+    """默认 3：云端首次空响应（content 为空）、第二次成功 → 取第二次，事不丢。"""
+    cfg = _set_local(cfg, fallback=True)
+    fid = _setup_file(raw_dir, session_conn, "f-fb-retry-success")
+    dim_id = cfg["dimensions"][0]["id"]
+    calls = _patch_llm(
+        monkeypatch, dim_id,
+        local_empty_markers={"用户说"},
+        # 第 1 次云端空响应（实测故障形态：agnes content 为空），第 2 次成功
+        cloud_responses=["", _memory_body("云端第二次补回：关键个人事实", dim_id)],
+    )
+
+    res = refine_mod.refine_file(fid, mem_conn, session_conn, cfg)
+
+    assert res.status == "refined"
+    assert res.failed_chunks == 0
+    assert len(res.memories) == 1, "第二次云端尝试成功 → 记忆不得丢"
+    assert "云端第二次补回" in res.memories[0]["content"]
+    cloud_calls = [c for c in calls if c["provider"] != LOCAL_PROVIDER]
+    assert len(cloud_calls) == 1 + 1, "默认 3 次预算：首次空响应后重试一次即成功"
+    assert len(_fallback_events(mem_conn)) == 1, "回退事件一次调用只记 1 条"
+
+
+def test_fallback_max_attempts_one_calls_cloud_exactly_once(
+    raw_dir, mem_conn, session_conn, cfg, monkeypatch,
+):
+    """配 1 → 云端只调 1 次；空响应直接放弃，保持本地空结果。"""
+    cfg = _set_local(cfg, fallback=True, fallback_max_attempts=1)
+    fid = _setup_file(raw_dir, session_conn, "f-fb-retry-one")
+    dim_id = cfg["dimensions"][0]["id"]
+    calls = _patch_llm(
+        monkeypatch, dim_id,
+        local_empty_markers={"用户说"},
+        # 第二次本可成功，但预算 1 → 不允许再调
+        cloud_responses=["", _memory_body("云端第二次补回", dim_id)],
+    )
+
+    res = refine_mod.refine_file(fid, mem_conn, session_conn, cfg)
+
+    assert res.status == "refined"
+    assert res.failed_chunks == 0
+    assert res.memories == []
+    cloud_calls = [c for c in calls if c["provider"] != LOCAL_PROVIDER]
+    assert len(cloud_calls) == 1, "fallback_max_attempts=1 → 只调一次云端"
+    assert len(_fallback_events(mem_conn)) == 1
+
+
+def test_fallback_all_cloud_attempts_empty_keeps_local_result(
+    raw_dir, mem_conn, session_conn, cfg, monkeypatch,
+):
+    """云端连续空 → 试满 3 次后保持本地空结果、不抛错、事件仍只 1 条。"""
+    cfg = _set_local(cfg, fallback=True)  # 默认 3
+    fid = _setup_file(raw_dir, session_conn, "f-fb-retry-exhausted")
+    calls = _patch_llm(
+        monkeypatch, cfg["dimensions"][0]["id"],
+        local_empty_markers={"用户说"},
+        cloud_responses=["", "", ""],
+    )
+
+    res = refine_mod.refine_file(fid, mem_conn, session_conn, cfg)
+
+    assert res.status == "refined", "云端耗尽不得把文件判错"
+    assert res.failed_chunks == 0
+    assert res.memories == [], "保持本地空结果（与开关关闭同口径）"
+    cloud_calls = [c for c in calls if c["provider"] != LOCAL_PROVIDER]
+    assert len(cloud_calls) == 3, "默认预算 3 次，试满即止"
+    assert len(_fallback_events(mem_conn)) == 1, "重试不重复记事件"

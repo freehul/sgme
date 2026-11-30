@@ -48,6 +48,24 @@ def _local_empty_retry_attempts(lm: dict | None) -> int:
     return DEFAULT_LOCAL_L1_MAX_RETRIES
 
 
+#: 本地档空块回退云端默认最多试几次（2026-11-30）。
+#: 生产实锤：回退只给一次机会，agnes 一次空响应就整块判死；而云端链自身有
+#: 3 次重试预算。有效范围 1..3，缺省 / 非法 / 越界 → 3（零行为变化）。
+DEFAULT_FALLBACK_MAX_ATTEMPTS = 3
+
+
+def _local_fallback_max_attempts(lm: dict | None) -> int:
+    """读 ``refine.local_model.fallback_max_attempts``：空块回退云端最多试几次。
+
+    有效范围 1..3（与云端链重试预算同量级）；缺省 / 非法 / 越界 → 3。
+    仅 ``fallback_on_empty=true`` 时生效；开关关闭时不产生任何云端调用。
+    """
+    val = (lm or {}).get("fallback_max_attempts")
+    if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 3:
+        return val
+    return DEFAULT_FALLBACK_MAX_ATTEMPTS
+
+
 def _record_local_l1_event(
     mem_conn: sqlite3.Connection,
     file_id: str,
@@ -740,6 +758,11 @@ def refine_file(
         _local_empty_retry_attempts(local_tier.local_model_cfg(cfg))
         if local_on else None
     )
+    # 2026-11-30：空块回退云端的有界重试预算（默认 3）；开关关闭时不产生调用。
+    fallback_max_attempts = (
+        _local_fallback_max_attempts(local_tier.local_model_cfg(cfg))
+        if local_on else DEFAULT_FALLBACK_MAX_ATTEMPTS
+    )
     try:
         raw_memories, provider, prompt_meta = l2_extraction.extract_memories(
             conversations, dimensions, cfg["llm"], client=client,
@@ -756,13 +779,15 @@ def refine_file(
             chunk_ts=chunk_ts,
             # 缺口三：本地档空结果最多问几次（None = 云端档/旧行为，3 次）
             empty_retry_max_attempts=empty_retry_max_attempts,
-            # 2026-11-30：本地档空/解析失败块回退云端一次（默认关）。
-            # 仅本地档 + 开关 true + 云端链存在时才传；否则 None = 零行为变化。
+            # 2026-11-30：本地档空/解析失败块回退云端（默认关，最多
+            # fallback_max_attempts 次）。仅本地档 + 开关 true + 云端链存在时才传；
+            # 否则 None = 零行为变化。
             fallback_llm_cfg=(
                 cloud_llm_cfg
                 if (local_on and fallback_on_empty and cloud_llm_cfg)
                 else None
             ),
+            fallback_max_attempts=fallback_max_attempts,
         )
         result.prompt_versions["l1_extraction"] = prompt_meta
         # 块级失败（2026-11-03）：单块失败被 continue 吞掉，整份仍会标 refined →
