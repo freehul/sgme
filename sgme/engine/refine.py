@@ -30,6 +30,23 @@ logger = logging.getLogger("sgme.engine.refine")
 DROP_BATCH_ALERT_INTERVAL_S = 3600.0
 _drop_batch_alert_last_at: float = 0.0
 
+#: 本地档单块「空结果」默认最多问几次（缺口三，2026-11-30）。
+#: = l2_extraction 现行 max_attempts（3）→ 不配置时行为与改造前完全一致。
+DEFAULT_LOCAL_L1_MAX_RETRIES = 3
+
+
+def _local_empty_retry_attempts(lm: dict | None) -> int:
+    """读 ``refine.local_model.l1_max_retries``：本地档空结果最多问几次。
+
+    真链路实测（验收 §四.2）：4B 对部分块连返 ``[]``，现网每轮都加提示重问，
+    单块耗时 ×3。有效范围 1..3（与 l2_extraction 的解析重试循环上限一致）；
+    缺省 / 非法 / 越界 → 3（零行为变化）。
+    """
+    val = (lm or {}).get("l1_max_retries")
+    if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 3:
+        return val
+    return DEFAULT_LOCAL_L1_MAX_RETRIES
+
 
 def _publish_drop_batch_alert(mem_conn: sqlite3.Connection, file_id: str, error: str) -> None:
     """drop_batch（LLM 全链失败、整块内容被丢弃）发布 anomaly_warn（R1）。
@@ -669,6 +686,11 @@ def refine_file(
         local_tier.local_prompt_overrides(local_lm) if local_lm is not None else {}
     )
     bucket_ctx = BucketCtx(bucket_key=file_id, overrides=prompt_overrides)
+    # 缺口三（2026-11-30）：本地档空结果最多问几次；云端档传 None（不动）。
+    empty_retry_max_attempts = (
+        _local_empty_retry_attempts(local_tier.local_model_cfg(cfg))
+        if local_on else None
+    )
     try:
         raw_memories, provider, prompt_meta = l2_extraction.extract_memories(
             conversations, dimensions, cfg["llm"], client=client,
@@ -683,6 +705,8 @@ def refine_file(
             cache_enabled=bool((cfg.get("refine") or {}).get("chunk_cache_enabled", True)),
             cache_store_empty=bool((cfg.get("refine") or {}).get("chunk_cache_store_empty", False)),
             chunk_ts=chunk_ts,
+            # 缺口三：本地档空结果最多问几次（None = 云端档/旧行为，3 次）
+            empty_retry_max_attempts=empty_retry_max_attempts,
         )
         result.prompt_versions["l1_extraction"] = prompt_meta
         # 块级失败（2026-11-03）：单块失败被 continue 吞掉，整份仍会标 refined →
