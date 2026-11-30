@@ -674,12 +674,65 @@ def _human_text(text: str) -> str:
     return "\n".join(out)
 
 
+#: 会话段头（三种形态都要认）：
+#:   ① L0 原件 `# <ts> <role>`
+#:   ② 提炼侧 `[msg#N] <ts> <role>:`
+#:   ③ 纯文本 `user:` / `user：`（历史测试与手工副本）
+_USER_HEAD_RE = re.compile(
+    r"^(?:# \S+ (?P<r1>user|assistant|tool)\s*$"
+    r"|\[msg#\d+\] \S+ (?P<r2>user|assistant|tool):"
+    r"|(?P<r3>user|assistant|tool)\s*[:：])(?P<rest>.*)$"
+)
+
+
+def _user_text(text: str) -> str:
+    """只取 **user 消息**正文（判会话语言用）。
+
+    2026-11-30 实测事故：S3 纯中文会话被 `_is_english_session` 判成英文，日志连报
+    3 次「语言漂移」。根因是旧实现把 assistant 回复里的英文代码/路径/JSON 一起算
+    占比——助手常用英文写工具说明，它不是「这场会话在用什么语言说话」的证据。
+    用 user 消息主体语言判定：中文占比高即判中文。
+    代码块先剥：用户粘贴的英文代码不能改判会话语言。
+    """
+    text = re.sub(r"```[\s\S]*?```", "", text or "")
+    out: list[str] = []
+    current: str | None = None
+    for line in text.splitlines():
+        m = _USER_HEAD_RE.match(line.strip())
+        if m:
+            current = m.group("r1") or m.group("r2") or m.group("r3")
+            rest = (m.group("rest") or "").strip()
+            if current == "user" and rest:
+                out.append(rest)
+            continue
+        if current == "user":
+            out.append(line)
+    return "\n".join(out)
+
+
+def _session_lang_text(text: str) -> str:
+    """判语言用的正文：优先 user 消息；解析不到段头时退回人话全文（兼容旧调用）。"""
+    user = _user_text(text)
+    return user if user.strip() else _human_text(text)
+
+
 def _is_english_session(text: str) -> bool:
-    """会话是否「英文为主」——只看人话，不看工具输出（见 `_human_text`）。"""
-    human = _human_text(text)
-    latin = sum(1 for ch in human if ch.isascii() and ch.isalpha())
+    """会话是否「英文为主」——按 **user 消息主体语言** 判定（2026-11-30 修正）。
+
+    判据：
+    - 汉字数 ≥ 英文词数（且确有汉字）→ 中文主体，直接判 False——中文会话里夹
+      FastAPI/SQLite 这类英文术语不等于英文会话；
+    - 否则要求拉丁字母 ≥ 100 且 ≥ 汉字数×2 → 英文；短文本不下结论。
+    """
+    human = _session_lang_text(text)
+    if not human.strip():
+        return False
     cjk = sum(1 for ch in human if "\u4e00" <= ch <= "\u9fff")
-    return latin >= 200 and latin >= cjk * 2
+    latin_words = len(re.findall(r"[A-Za-z]+", human))
+    if cjk and cjk >= latin_words:
+        return False
+    latin = sum(1 for ch in human if ch.isascii() and ch.isalpha())
+    return latin >= 100 and latin >= cjk * 2
 
 
 def _drop_lang_drift_items(
@@ -926,6 +979,7 @@ def _extract_chunk_with_retry(
     chunk_index: int = 0,
     chunk_time: str | None = None,
     empty_retry_max_attempts: int | None = None,
+    fallback_llm_cfg: dict | None = None,
 ):
     """单块提炼 + 退避重试（2026-11-03）。
 
@@ -937,12 +991,18 @@ def _extract_chunk_with_retry(
 
     ``empty_retry_max_attempts``：透传到单块循环的「空结果」重试上限（缺口三：
     本地档可配 1 只问一次；None = 现行 3 次）。
+
+    ``fallback_llm_cfg``（2026-11-30 可选开关）：本地档某块重试耗尽仍为空 /
+    解析失败时，用云端 refinement 链**只重跑该块一次**。None（默认）= 现行
+    「本地链尾部不追加云端兜底」行为，零行为变化、零云端调用。
     """
     times = max(0, int(retry_times))
     last_err: RefineError | None = None
+    # 回退事件里的 attempts：本块本地实际 LLM 调用轮数（跨外层块级重试累计）
+    attempt_log: list[int] = []
     for attempt in range(times + 1):
         try:
-            return _extract_memories_chunk(
+            result = _extract_memories_chunk(
                 chunk, dimensions, llm_cfg, client=client,
                 bucket_ctx=bucket_ctx, mem_conn=mem_conn,
                 sunk_refs_text=sunk_refs_text,
@@ -951,6 +1011,7 @@ def _extract_chunk_with_retry(
                 chunk_index=chunk_index,
                 chunk_time=chunk_time,  # 2.1 §7.4 块级时间锚：v027+ 模板含 {{chunk_time}}，漏传即整块渲染失败（2026-11-25 生产实锤修复）
                 empty_retry_max_attempts=empty_retry_max_attempts,
+                attempt_log=attempt_log,
             )
         except RefineError as e:
             last_err = e
@@ -959,6 +1020,34 @@ def _extract_chunk_with_retry(
                 logger.warning("%s 第 %d 次失败，%.1fs 后重试: %s",
                                label, attempt + 1, wait_s, e)
                 time.sleep(wait_s)
+            continue
+        # 空结果：本地已按 empty_retry_max_attempts 重试耗尽 → 仅该块回退云端一次
+        if not result[0] and fallback_llm_cfg is not None:
+            fb = _try_cloud_fallback(
+                chunk, dimensions, fallback_llm_cfg, local_llm_cfg=llm_cfg,
+                client=client, bucket_ctx=bucket_ctx, mem_conn=mem_conn,
+                sunk_refs_text=sunk_refs_text,
+                cache_enabled=cache_enabled, cache_store_empty=cache_store_empty,
+                chunk_index=chunk_index, chunk_time=chunk_time,
+                attempts=len(attempt_log),
+            )
+            if fb is not None:
+                return fb
+            # 云端也空/失败：保持本地空结果（与开关关闭时同口径，不额外抛错）
+        return result
+    # 本地重试耗尽（解析失败 / 提供商空响应等）→ 回退云端一次；
+    # 本地模型不可达（LLMUnavailable）不回退：静默出网违反隐私承诺，维持延后语义。
+    if fallback_llm_cfg is not None and not _is_llm_unavailable(last_err):
+        fb = _try_cloud_fallback(
+            chunk, dimensions, fallback_llm_cfg, local_llm_cfg=llm_cfg,
+            client=client, bucket_ctx=bucket_ctx, mem_conn=mem_conn,
+            sunk_refs_text=sunk_refs_text,
+            cache_enabled=cache_enabled, cache_store_empty=cache_store_empty,
+            chunk_index=chunk_index, chunk_time=chunk_time,
+            attempts=len(attempt_log),
+        )
+        if fb is not None:
+            return fb
     raise last_err  # type: ignore[misc]
 
 
@@ -990,6 +1079,7 @@ def extract_memories(
     cache_store_empty: bool = False,
     chunk_ts: list[str | None] | None = None,
     empty_retry_max_attempts: int | None = None,
+    fallback_llm_cfg: dict | None = None,
 ) -> tuple[list[dict], str, dict]:
     """完整 L1 提取：render → call_with_fallback → parse。
 
@@ -1000,6 +1090,8 @@ def extract_memories(
       仍空则按空块正常返回（2026-09-11：本地模型 12.6% 的块静默空产出，曾致答案块丢失）
     - 再失败 → RefineError
     - bucket_ctx：A/B 分流上下文（提炼链路传 file_id）；mem_conn 提供时逐块记录 refine_run
+    - fallback_llm_cfg：本地档可选开关（2026-11-30）——某块空/解析失败时仅该块
+      回退云端 refinement 链一次；None = 现行行为（零云端调用）
     - 返回 (记忆列表, provider_name, prompt_meta)
       prompt_meta = {"stage": "l1_extraction", "version": ..., "variant": ...}；
       分块混合版本时 version="chunked" 并附 chunks 明细；
@@ -1034,6 +1126,7 @@ def extract_memories(
             chunk_index=0,
             chunk_time=chunk_times[0] if chunk_times else None,
             empty_retry_max_attempts=empty_retry_max_attempts,
+            fallback_llm_cfg=fallback_llm_cfg,
         )
         _tag_chunk_ts(memories, chunk_ts[0] if chunk_ts else None)
         return memories, provider, meta
@@ -1060,6 +1153,7 @@ def extract_memories(
                 chunk_index=idx,
                 chunk_time=chunk_times[idx] if idx < len(chunk_times) else None,
                 empty_retry_max_attempts=empty_retry_max_attempts,
+                fallback_llm_cfg=fallback_llm_cfg,
             )
             chunk_metas.append(meta)
         except RefineError as e:
@@ -1117,26 +1211,24 @@ def extract_memories(
 
 
 def _lang_mismatch(conversation: str, memories: list[dict]) -> bool:
-    """语言守门：会话以英文（拉丁字母）为主、而记忆以中文为主 → 判为「语言漂移」。
+    """语言守门：**用户消息**以英文为主、而记忆以中文为主 → 判为「语言漂移」。
 
     2026-09-12 LongMemEval 诊断：本地 9B 会把英文会话译成中文记忆（实测约一半记忆
     如此），而英文语料的问题用英文提问 → BM25 完全失配、向量跨语言匹配更弱，检索
     命中率腰斩。检出后由调用方带「必须原文语言」提示重试一次。
     中文会话提炼出中文记忆属正常，不得误报；源会话太短时不下结论。
+
+    2026-11-30 修正：会话语言改按 user 消息主体判定（`_is_english_session`），
+    避免助手英文回复 / 工具输出把中文会话误判成英文；记忆侧仍要求「以中文为主」
+    （逐条用 `_item_lang_drift` 的标定阈值），英文会话里的中文条目照常告警。
     """
-    def _cjk(s: str) -> int:
-        return sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
-
-    def _latin(s: str) -> int:
-        return sum(1 for ch in s if ch.isascii() and ch.isalpha())
-
-    src_lat, src_cjk = _latin(conversation), _cjk(conversation)
-    if src_lat < 200 or src_lat < src_cjk * 2:
-        return False  # 源会话不是「英文为主」（短文本/中文会话）→ 不判
-    mem_text = " ".join((m.get("content") or "") for m in memories if isinstance(m, dict))
-    if not mem_text.strip():
+    if not memories or not _is_english_session(conversation):
         return False
-    return _cjk(mem_text) > _latin(mem_text)
+    zh_items = sum(
+        1 for m in memories
+        if isinstance(m, dict) and _item_lang_drift(m, True)
+    )
+    return zh_items * 2 > len(memories)
 
 
 def _unit_key_prefix(bucket_ctx, chunk_index: int = 0) -> str | None:
@@ -1264,6 +1356,119 @@ def _truncated_counts(truncated: int) -> dict:
     return {"l1_truncated_chunks": int(truncated)} if truncated else {}
 
 
+def _record_cloud_fallback_event(
+    mem_conn: sqlite3.Connection | None,
+    llm_cfg: dict,
+    bucket_ctx: BucketCtx | None,
+    chunk_index: int,
+    attempts: int,
+) -> None:
+    """回退云端时留一行 ``local_tier_events`` 审计（2026-11-30）。
+
+    ``kind=local_decision`` / ``reason=cloud_fallback``：这是本地档做出的「本块
+    放弃本地、改走云端」的显式决策，事后必须能按文件/块反查（隐私口径的关键
+    证据——哪些块实际出网了）。
+
+    detail_json = ``{file_id, chunk_index, attempts, provider, model}``；
+    provider/model 取**本地档**链路头（与 L3 事件 ``detail.provider=lm.provider``
+    的既有约定一致），attempts 为本块本地实际 LLM 调用轮数。
+
+    审计面纪律：任何异常只 WARNING，绝不阻塞提炼主链（同 local_tier_event_dao）。
+    """
+    if mem_conn is None:
+        return
+    try:
+        from sgme.data import local_tier_event_dao
+
+        file_id = getattr(bucket_ctx, "bucket_key", None) or "unknown"
+        chain = ((llm_cfg or {}).get("chains") or {}).get("refinement") or [{}]
+        head = chain[0] if chain and isinstance(chain[0], dict) else {}
+        local_tier_event_dao.record(
+            mem_conn,
+            stage="l1",
+            kind="local_decision",
+            file_id=file_id,
+            reason="cloud_fallback",
+            detail={
+                "file_id": file_id,
+                "chunk_index": int(chunk_index),
+                "attempts": int(attempts),
+                "provider": head.get("provider"),
+                "model": head.get("model"),
+            },
+        )
+    except Exception:  # noqa: BLE001 —— 审计面不阻塞主链
+        logger.warning(
+            "本地档云端回退事件落库异常（不阻塞）: chunk=%s", chunk_index, exc_info=True,
+        )
+
+
+def _is_llm_unavailable(err: BaseException | None) -> bool:
+    """错误链里是否有 ``LLMUnavailable``（本地不可达/全链失败 → 不回退云端）。
+
+    开关只覆盖「空结果 / 解析失败」；本地模型不可达时静默改走云端等于隐私承诺
+    失效且无人察觉，必须维持既有延后/失败语义。
+    """
+    cur: BaseException | None = err
+    for _ in range(5):  # 防御性上限：__cause__ 链条异常时不至于死循环
+        if cur is None:
+            return False
+        if isinstance(cur, llm_provider.LLMUnavailable):
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _try_cloud_fallback(
+    chunk: str,
+    dimensions: list[dict],
+    fallback_llm_cfg: dict,
+    *,
+    local_llm_cfg: dict,
+    client=None,
+    bucket_ctx: BucketCtx | None = None,
+    mem_conn: sqlite3.Connection | None = None,
+    sunk_refs_text: str = "",
+    cache_enabled: bool = False,
+    cache_store_empty: bool = False,
+    chunk_index: int = 0,
+    chunk_time: str | None = None,
+    attempts: int = 0,
+) -> tuple[list[dict], str, dict] | None:
+    """本地档某块空/解析失败 → **仅该块**用云端 refinement 链重跑一次。
+
+    开关 ``refine.local_model.fallback_on_empty``（默认 false）为 true 时才有调用方；
+    返回 None 表示回退没有产出可用结果，调用方保持原有本地语义。``single_attempt``
+    保证只重跑一次（不是把本地那套 3 次重试原样搬到云端）；本地尝试轮数仍受
+    ``l1_max_retries`` 约束（由外层循环控制），不存在无限重试。
+
+    ``PrimaryUnavailable``（云端首链熔断）原样上抛，交给 refine_file 的统一
+    「延后」路径——不把熔断错误吞成块失败。
+    """
+    # 事件记录本地档 provider/model（决策主体）；云端 provider 由 refine_runs 行留痕
+    _record_cloud_fallback_event(mem_conn, local_llm_cfg, bucket_ctx, chunk_index, attempts)
+    logger.warning(
+        "L1 本地档块空/解析失败，回退云端 refinement 链一次: file=%s chunk=%s attempts=%s",
+        getattr(bucket_ctx, "bucket_key", None), chunk_index, attempts,
+    )
+    try:
+        return _extract_memories_chunk(
+            chunk, dimensions, fallback_llm_cfg, client=client,
+            bucket_ctx=bucket_ctx, mem_conn=mem_conn,
+            sunk_refs_text=sunk_refs_text,
+            cache_enabled=cache_enabled,
+            cache_store_empty=cache_store_empty,
+            chunk_index=chunk_index,
+            chunk_time=chunk_time,
+            single_attempt=True,
+        )
+    except llm_provider.PrimaryUnavailable:
+        raise
+    except (RefineError, llm_provider.LLMUnavailable) as e:
+        logger.warning("L1 云端回退失败（保持本地结果）: %s", e)
+        return None
+
+
 def _extract_memories_chunk(
     conversation: str,
     dimensions: list[dict],
@@ -1277,6 +1482,8 @@ def _extract_memories_chunk(
     chunk_index: int = 0,
     chunk_time: str | None = None,
     empty_retry_max_attempts: int | None = None,
+    single_attempt: bool = False,
+    attempt_log: list[int] | None = None,
 ) -> tuple[list[dict], str, dict]:
     """单块 L1 提取（PromptStore 版本 + refine_run 逐块记录）。
 
@@ -1333,7 +1540,9 @@ def _extract_memories_chunk(
     # T-440（2026-11-23）：解析/空结果重试 1 → 2 次（最多 3 次调用）。
     # 依据：空产出多为抖动（同内容 fresh 调用可产出记忆），多一次带提示的重试能捞回；
     # 空结果不再进缓存后，「只重试一次」的容错也相应放宽。
-    max_attempts = 3
+    # 2026-11-30：云端回退调用只重跑一次（single_attempt=True）；本地档正常路径
+    # 仍是现行 3 次（默认值不变，零行为变化）。
+    max_attempts = 1 if single_attempt else 3
     # 缺口三（2026-11-30）：**空结果**重试上限可单独收窄（本地档 l1_max_retries）：
     # 4B 对部分块连返 []，现行每轮都加提示重问、单块耗时 ×3。None = 与
     # max_attempts 同口径（云端档 / 未配置 = 完全零行为变化）；1 = 空数组直接返回。
@@ -1345,7 +1554,8 @@ def _extract_memories_chunk(
         except (TypeError, ValueError):
             empty_attempts = max_attempts
     lang_retries = 0
-    max_lang_retries = 1  # 语言漂移：额外允许 1 次（2026-09-12）
+    # 语言漂移：额外允许 1 次（2026-09-12）；回退单次调用不再叠加语言重试
+    max_lang_retries = 0 if single_attempt else 1
     last_error: Exception | None = None
     provider_name: str | None = None
     usage: dict | None = None
@@ -1381,6 +1591,8 @@ def _extract_memories_chunk(
 
     try:
         for attempt in range(1, max_attempts + max_lang_retries + 1):
+            if attempt_log is not None:
+                attempt_log.append(attempt)  # 回退事件记账：本块本地实际调用轮数
             try:
                 text, provider_name, usage = llm_chain.call_with_fallback(
                     llm_cfg, prompt, chain_name="refinement", client=client,
