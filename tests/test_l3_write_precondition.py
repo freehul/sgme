@@ -70,7 +70,8 @@ def _base_cfg(cfg: dict, *, prescreen: dict | None = None) -> dict:
 def _enable_local(cfg: dict, *, max_writes: int = 3, threshold: float = 0.70,
                   soft_skip: bool = True, preconditions: bool = True,
                   local_threshold: float | None = None,
-                  dimension_escape: float | None = None) -> dict:
+                  dimension_escape: float | None = None,
+                  merge_per_candidate: bool | None = None) -> dict:
     lm = cfg["refine"]["local_model"]
     lm["enabled"] = True
     lm["provider"] = "local-extract"
@@ -80,6 +81,8 @@ def _enable_local(cfg: dict, *, max_writes: int = 3, threshold: float = 0.70,
         wp["local_threshold"] = local_threshold
     if dimension_escape is not None:
         wp["dimension_escape_similarity"] = dimension_escape
+    if merge_per_candidate is not None:
+        wp["merge_per_candidate"] = merge_per_candidate
     lm["l3"] = {
         "enabled": True,
         "max_write_per_batch": max_writes,
@@ -777,3 +780,149 @@ def test_config_merge_absent_dimension_escape_stays_none():
     assert merged["local_model"]["l3"]["write_preconditions"][
         "dimension_escape_similarity"
     ] is None
+
+
+# ---------- 16. merge_per_candidate：逐候选裁决（2026-11-30） ----------
+# 背景（探针报告，2026-11-30）：真链路 2 次 merge 被「任一候选不过就整条降级」
+# 打掉（0.6101 / 0.6278，差 0.022–0.040）。改为逐候选后，只合并过闸候选，
+# 未过的保持 active；无任何候选过闸 → 仍降级 store（与现行为一致）。
+
+def test_merge_per_candidate_false_keeps_whole_downgrade(mem_conn, cfg, monkeypatch):
+    """显式 false（= 默认口径）→ 任一候选不过仍整条降级，零行为变化。"""
+    _base_cfg(cfg)
+    _enable_local(cfg, threshold=0.70, merge_per_candidate=False)
+    good_content = "部署方式用 docker compose"
+    bad_content = "会议室预订改到三楼"
+    new_content = "部署方式用 docker compose，加 healthcheck"
+    good = _seed(mem_conn, good_content)
+    bad = _seed(mem_conn, bad_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[good_content] = [1.0, 0.0]   # 余弦 1.0
+    _EMBED_MAP[bad_content] = _like(0.69)   # 余弦 0.69 < 0.70
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [good, bad], "action": "merge",
+         "merged_content": "不该落库的合并行", "reason": "模型判合并"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert result.merged == [] and result.updated == []
+    assert len(result.stored) == 1, "开关关闭时任一候选不达标 → 整条降级 store"
+    assert result.precondition_downgraded == 1
+    assert "local_precondition:similarity" in result.decisions[0]["reason"]
+    assert _archive_count(mem_conn) == 0
+    assert sorted(_contents(mem_conn)) == sorted([good_content, bad_content, new_content])
+
+
+def test_merge_per_candidate_true_merges_only_passing_keeps_other_active(mem_conn, cfg, monkeypatch):
+    """开关打开 + 两候选一个过闸 → 只合并过闸那个，未过的保持 active。"""
+    _base_cfg(cfg)
+    _enable_local(cfg, threshold=0.70, merge_per_candidate=True)
+    good_content = "发布窗口：周五下午"
+    bad_content = "会议室预订改到三楼"
+    new_content = "发布窗口：周五下午四点，需提前一天冻结"
+    good = _seed(mem_conn, good_content)
+    bad = _seed(mem_conn, bad_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[good_content] = [1.0, 0.0]   # 余弦 1.0 ≥ 0.70
+    _EMBED_MAP[bad_content] = _like(0.61)   # 余弦 0.61 < 0.70（探针实测形态）
+
+    merged_content = "发布窗口：周五下午四点，需提前一天冻结（合并）"
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [good, bad], "action": "merge",
+         "merged_content": merged_content, "reason": "模型判合并"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert len(result.merged) == 1, "至少一个候选过闸必须放行 merge（不再整条降级）"
+    merged_id = result.merged[0]
+    assert result.stored == []
+    assert result.archived == [good], "只归档过闸候选"
+    assert result.precondition_downgraded == 0
+    rec = result.decisions[0]
+    assert rec["action"] == "merge"
+    assert rec["candidate_ids"] == [good], "裁决记录只保留实际合并的候选"
+    assert "merge_partial" in rec["reason"]
+
+    # ---- 数据库真实落库结果：merged 行 + 未过闸候选原样 active ----
+    assert sorted(_contents(mem_conn)) == sorted([merged_content, bad_content])
+    assert merged_content in _contents(mem_conn)
+    arch = _archived(mem_conn)
+    assert [a["memory_id"] for a in arch] == [good]
+    assert arch[0]["superseded_by"] == merged_id
+    bad_row = memory_dao.get_memory(mem_conn, bad)
+    assert bad_row is not None and bad_row["status"] == "active", "未过闸候选必须保持 active"
+
+    # ---- local_tier_events 留痕：reason 区分 merge_partial ----
+    rows = mem_conn.execute(
+        "SELECT reason, detail_json FROM local_tier_events WHERE kind='local_decision'"
+    ).fetchall()
+    partial = [json.loads(r[1]) for r in rows if "merge_partial" in (r[0] or "")]
+    assert len(partial) == 1, "部分合并必须在 local_tier_events 留 merge_partial 痕迹"
+    pm = partial[0]["partial_merge"]
+    assert pm["merged_candidate_ids"] == [good]
+    assert pm["skipped_candidate_ids"] == [bad]
+    assert set(pm["original_candidate_ids"]) == {good, bad}
+
+
+def test_merge_per_candidate_true_all_fail_still_downgrades_store(mem_conn, cfg, monkeypatch):
+    """开关打开但无任何候选过闸 → 仍降级 store（与现行为一致），零归档。"""
+    _base_cfg(cfg)
+    _enable_local(cfg, threshold=0.70, merge_per_candidate=True)
+    c1_content = "发布窗口：周五下午"
+    c2_content = "会议室预订改到三楼"
+    new_content = "发布窗口：周五下午四点，需提前一天冻结"
+    c1 = _seed(mem_conn, c1_content)
+    c2 = _seed(mem_conn, c2_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[c1_content] = _like(0.60)
+    _EMBED_MAP[c2_content] = _like(0.62)
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [c1, c2], "action": "merge",
+         "merged_content": "不该落库的合并行", "reason": "模型判合并"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert result.merged == []
+    assert len(result.stored) == 1
+    assert result.precondition_downgraded == 1
+    assert "local_precondition:similarity" in result.decisions[0]["reason"]
+    assert _archive_count(mem_conn) == 0
+    assert sorted(_contents(mem_conn)) == sorted([c1_content, c2_content, new_content])
+
+    # 降级事件里必须能看出「逐候选判过了、但一个都没过闸」
+    row = mem_conn.execute(
+        "SELECT detail_json FROM local_tier_events WHERE kind='precondition_downgraded'"
+    ).fetchone()
+    wp = json.loads(row[0])["write_precondition"]
+    per_cand = wp["merge_per_candidate"]
+    assert per_cand["passed"] == []
+    assert {f["candidate_id"] for f in per_cand["failed"]} == {c1, c2}
+
+
+def test_default_config_declares_merge_per_candidate_false():
+    """出厂默认 false（零行为变化），否则一升级就改变现网合并判定。"""
+    assert sgme_config.DEFAULT_REFINE_CONFIG["local_model"]["l3"][
+        "write_preconditions"
+    ]["merge_per_candidate"] is False
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (True, True),
+    (False, False),
+    ("true", False),   # 字符串不猜（回 false = 零行为变化）
+    (1, False),        # 数字不猜（bool 子类显式排除）
+    (None, False),     # 显式 null → 回落默认 false
+])
+def test_config_merge_validates_merge_per_candidate(raw, expected):
+    merged = sgme_config._merge_refine_config({
+        "local_model": {"l3": {"write_preconditions": {"merge_per_candidate": raw}}},
+    })
+    assert merged["local_model"]["l3"]["write_preconditions"]["merge_per_candidate"] is expected
+
+
+def test_config_merge_absent_merge_per_candidate_stays_false():
+    merged = sgme_config._merge_refine_config({"local_model": {}})
+    assert merged["local_model"]["l3"]["write_preconditions"]["merge_per_candidate"] is False
+

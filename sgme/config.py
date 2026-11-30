@@ -276,6 +276,11 @@ DEFAULT_SCENE_AGGREGATE_CONFIG = {
 #: 规则前置：明显重复 / 明显改口由规则消化，灰区才付 LLM 成本。
 #: enabled 默认 **False**——不配置时行为与 1.x 完全一致（灰度上线，避免默认改变现网裁决路径）。
 DEFAULT_L3_CONFIG = {
+    # update 动作是否采用模型给出的并集正文（merged_content，2026-11-30）。
+    # 默认 **True**：不写并集就会丢旧记忆的独有细节（端口 / 班级 / 时间 / 条件），
+    # 属数据丢失；探针 8/8 次 update 都给了并集却被代码丢弃（云端同样中招）。
+    # False = 完全回到旧行为（新行只写新记忆自己的正文），仅供回滚/对照。
+    "update_use_merged_content": True,
     "rules": {
         "enabled": False,
         "overlap_gray": 0.30,    # 相似度高于此值即灰区（交 LLM）
@@ -295,17 +300,24 @@ DEFAULT_L3_CONFIG = {
 def _merge_l3_config(user_cfg: dict | None) -> dict:
     """合并 l3 段默认值与用户配置。
 
-    只认 `rules` 下的已知键，其余忽略（与其它段同一口径：未知键不落到运行期）。
+    只认 `rules` / `update_use_merged_content` 下的已知键，其余忽略
+    （与其它段同一口径：未知键不落到运行期）。
 
     注：本地档写前置（``refine.local_model.l3.write_preconditions``，含
-    ``local_threshold`` 与 ``dimension_escape_similarity``）**不属于本段**
-    （本段只承载 ``l3.rules``），其合并校验在 ``_merge_refine_config``——写到
-    ``l3:`` 段会被运行期读取方 ``_local_l3_settings`` 完全忽略（B121 系列静默
-    丢弃缺陷的同类陷阱）。
+    ``local_threshold`` / ``dimension_escape_similarity`` / ``merge_per_candidate``）
+    **不属于本段**（本段只承载 ``l3.rules`` 与云/本地共用的
+    ``l3.update_use_merged_content``），其合并校验在 ``_merge_refine_config``——
+    写到 ``l3:`` 段会被运行期读取方 ``_local_l3_settings`` 完全忽略（B121 系列
+    静默丢弃缺陷的同类陷阱）。
     """
     base = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_L3_CONFIG.items()}
     if not isinstance(user_cfg, dict):
         return base
+    # update 是否采用并集正文（2026-11-30）：只认布尔。字符串/数字一律保持默认
+    # True——默认是「不丢数据」，非法配置不能把它猜成 False 而重新开始丢内容。
+    umc = user_cfg.get("update_use_merged_content")
+    if isinstance(umc, bool):
+        base["update_use_merged_content"] = umc
     rules = user_cfg.get("rules")
     if isinstance(rules, dict):
         if isinstance(rules.get("enabled"), bool):
@@ -796,6 +808,11 @@ DEFAULT_REFINE_CONFIG = {
                 # 0.50–0.99 内生效，非法值回落 None（等同未配）。
                 # 放行仍需同时满足生效相似度阈值（threshold / local_threshold）。
                 "dimension_escape_similarity": None,
+                # merge 逐候选裁决（2026-11-30）：false（默认）= 任一候选不过闸就
+                # 整条降级 store（现行为，零回归）；true = 只合并/归档过闸候选，
+                # 未过闸候选保持 active，全部不过闸才降级 store。
+                # 背景：探针真链路 2 次 merge 被「一个候选差 0.02–0.04」整条打掉。
+                "merge_per_candidate": False,
             },
         },
         "evolve": {
@@ -1942,6 +1959,12 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
                         "（需 %s–%s 数值）→ 不启用逃生门（维度必须交集）",
                         des, LOCAL_L3_DIMENSION_ESCAPE_MIN, LOCAL_L3_DIMENSION_ESCAPE_MAX,
                     )
+                # merge 逐候选裁决（2026-11-30）：只认布尔；字符串/数字/其它一律
+                # 回落默认 false（= 整条降级，零行为变化）。不接受 "true" 这类
+                # 宽松解析——它会静默改变不可逆的归档范围。
+                mpc = wp.get("merge_per_candidate")
+                if isinstance(mpc, bool):
+                    dst["l3"]["write_preconditions"]["merge_per_candidate"] = mpc
         # wiki 自进化本地档（2026-11-30，第三个出网节点）：与 l3 段同款逐键透传。
         # 不在合并白名单 → sgme.yaml / config_update 写的 evolve.enabled 会被静默丢弃。
         ev = lm.get("evolve")
@@ -2265,7 +2288,7 @@ CONFIG_SECTIONS = {"l2_extraction", "l3_adjudicate", "l3", "scene_aggregate", "r
 SECTION_KEYS: dict[str, set[str]] = {
     "l2_extraction": {"chunk_size", "overlap"},
     "l3_adjudicate": {"prescreen", "candidate_recall", "semantic_edges", "near_dup", "candidate_fields", "candidate_dedup"},
-    "l3": {"rules"},
+    "l3": {"rules", "update_use_merged_content"},
     "scene_aggregate": {"enabled", "max_scenes", "warn_thresholds"},
     "refine": {
         # 2026-11-14：提炼总闸（执行层生效，含运行中批次）+ 三平面分流分发

@@ -1537,14 +1537,39 @@ def _update_memory(
     prompt_version: str | None = None,
     write_2_0: bool = True,
     cfg: dict | None = None,
+    merged_content: str | None = None,
 ) -> str:
-    """update 动作：归档候选行 + INSERT 新记忆（含 E1 向量回填，透传 cfg）。"""
+    """update 动作：归档候选行 + INSERT 新记忆（含 E1 向量回填，透传 cfg）。
+
+    ``merged_content``（2026-11-30，数据完整性）：模型在 update 时同样会给出
+    「旧记忆 + 新记忆」的并集正文（探针 8/8 都给了），此前被整体丢弃 → 旧行的
+    独有细节（端口 / 班级 / 时间 / 条件）随归档永久消失。非空时新行正文用并集。
+    **不改共享的 ``new_mem`` 字典**（下游 unit_edges / 场景关联还要用它），
+    只对副本替换 content。
+    """
+    store_mem = new_mem
+    if merged_content and isinstance(merged_content, str) and merged_content.strip():
+        store_mem = {**new_mem, "content": merged_content}
     new_id = _store_memory(
-        mem_conn, new_mem, dimensions, source_ref,
+        mem_conn, store_mem, dimensions, source_ref,
         prompt_version=prompt_version, write_2_0=write_2_0, cfg=cfg,
     )
     memory_dao.archive_memory(mem_conn, candidate_id, superseded_by=new_id)
     return new_id
+
+
+def _update_use_merged_content(cfg: dict) -> bool:
+    """读 ``l3.update_use_merged_content``（默认 True = 不丢并集正文）。
+
+    非法值（字符串 / 数字 / 非 dict 段）一律回落 True——默认口径是「不丢数据」，
+    配置写坏不能把它猜成 False 而重新开始丢内容。
+    """
+    try:
+        l3 = (cfg or {}).get("l3") or {}
+        val = l3.get("update_use_merged_content", True)
+    except AttributeError:
+        return True
+    return val if isinstance(val, bool) else True
 
 
 def _merge_memory(
@@ -1957,6 +1982,9 @@ def _local_l3_settings(cfg: dict) -> dict:
     ``dimension_escape_similarity``（2026-11-30）：维度逃生门，``None`` =
     未配 / 非法 → 严格保持「维度必须交集」（零行为变化）；仅
     ``config.LOCAL_L3_DIMENSION_ESCAPE_MIN..MAX`` 内的数值透出。
+
+    ``merge_per_candidate``（2026-11-30）：merge 逐候选裁决，默认 False
+    （= 任一候选不过闸就整条降级，与现行为一致）；只认 JSON true。
     """
     lm = local_tier.local_model_cfg(cfg)
     raw_l3 = lm.get("l3")
@@ -2006,6 +2034,9 @@ def _local_l3_settings(cfg: dict) -> dict:
         "threshold": float(threshold),
         "local_threshold": local_threshold,
         "dimension_escape_similarity": dimension_escape,
+        # merge 逐候选裁决（2026-11-30）：只认布尔，非法值保持默认 False
+        # （= 现行为：任一候选不过闸就整条降级，零回归）。
+        "merge_per_candidate": wp.get("merge_per_candidate") is True,
         "max_write_per_batch": cap,
     }
 
@@ -2066,6 +2097,102 @@ def _local_write_precondition(
         ``local_tier_events.detail_json``——0.70 是离线标定的，线上必须能按实际
         分布回算（此前只有一个 logger.info，重启即丢）。
     """
+    evaluated = _evaluate_candidates(
+        mem_conn, new_mem, candidate_ids, cfg, threshold, embed_cache, candidate_map,
+        dimension_escape_similarity=dimension_escape_similarity, per_candidate=False,
+    )
+    return evaluated["ok"], evaluated["deny"], evaluated["detail"]
+
+
+def _judge_one_candidate(
+    mem_conn: sqlite3.Connection,
+    cid: str,
+    new_dims: set[str],
+    new_vec: list[float],
+    cfg: dict,
+    threshold: float,
+    escape: float | None,
+    embed_cache: dict[str, list[float] | None],
+    candidate_map: dict[str, dict],
+) -> dict:
+    """单候选写前置判定（2026-11-30 抽出：严格「全过」与逐候选合并共用同一判据）。
+
+    返回 ``{"ok", "deny", "escaped", "sim", "sim_set"}``：
+    - ok=True / escaped=False → 相似度 ≥ 阈值 **且** 维度有交集；
+    - ok=True / escaped=True → 相似度 ≥ 阈值、维度不交集但过维度逃生门；
+    - ok=False → deny ∈ ``no_candidate`` / ``embed_unavailable`` / ``similarity`` /
+      ``dimension``；
+    - sim / sim_set：真实余弦；sim_set=False 表示没走到向量比较（可能为 None =
+      cosine_similarity 返回 None）。
+    """
+    cand = candidate_map.get(cid) or {}
+    if not cand.get("content") or not _dimension_ids_of(cand):
+        fetched = memory_dao.get_memory(mem_conn, cid)  # 候选池外/字段缺失 → 表里取
+        if fetched:
+            cand = {**cand, **fetched}
+    if not cand:
+        return {"ok": False, "deny": "no_candidate", "escaped": False,
+                "sim": None, "sim_set": False}
+    cand_dims = set(_dimension_ids_of(cand))
+    dims_ok = bool(cand_dims) and bool(new_dims & cand_dims)
+    if not dims_ok and escape is None:
+        # 逃生门未配：保持原判定顺序（维度先于向量），候选不额外 embed。
+        return {"ok": False, "deny": "dimension", "escaped": False,
+                "sim": None, "sim_set": False}
+    cand_vec = _embed_cached(cand.get("content", ""), cfg, embed_cache)
+    if cand_vec is None:
+        return {"ok": False, "deny": "embed_unavailable", "escaped": False,
+                "sim": None, "sim_set": False}
+    sim = local_tier.cosine_similarity(new_vec, cand_vec)
+    if sim is None or sim < threshold:
+        # 记下真实余弦：阈值 0.70 是离线分布标定的，上线后要能按实际分布回算
+        logger.info(
+            "L3 本地档相似度不足: cand=%s sim=%s < %.2f",
+            cid, ("%.3f" % sim) if sim is not None else "None", threshold,
+        )
+        return {"ok": False, "deny": "similarity", "escaped": False,
+                "sim": sim, "sim_set": True}
+    if not dims_ok:
+        # 逃生门已配（否则上面已 return）：相似度过槛后按逃生门放行或按维度拒绝。
+        escape_th = 2.0 if escape is None else escape  # None 不可达；2.0 = 恒拒
+        if float(sim) >= escape_th:
+            logger.info(
+                "L3 本地档维度逃生门放行: cand=%s sim=%.3f >= %.2f（维度不交集）",
+                cid, float(sim), escape_th,
+            )
+            return {"ok": True, "deny": "", "escaped": True,
+                    "sim": float(sim), "sim_set": True}
+        return {"ok": False, "deny": "dimension", "escaped": False,
+                "sim": float(sim), "sim_set": True}
+    return {"ok": True, "deny": "", "escaped": False,
+            "sim": float(sim), "sim_set": True}
+
+
+def _evaluate_candidates(
+    mem_conn: sqlite3.Connection,
+    new_mem: dict,
+    candidate_ids: list[str],
+    cfg: dict,
+    threshold: float,
+    embed_cache: dict[str, list[float] | None],
+    candidate_map: dict[str, dict],
+    dimension_escape_similarity: float | None = None,
+    *,
+    per_candidate: bool = False,
+) -> dict:
+    """写前置判定（一次算清候选），返回结构化 ``ok / deny / detail`` + 候选明细。
+
+    ``per_candidate``：
+    - False（默认，严格口径）= **每个**候选都要过闸；遇到第一个不过闸的直接停
+      （不为后面的候选付 embed 成本），整条动作由调用侧降级 store；
+    - True（``l3.write_preconditions.merge_per_candidate=true``）= 逐候选判定，
+      ``ok`` 表示「至少一个候选过闸」；**无任何候选过闸时 ok=False**（调用侧仍
+      降级 store，与现行为一致）。
+
+    Returns:
+        ``{"ok", "deny", "detail", "passed": [cid...],
+        "failed": [{candidate_id, reason, similarity}...]}``
+    """
     detail: dict = {"threshold": round(float(threshold), 3)}
     # 兜底校验（本函数允许被脚本/评测直调）：非法 → 等同未配，维度必须交集。
     escape: float | None = dimension_escape_similarity
@@ -2084,78 +2211,76 @@ def _local_write_precondition(
     elif escape is not None:
         escape = float(escape)
         detail["dimension_escape_threshold"] = round(escape, 3)
+    out: dict = {"ok": False, "deny": "", "detail": detail,
+                 "passed": [], "failed": []}
     if not candidate_ids:
-        return False, "no_candidate", detail
+        out["deny"] = "no_candidate"
+        return out
     new_dims = set(_dimension_ids_of(new_mem))
     new_vec = _embed_cached(new_mem.get("content", ""), cfg, embed_cache)
     if new_vec is None:
-        return False, "embed_unavailable", detail
+        out["deny"] = "embed_unavailable"
+        return out
 
-    deny = ""
     min_sim: float | None = None
     escapes: list[dict] = []
     for cid in candidate_ids:
-        cand = candidate_map.get(cid) or {}
-        if not cand.get("content") or not _dimension_ids_of(cand):
-            fetched = memory_dao.get_memory(mem_conn, cid)  # 候选池外/字段缺失 → 表里取
-            if fetched:
-                cand = {**cand, **fetched}
-        if not cand:
-            deny = deny or "no_candidate"
-            detail["candidate_id"] = cid
-            break
-        cand_dims = set(_dimension_ids_of(cand))
-        dims_ok = bool(cand_dims) and bool(new_dims & cand_dims)
-        if not dims_ok and escape is None:
-            # 逃生门未配：保持原判定顺序（维度先于向量），候选不额外 embed。
-            deny = "dimension"
-            detail["candidate_id"] = cid
-            break
-        cand_vec = _embed_cached(cand.get("content", ""), cfg, embed_cache)
-        if cand_vec is None:
-            deny = "embed_unavailable"
-            detail["candidate_id"] = cid
-            break
-        sim = local_tier.cosine_similarity(new_vec, cand_vec)
-        if sim is None or sim < threshold:
-            # 记下真实余弦：阈值 0.70 是离线分布标定的，上线后要能按实际分布回算
-            logger.info(
-                "L3 本地档相似度不足: cand=%s sim=%s < %.2f",
-                cid, ("%.3f" % sim) if sim is not None else "None", threshold,
-            )
-            deny = "similarity"
-            detail["candidate_id"] = cid
-            detail["similarity"] = None if sim is None else round(float(sim), 4)
-            break
-        if not dims_ok:
-            # 逃生门已配（否则上面已 break）：相似度过槛后按逃生门放行或按维度拒绝。
-            escape_th = 2.0 if escape is None else escape  # None 不可达；2.0 = 恒拒
-            if float(sim) >= escape_th:
-                escapes.append({
-                    "candidate_id": cid,
-                    "similarity": round(float(sim), 4),
-                })
-                logger.info(
-                    "L3 本地档维度逃生门放行: cand=%s sim=%.3f >= %.2f（维度不交集）",
-                    cid, float(sim), escape_th,
-                )
-            else:
-                deny = "dimension"
+        verdict = _judge_one_candidate(
+            mem_conn, cid, new_dims, new_vec, cfg, threshold, escape,
+            embed_cache, candidate_map,
+        )
+        if not verdict["ok"]:
+            out["failed"].append({
+                "candidate_id": cid,
+                "reason": verdict["deny"],
+                "similarity": (
+                    round(float(verdict["sim"]), 4)
+                    if verdict["sim_set"] and verdict["sim"] is not None else None
+                ),
+            })
+            if not per_candidate:
+                # 严格口径：第一个不过闸即整条降级（保持原判定顺序与成本）
+                out["deny"] = verdict["deny"]
                 detail["candidate_id"] = cid
-                detail["similarity"] = round(float(sim), 4)
+                if verdict["sim_set"]:
+                    detail["similarity"] = (
+                        None if verdict["sim"] is None
+                        else round(float(verdict["sim"]), 4)
+                    )
                 break
-        if min_sim is None or float(sim) < min_sim:
-            min_sim = float(sim)
-    if deny:
-        return False, deny, detail
-    if min_sim is not None:
-        detail["min_similarity"] = round(min_sim, 4)
+            continue
+        out["passed"].append(cid)
+        if verdict["escaped"]:
+            escapes.append({
+                "candidate_id": cid,
+                "similarity": round(float(verdict["sim"]), 4),
+            })
+        if min_sim is None or float(verdict["sim"]) < min_sim:
+            min_sim = float(verdict["sim"])
     if escapes and escape is not None:
         detail["dimension_escape"] = {
             "threshold": round(float(escape), 3),
             "candidates": escapes,
         }
-    return True, "", detail
+    ok = bool(out["passed"]) if per_candidate else not out["failed"]
+    if per_candidate:
+        # 逐候选明细全量留痕（降级事件里可回算「哪个候选、差在维度还是余弦」）
+        detail["merge_per_candidate"] = {
+            "passed": list(out["passed"]),
+            "failed": list(out["failed"]),
+        }
+        if not ok:
+            out["deny"] = out["failed"][0]["reason"] if out["failed"] else "no_candidate"
+            if out["failed"]:
+                detail["candidate_id"] = out["failed"][0]["candidate_id"]
+                if out["failed"][0]["similarity"] is not None:
+                    detail["similarity"] = out["failed"][0]["similarity"]
+    if not ok:
+        return out
+    if min_sim is not None:
+        detail["min_similarity"] = round(min_sim, 4)
+    out["ok"] = True
+    return out
 
 
 def resolve_conflicts(
@@ -2535,6 +2660,9 @@ def resolve_conflicts(
         #: 逃生门依据（仅本地档 + 配了 dimension_escape_similarity 且实际放行时非空），
         #: 供 local_decision 事件 detail 留痕；其余路径恒 None。
         escape_detail: dict | None = None
+        #: 逐候选合并依据（仅 merge_per_candidate 开启且部分候选未过闸时非空），
+        #: 供 local_decision 事件 detail 留痕 + reason 区分 merge_partial。
+        partial_merge_info: dict | None = None
         if local_l3_on and i in batch_of_index:
             result.local_decisions += 1
             # B. 写动作硬前置：本地档的 update/merge 必须过「相似度 + 同维度 + 单批上限」，
@@ -2547,15 +2675,60 @@ def resolve_conflicts(
                 wp_threshold = local_settings["local_threshold"]
                 if wp_threshold is None:
                     wp_threshold = local_settings["threshold"]
-                allowed, deny, wp_detail = _local_write_precondition(
-                    mem_conn, new_mem, list(decision.candidate_ids or []),
-                    cfg, wp_threshold, embed_cache, candidate_map,
-                    dimension_escape_similarity=local_settings["dimension_escape_similarity"],
+                # 2026-11-30：merge 逐候选裁决（默认关）。开启后只合并/归档过闸
+                # 候选，未过闸候选保持 active；全部不过闸仍降级 store（现行为）。
+                per_candidate_merge = (
+                    local_settings["merge_per_candidate"] and action == "merge"
                 )
+                if per_candidate_merge:
+                    _evaluated = _evaluate_candidates(
+                        mem_conn, new_mem, list(decision.candidate_ids or []),
+                        cfg, wp_threshold, embed_cache, candidate_map,
+                        dimension_escape_similarity=local_settings["dimension_escape_similarity"],
+                        per_candidate=True,
+                    )
+                    allowed, deny = _evaluated["ok"], _evaluated["deny"]
+                    wp_detail = _evaluated["detail"]
+                    passed_ids = _evaluated["passed"]
+                    failed_candidates = _evaluated["failed"]
+                else:
+                    allowed, deny, wp_detail = _local_write_precondition(
+                        mem_conn, new_mem, list(decision.candidate_ids or []),
+                        cfg, wp_threshold, embed_cache, candidate_map,
+                        dimension_escape_similarity=local_settings["dimension_escape_similarity"],
+                    )
+                    passed_ids = list(decision.candidate_ids or [])
+                    failed_candidates = []
                 if allowed and batch_writes[batch_of_index[i]] >= local_settings["max_write_per_batch"]:
                     allowed, deny = False, "batch_cap"
                 if allowed:
                     batch_writes[batch_of_index[i]] += 1
+                    if per_candidate_merge and failed_candidates:
+                        # 部分合并（2026-11-30）：只保留过闸候选做合并 + 归档，
+                        # 未过闸候选原样 active；reason 用 merge_partial 区分。
+                        _original_ids = list(decision.candidate_ids or [])
+                        _skipped_ids = [f["candidate_id"] for f in failed_candidates]
+                        partial_merge_info = {
+                            "original_candidate_ids": _original_ids,
+                            "merged_candidate_ids": list(passed_ids),
+                            "skipped_candidate_ids": _skipped_ids,
+                            "failed": list(failed_candidates),
+                        }
+                        decision = ConflictDecision(
+                            i, list(passed_ids), "merge",
+                            merged_content=decision.merged_content,
+                            reason=decision.reason,
+                            relations=decision.relations,
+                        )
+                        reason = (
+                            f"{reason} | local_precondition:merge_partial" if reason
+                            else "local_precondition:merge_partial"
+                        )
+                        logger.info(
+                            "L3 本地档逐候选合并: new_memory#%d 合并 %d/%d 候选"
+                            "（跳过 %s）",
+                            i, len(passed_ids), len(_original_ids), _skipped_ids,
+                        )
                     # 2026-11-30：维度逃生门放行留痕（决策理由 + 事件 detail）——本项
                     # 是「维度不交集仍放行」的唯一路径，必须可观测、可按线上分布回算。
                     escaped = wp_detail.get("dimension_escape")
@@ -2631,12 +2804,22 @@ def resolve_conflicts(
             if escape_detail is not None:
                 # 维度逃生门放行依据（阈值 + 每个逃逸候选的真实余弦）
                 _local_decision_detail["dimension_escape"] = escape_detail
+            if partial_merge_info is not None:
+                # 部分合并依据（原候选 / 实际合并 / 跳过 + 每个失败候选的判定）
+                _local_decision_detail["partial_merge"] = partial_merge_info
             local_events.append({
                 "kind": "local_decision",
                 "index": i,
                 # 关联该批 refine_runs.run_id（拿不到 → NULL，不阻塞）
                 "run_id": batch_run_ids.get(batch_of_index[i]),
-                "reason": decision.reason or "",
+                # 部分合并用 reason 区分 merge_partial（kind 受表 CHECK 约束只有三类，
+                # 不新增 kind；查询侧按 reason LIKE '%merge_partial%' 取数）
+                "reason": (
+                    (f"{decision.reason} | local_precondition:merge_partial"
+                     if decision.reason else "local_precondition:merge_partial")
+                    if partial_merge_info is not None
+                    else (decision.reason or "")
+                ),
                 "detail": _local_decision_detail,
             })
         # ST-58/T-296：逐条决策留痕（G3-c「L1.5 决策一致率」门禁的必要使能——
@@ -2704,10 +2887,29 @@ def resolve_conflicts(
             result.skipped.append(i)
         elif action == "update":
             if decision.candidate_ids:
+                # 2026-11-30（数据完整性）：模型在 update 时也常给出并集正文
+                # （探针 8/8），默认采用 → 旧行独有细节不随归档丢失。开关
+                # l3.update_use_merged_content=false 可完全回到旧行为。
+                # getattr：裁决对象可能是鸭子类型（统计污染测试的 _EvilDecision），
+                # 缺 merged_content 不能把主流程炸掉。
+                merged = (
+                    getattr(decision, "merged_content", None)
+                    if _update_use_merged_content(cfg) else None
+                )
+                # 非字符串 / 空白一律视为未给出（JSON 里可能是 list/数字/null）
+                if not isinstance(merged, str) or not merged.strip():
+                    merged = None
+                if merged:
+                    logger.info(
+                        "L3 update 采用并集正文: new_memory#%d candidate=%s "
+                        "原长=%d 并集长=%d",
+                        i, decision.candidate_ids[0],
+                        len(new_mem.get("content") or ""), len(merged),
+                    )
                 new_id = _update_memory(
                     mem_conn, new_mem, decision.candidate_ids[0],
                     dimensions, source_ref, prompt_version=prompt_version,
-                    cfg=cfg,
+                    cfg=cfg, merged_content=merged,
                 )
                 new_mem["memory_id"] = new_id
                 result.updated.append(new_id)
