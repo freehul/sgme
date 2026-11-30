@@ -296,6 +296,11 @@ def _merge_l3_config(user_cfg: dict | None) -> dict:
     """合并 l3 段默认值与用户配置。
 
     只认 `rules` 下的已知键，其余忽略（与其它段同一口径：未知键不落到运行期）。
+
+    注：本地档写前置（``refine.local_model.l3.write_preconditions``，含
+    ``local_threshold``）**不属于本段**（本段只承载 ``l3.rules``），其合并校验在
+    ``_merge_refine_config``——写到 ``l3:`` 段会被运行期读取方
+    ``_local_l3_settings`` 完全忽略（B121 系列静默丢弃缺陷的同类陷阱）。
     """
     base = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_L3_CONFIG.items()}
     if not isinstance(user_cfg, dict):
@@ -667,6 +672,13 @@ DEFAULT_L3_ADJUDICATE_CONFIG = {
     "packing_estimate_mode": "union",
 }
 
+#: 本地档 L3 专用相似度阈值的有效区间（2026-11-30，D-95 补丁）。
+#: config 合并校验与 engine 兜底共用这一对常量，防两处口径漂移：
+#: 下限 0.30 = 再低就没有判别意义（随机配对 p99 都有 0.878，纯噪声）；
+#: 上限 0.95 = 高于它等于关闭写动作（真配对 p90 才 0.985）。
+LOCAL_L3_THRESHOLD_MIN = 0.30
+LOCAL_L3_THRESHOLD_MAX = 0.95
+
 # 提炼调度默认兜底（2026-08-04 新增：文件到达联动 + Batch 兜底扫描）
 # refine_on_append：append 写入后是否立即触发该文件提炼（默认关——高频写入场景每轮提炼浪费）
 # batch_scan.enabled：内部定时器扫 status=new 批量提炼（兜底，防会话异常退出导致记忆滞留）
@@ -741,6 +753,14 @@ DEFAULT_REFINE_CONFIG = {
                 # 600 条生产真实 archive 配对标定：0.70 → 精确 95.1% / 召回 84.5%；
                 # 0.85 会漏 42% 真 update（253/600），故不复用 near_dup 灰区值
                 "threshold": 0.70,
+                # 本地档专用相似度阈值（2026-11-30，D-95 补丁）：
+                # None = 回落实例 threshold（**现行为，零回归**）；
+                # 0.30–0.95 内生效，非法值回落 None（等同未配）。
+                # 为什么单独一档：云端标定的 0.70 来自「云端判 merge 的 archive 配对」，
+                # 而本地 4B 的候选配对大量是「短旧 → 长新」扩展型改写，整段余弦天然偏低
+                # （2026-11-30 ab3 实测 0.465/0.530/0.602 全被 0.70 挡回）。
+                # 标定数据与建议值见 worktree `tmp-report.md` 与 D-95 台账。
+                "local_threshold": None,
             },
         },
         "evolve": {
@@ -1832,6 +1852,23 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
                 if (isinstance(thr, (int, float)) and not isinstance(thr, bool)
                         and 0.0 <= float(thr) <= 1.0):
                     dst["l3"]["write_preconditions"]["threshold"] = float(thr)
+                # 本地档专用相似度阈值（2026-11-30，D-95 补丁）：
+                # 未配 / 显式 null / 非法值一律保持 None（运行期回落 threshold，
+                # 现行为零回归）；仅 0.30–0.95 的数值生效。
+                # 注意 bool 是 int 子类，显式排除——True 不能被当成 1.0 写入。
+                lt = wp.get("local_threshold")
+                if lt is None:
+                    dst["l3"]["write_preconditions"]["local_threshold"] = None
+                elif (isinstance(lt, (int, float)) and not isinstance(lt, bool)
+                        and LOCAL_L3_THRESHOLD_MIN <= float(lt) <= LOCAL_L3_THRESHOLD_MAX):
+                    dst["l3"]["write_preconditions"]["local_threshold"] = float(lt)
+                else:
+                    dst["l3"]["write_preconditions"]["local_threshold"] = None
+                    logger.warning(
+                        "local_model.l3.write_preconditions.local_threshold=%r 非法"
+                        "（需 %s–%s 数值）→ 回落 threshold",
+                        lt, LOCAL_L3_THRESHOLD_MIN, LOCAL_L3_THRESHOLD_MAX,
+                    )
         # wiki 自进化本地档（2026-11-30，第三个出网节点）：与 l3 段同款逐键透传。
         # 不在合并白名单 → sgme.yaml / config_update 写的 evolve.enabled 会被静默丢弃。
         ev = lm.get("evolve")

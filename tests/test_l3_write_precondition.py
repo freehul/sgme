@@ -68,16 +68,20 @@ def _base_cfg(cfg: dict, *, prescreen: dict | None = None) -> dict:
 
 
 def _enable_local(cfg: dict, *, max_writes: int = 3, threshold: float = 0.70,
-                  soft_skip: bool = True, preconditions: bool = True) -> dict:
+                  soft_skip: bool = True, preconditions: bool = True,
+                  local_threshold: float | None = None) -> dict:
     lm = cfg["refine"]["local_model"]
     lm["enabled"] = True
     lm["provider"] = "local-extract"
     lm["model"] = "sgme-q3s8"
+    wp = {"enabled": preconditions, "threshold": threshold}
+    if local_threshold is not None:
+        wp["local_threshold"] = local_threshold
     lm["l3"] = {
         "enabled": True,
         "max_write_per_batch": max_writes,
         "soft_skip": soft_skip,
-        "write_preconditions": {"enabled": preconditions, "threshold": threshold},
+        "write_preconditions": wp,
     }
     return cfg
 
@@ -362,3 +366,187 @@ def test_update_with_unknown_candidate_id_downgrades_and_counts(mem_conn, cfg, m
     assert "local_precondition:no_candidate" in result.decisions[0]["reason"]
     assert _archive_count(mem_conn) == 0
     assert sorted(_contents(mem_conn)) == sorted([old_content, new_content])
+
+
+# ---------- 7. local_threshold：未配回落 threshold（2026-11-30，D-95 补丁） ----------
+
+def test_local_threshold_unset_falls_back_to_threshold(mem_conn, cfg, monkeypatch):
+    """未配 local_threshold → 沿用 threshold=0.70（现行为，零回归）。
+
+    0.69 的相似度在 0.70 下必须被拒；若误把 0.69 当成生效阈值就会放行归档。
+    """
+    _base_cfg(cfg)
+    _enable_local(cfg, threshold=0.70)
+    old_content = "旧偏好：周报周五交"
+    new_content = "新偏好：周报周四交"
+    old = _seed(mem_conn, old_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[old_content] = _like(0.69)  # 余弦 0.69 < 0.70
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    settings = l3_adjudicate._local_l3_settings(cfg)
+    assert settings["local_threshold"] is None, "未配必须是 None（回落信号）"
+    assert settings["threshold"] == 0.70
+    assert result.updated == [] and len(result.stored) == 1
+    assert result.precondition_denials == {"similarity": 1}
+    assert _archive_count(mem_conn) == 0
+
+    # 判定依据落 detail_json：真实余弦可按线上分布回算
+    row = mem_conn.execute(
+        "SELECT detail_json FROM local_tier_events WHERE kind='precondition_downgraded'"
+    ).fetchone()
+    assert row is not None
+    detail = json.loads(row[0])
+    wp = detail["write_precondition"]
+    assert wp["threshold"] == 0.7
+    assert wp["candidate_id"] == old
+    assert abs(wp["similarity"] - 0.69) < 0.002
+
+
+# ---------- 8. local_threshold：配置生效（低于 threshold 也放行） ----------
+
+def test_local_threshold_config_enables_merge_below_default(mem_conn, cfg, monkeypatch):
+    """threshold=0.70 + local_threshold=0.60：0.655 的配对必须放行 update 并归档。
+
+    证明调用处真的用了 local_threshold，而不是继续用 0.70。
+    """
+    _base_cfg(cfg)
+    _enable_local(cfg, threshold=0.70, local_threshold=0.60)
+    old_content = "发布窗口：周五下午"
+    new_content = "发布窗口：周五下午四点，需提前一天冻结"
+    old = _seed(mem_conn, old_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[old_content] = _like(0.655)  # 0.60 ≤ 0.655 < 0.70
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    settings = l3_adjudicate._local_l3_settings(cfg)
+    assert settings["local_threshold"] == 0.60
+    assert settings["threshold"] == 0.70
+    assert len(result.updated) == 1, "local_threshold=0.60 下 0.655 必须放行"
+    assert result.precondition_downgraded == 0
+    assert result.archived == [old]
+    arch = _archived(mem_conn)
+    assert len(arch) == 1 and arch[0]["superseded_by"] == result.updated[0]
+
+
+def test_local_threshold_config_still_denies_below_it(mem_conn, cfg, monkeypatch):
+    """local_threshold=0.60 下 0.55 仍必须拒绝——不能把闸门降成「全放行」。"""
+    _base_cfg(cfg)
+    _enable_local(cfg, threshold=0.70, local_threshold=0.60)
+    old_content = "旧部署方式：手动脚本"
+    new_content = "新部署方式：docker compose"
+    old = _seed(mem_conn, old_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[old_content] = _like(0.55)  # < 0.60
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert result.updated == [] and len(result.stored) == 1
+    assert result.precondition_denials == {"similarity": 1}
+    assert _archive_count(mem_conn) == 0
+
+
+# ---------- 9. local_threshold：非法值回落 threshold ----------
+
+@pytest.mark.parametrize("bad", [0.20, 0.29, 0.96, 1.5, True, "0.6", [0.6]])
+def test_invalid_local_threshold_falls_back_to_threshold(mem_conn, cfg, monkeypatch, caplog, bad):
+    """非法 local_threshold 一律回落 threshold=0.70（0.69 仍被拒），且告警可查。"""
+    caplog.set_level(logging.WARNING, logger="sgme.engine.l3_adjudicate")
+    _base_cfg(cfg)
+    _enable_local(cfg, threshold=0.70, local_threshold=bad)
+    old_content = "旧口径：每人 29.9 元"
+    new_content = "新口径：每人 19.9 元"
+    old = _seed(mem_conn, old_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[old_content] = _like(0.69)
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert l3_adjudicate._local_l3_settings(cfg)["local_threshold"] is None
+    assert result.updated == [], f"非法值 {bad!r} 不能生效"
+    assert result.precondition_denials == {"similarity": 1}
+    assert _archive_count(mem_conn) == 0
+    assert "local_threshold" in caplog.text
+
+
+# ---------- 10. config 合并层：区间校验与默认值 ----------
+
+def test_default_config_declares_local_threshold_none():
+    """出厂默认必须是 None（未配语义），否则一升级就改变现网行为。"""
+    assert sgme_config.DEFAULT_REFINE_CONFIG["local_model"]["l3"][
+        "write_preconditions"
+    ]["local_threshold"] is None
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (0.30, 0.30),
+    (0.62, 0.62),
+    (0.95, 0.95),
+    (0.29, None),
+    (0.96, None),
+    (0.0, None),
+    (True, None),
+    ("0.62", None),
+])
+def test_config_merge_validates_local_threshold(raw, expected):
+    """0.30–0.95 数值生效；越界/布尔/字符串回落 None（= 未配）。"""
+    merged = sgme_config._merge_refine_config({
+        "local_model": {"l3": {"write_preconditions": {"local_threshold": raw}}},
+    })
+    assert merged["local_model"]["l3"]["write_preconditions"]["local_threshold"] == expected
+
+
+def test_config_merge_absent_local_threshold_stays_none():
+    merged = sgme_config._merge_refine_config({"local_model": {}})
+    assert merged["local_model"]["l3"]["write_preconditions"]["local_threshold"] is None
+
+
+# ---------- 11. local_threshold 只在本地档生效：云端档零影响 ----------
+
+def test_local_threshold_ignored_when_local_tier_disabled(mem_conn, cfg, monkeypatch):
+    """配了 local_threshold=0.30 但本地档未启用 → 云端路径不受任何前置约束。"""
+    _base_cfg(cfg)
+    lm = cfg["refine"]["local_model"]
+    lm["enabled"] = True
+    lm["provider"] = "local-extract"
+    lm["model"] = "sgme-q3s8"
+    lm["l3"] = {
+        "enabled": False,  # 本地档 L3 未启用 → 走云端链
+        "write_preconditions": {
+            "enabled": True, "threshold": 0.70, "local_threshold": 0.30,
+        },
+    }
+    old_content = "旧目标：每周跑步三次"
+    new_content = "新目标：每周跑步五次"
+    old = _seed(mem_conn, old_content)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[old_content] = [0.0, 1.0]  # 余弦 0.0，本地档下必拒
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert len(result.updated) == 1, "云端档不进写前置分支（D-95 硬口径）"
+    assert result.precondition_downgraded == 0
+    assert result.archived == [old]
+    assert _archive_count(mem_conn) == 1
