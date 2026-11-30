@@ -432,3 +432,89 @@ def test_refine_l1_local_event_written(mem_conn, session_conn, raw_dir, cfg, mon
         "SELECT COUNT(*) AS c FROM local_tier_events WHERE stage='l1'"
     ).fetchone()["c"]
     assert l1_left == 1, "云端档不得写 L1 本地档事件"
+
+
+# ---------- 8. run_id 关联（refine_runs 预留列接线，2026-11-30 收尾） ----------
+
+def test_l1_event_run_id_links_refine_run(mem_conn, session_conn, raw_dir, cfg, monkeypatch):
+    """L1 事件行的 run_id 必须等于本文件本次提炼真实写入的 refine_runs.run_id。
+
+    与前一条用例的区别：这里**不桩 extract_memories**（只桩最底层的 LLM 调用），
+    让逐块记账真实跑一遍——否则 refine_runs 一行都不会有，「run_id 关联」等于
+    在空气上断言（mock 全绿 ≠ 真实链路可用）。
+    """
+    file_id = _l1_setup(session_conn, "f-local-runid")
+    local_cfg = _l1_local_cfg(cfg)
+
+    def fake_call(llm_cfg, prompt, chain_name="refinement", client=None):
+        # 空数组合法（空块）：事件照样落库，run 记账也照样有
+        return "[]", "local-extract", {"prompt_tokens": 7, "completion_tokens": 0,
+                                       "total_tokens": 7}
+
+    monkeypatch.setattr(refine_mod.l2_extraction.llm_chain, "call_with_fallback", fake_call)
+
+    res = refine_mod.refine_file(file_id, mem_conn, session_conn, local_cfg)
+    assert res.status == "refined", f"本地档提炼应成功，实际 {res.status} / {res.error}"
+
+    runs = [dict(r) for r in mem_conn.execute(
+        "SELECT run_id FROM refine_runs WHERE stage='l1_extraction' AND file_id=?",
+        (file_id,),
+    ).fetchall()]
+    assert len(runs) == 1, f"短会话单块 → 应只有 1 条 L1 run，实际 {len(runs)}"
+
+    row = dict(mem_conn.execute(
+        "SELECT * FROM local_tier_events WHERE stage='l1' AND file_id=?", (file_id,)
+    ).fetchone())
+    assert row["run_id"] == runs[0]["run_id"], \
+        "L1 事件行的 run_id 必须指向本文件本次提炼的 refine_runs.run_id"
+
+
+def test_l3_event_run_id_links_batch_run(mem_conn, cfg, monkeypatch):
+    """L3 事件行的 run_id 等于该批 l1_conflict run；拿不到 run_id 时写 NULL 不报错。"""
+    _base_cfg(cfg)
+    _enable_local(cfg)
+
+    old_store = _seed(mem_conn, "旧事实：部署方式 docker compose")
+    old_skip = _seed(mem_conn, "旧偏好：喜欢科幻电影")
+    new_store = "新事实：部署方式改用 systemd"
+    new_skip = "用户说他明天可能想去看电影"
+
+    body = json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old_store],
+         "action": "store", "reason": "新事实无冲突"},
+        {"new_memory_index": 1, "candidate_ids": [old_skip],
+         "action": "skip", "reason": "模型判无变化"},
+    ])
+    _patch_llm(monkeypatch, body)
+
+    l3_adjudicate.resolve_conflicts(
+        [_new(new_store), _new(new_skip)],
+        mem_conn, cfg,
+        bucket_ctx=l3_adjudicate.BucketCtx(bucket_key="file-runid"),
+    )
+
+    runs = [dict(r) for r in mem_conn.execute(
+        "SELECT run_id, provider FROM refine_runs"
+        " WHERE stage='l1_conflict' AND bucket_key=?",
+        ("file-runid",),
+    ).fetchall()]
+    assert len(runs) == 1, f"单批裁决应只有 1 条 run，实际 {len(runs)}"
+    assert runs[0]["provider"] == "fake-provider", "该 run 必须是 LLM 批路径（provider 已回填）"
+
+    rows = [dict(r) for r in mem_conn.execute(
+        "SELECT * FROM local_tier_events WHERE stage='l3'"
+    ).fetchall()]
+    assert {r["kind"] for r in rows} == {"local_decision", "soft_skipped"}
+    assert {r["run_id"] for r in rows} == {runs[0]["run_id"]}, \
+        "L3 事件行的 run_id 必须指向本次裁决那一批的 refine_runs.run_id"
+
+    # 拿不到 run_id（事件未带 / 批号缺失）→ 写 NULL，且绝不抛穿主链
+    l3_adjudicate._flush_local_guard_events(
+        mem_conn, "file-no-run",
+        [{"kind": "local_decision", "index": 0, "reason": "无 run 上下文", "detail": {}}],
+        [], {"provider": "local-extract", "model": "sgme-q3s8"},
+    )
+    orphan = dict(mem_conn.execute(
+        "SELECT * FROM local_tier_events WHERE file_id='file-no-run'"
+    ).fetchone())
+    assert orphan["run_id"] is None, "拿不到 run_id 时必须写 NULL（不编造、不报错）"

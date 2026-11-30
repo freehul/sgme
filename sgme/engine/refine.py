@@ -66,6 +66,32 @@ def _local_fallback_max_attempts(lm: dict | None) -> int:
     return DEFAULT_FALLBACK_MAX_ATTEMPTS
 
 
+def _latest_l1_run_id(mem_conn: sqlite3.Connection, file_id: str) -> str | None:
+    """取本文件最近一条 ``l1_extraction`` run 的 run_id（拿不到返回 None，绝不抛）。
+
+    2026-11-30 收尾：``local_tier_events.run_id`` 预留列此前没有任何写路径填值，
+    事件与 ``refine_runs`` 无法互查（按 run 回算「这条事件是哪次调用产生的」做不到）。
+    逐块记账在 ``l2_extraction`` 内部（每块一条 run），本层只读一次：按
+    ``(file_id, started_at)`` 索引取最新一条——多块文件落到「最后一块」的 run，
+    单块文件就是它本身。
+
+    为什么直接读 SQL：``refine_dao`` 没有按 bucket 取 run 的读口，而本批改动边界
+    （收尾口子）不含 data 层；只读、带索引、单行 LIMIT 1，风险面最小。
+    任何异常（表缺失 / 老库 / 并发）只 DEBUG——审计面不阻塞提炼主链。
+    """
+    try:
+        row = mem_conn.execute(
+            "SELECT run_id FROM refine_runs"
+            " WHERE stage='l1_extraction' AND file_id=?"
+            " ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            (file_id,),
+        ).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        logger.debug("L1 run_id 反查失败（不阻塞）: file=%s", file_id, exc_info=True)
+        return None
+
+
 def _record_local_l1_event(
     mem_conn: sqlite3.Connection,
     file_id: str,
@@ -89,6 +115,7 @@ def _record_local_l1_event(
             stage="l1",
             kind="local_decision",
             file_id=file_id,
+            run_id=_latest_l1_run_id(mem_conn, file_id),
             reason="local_l1_extraction",
             detail={
                 "provider": local_lm.get("provider"),
