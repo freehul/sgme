@@ -43,6 +43,14 @@ refine:
     prompt_version: v029
     chunk_size: 3000
     max_tokens: 3400
+    # —— 可选开关（2026-11-30 补齐注释样例）：以下样例全部是注释，不参与加载；
+    #    默认值 = 代码默认（sgme/config.py 的 refine.local_model 段）。要启用先取消注释。
+    # 本地档单块「空结果」最多问几次（有效 1..3，默认 3 = 与 l2_extraction 重试上限一致）：
+    # l1_max_retries: 3
+    # 空结果/解析失败块回退云端（默认 false = 零云端调用；true 会让该块内容出本机，属显式隐私取舍）：
+    # fallback_on_empty: false
+    # 空块回退云端的有界重试预算（有效 1..3，默认 3；仅 fallback_on_empty=true 时生效）：
+    # fallback_max_attempts: 3
     l3:
       enabled: false
       max_write_per_batch: 3
@@ -50,6 +58,9 @@ refine:
       write_preconditions:
         enabled: true
         threshold: 0.70
+    # wiki 自进化（evolve_extraction）本地档（独立开关，与 L1/L3 同构；默认 false = 恒走云端）：
+    # evolve:
+    #   enabled: false
   batch_scan:
     enabled: true
     interval_min: 60   # 2026-08-20：10→60min，白天减少撞限流频率（会话结束 refine_trigger 仍即时提炼）

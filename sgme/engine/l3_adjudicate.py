@@ -1140,6 +1140,9 @@ def _flush_local_guard_events(
     在四动作分支执行后才写回 ``new_memories[i]["memory_id"]``。循环内只收集
     （记录 index），循环结束统一补 id、一次 executemany——避免 N 次 commit。
 
+    ``run_id``（2026-11-30 收尾）：收集时按批号带上的 ``refine_runs.run_id``，
+    原样落列；没带（事件来源拿不到 run 上下文）→ NULL，绝不编造、也不报错。
+
     审计面纪律：任何异常只 WARNING，绝不阻塞提炼主链（参考 l1_truncated_dao）。
     """
     if not events:
@@ -1160,6 +1163,7 @@ def _flush_local_guard_events(
                 "stage": "l3",
                 "kind": e.get("kind"),
                 "file_id": bucket_key,
+                "run_id": e.get("run_id"),
                 "reason": e.get("reason"),
                 "memory_id": mem_id,
                 "detail": detail,
@@ -2074,7 +2078,10 @@ def resolve_conflicts(
     # 3. 逐批 LLM 裁决（批内 new_memory_index 重映射回全局下标）
     #    L3 规则已决的项直接进 decisions（不送 LLM）
     all_decisions: list[ConflictDecision] = list(l3_rule_decisions.values())
-    for batch in batches:
+    #: 2026-11-30：批号 → 该批 refine_runs.run_id（护栏事件落库时回填关联列；
+    #: 拿不到就是 NULL，不为填值报错）。批号与 batch_of_index 同一套 enumerate 序。
+    batch_run_ids: dict[int, str] = {}
+    for bi, batch in enumerate(batches):
         pv = PromptStore().get("l1_conflict", bucket_ctx)
         prompt = _render_adjudication_text(pv.text, batch.new_memories, batch.candidates,
                                   candidate_fields)
@@ -2089,6 +2096,7 @@ def resolve_conflicts(
             version=pv.version, variant=pv.variant,
             provider="pending", bucket_key=bucket_key,
         )
+        batch_run_ids[bi] = run_id
         _run_done = False
         _batch_counts: dict[str, int] = {}  # T1：批内 action 分布（供收尾日志复用，防二次统计）
 
@@ -2265,6 +2273,8 @@ def resolve_conflicts(
                     local_events.append({
                         "kind": "precondition_downgraded",
                         "index": i,
+                        # 关联该批 refine_runs.run_id（拿不到 → NULL，不阻塞）
+                        "run_id": batch_run_ids.get(batch_of_index[i]),
                         "reason": deny,
                         "detail": {
                             "original_action": action,
@@ -2306,6 +2316,8 @@ def resolve_conflicts(
             local_events.append({
                 "kind": "local_decision",
                 "index": i,
+                # 关联该批 refine_runs.run_id（拿不到 → NULL，不阻塞）
+                "run_id": batch_run_ids.get(batch_of_index[i]),
                 "reason": decision.reason or "",
                 "detail": {
                     "action": action,
@@ -2348,6 +2360,8 @@ def resolve_conflicts(
                 local_events.append({
                     "kind": "soft_skipped",
                     "index": i,
+                    # 关联该批 refine_runs.run_id（拿不到 → NULL，不阻塞）
+                    "run_id": batch_run_ids.get(batch_of_index[i]),
                     "reason": decision.reason or "",
                     "detail": {
                         "action": "skip→store",
