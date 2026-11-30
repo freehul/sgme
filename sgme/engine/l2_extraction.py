@@ -925,6 +925,7 @@ def _extract_chunk_with_retry(
     cache_store_empty: bool = False,
     chunk_index: int = 0,
     chunk_time: str | None = None,
+    empty_retry_max_attempts: int | None = None,
 ):
     """单块提炼 + 退避重试（2026-11-03）。
 
@@ -933,6 +934,9 @@ def _extract_chunk_with_retry(
     绝大多数。重试耗尽仍失败才抛 ``RefineError``，由调用方计入失败块。
 
     退避按 ``backoff_s × 第几次`` 线性递增（第 1 次 5s、第 2 次 10s）。
+
+    ``empty_retry_max_attempts``：透传到单块循环的「空结果」重试上限（缺口三：
+    本地档可配 1 只问一次；None = 现行 3 次）。
     """
     times = max(0, int(retry_times))
     last_err: RefineError | None = None
@@ -946,6 +950,7 @@ def _extract_chunk_with_retry(
                 cache_store_empty=cache_store_empty,
                 chunk_index=chunk_index,
                 chunk_time=chunk_time,  # 2.1 §7.4 块级时间锚：v027+ 模板含 {{chunk_time}}，漏传即整块渲染失败（2026-11-25 生产实锤修复）
+                empty_retry_max_attempts=empty_retry_max_attempts,
             )
         except RefineError as e:
             last_err = e
@@ -984,6 +989,7 @@ def extract_memories(
     cache_enabled: bool = False,
     cache_store_empty: bool = False,
     chunk_ts: list[str | None] | None = None,
+    empty_retry_max_attempts: int | None = None,
 ) -> tuple[list[dict], str, dict]:
     """完整 L1 提取：render → call_with_fallback → parse。
 
@@ -1027,6 +1033,7 @@ def extract_memories(
             cache_store_empty=cache_store_empty,
             chunk_index=0,
             chunk_time=chunk_times[0] if chunk_times else None,
+            empty_retry_max_attempts=empty_retry_max_attempts,
         )
         _tag_chunk_ts(memories, chunk_ts[0] if chunk_ts else None)
         return memories, provider, meta
@@ -1052,6 +1059,7 @@ def extract_memories(
                 cache_store_empty=cache_store_empty,
                 chunk_index=idx,
                 chunk_time=chunk_times[idx] if idx < len(chunk_times) else None,
+                empty_retry_max_attempts=empty_retry_max_attempts,
             )
             chunk_metas.append(meta)
         except RefineError as e:
@@ -1268,6 +1276,7 @@ def _extract_memories_chunk(
     cache_store_empty: bool = False,
     chunk_index: int = 0,
     chunk_time: str | None = None,
+    empty_retry_max_attempts: int | None = None,
 ) -> tuple[list[dict], str, dict]:
     """单块 L1 提取（PromptStore 版本 + refine_run 逐块记录）。
 
@@ -1325,6 +1334,16 @@ def _extract_memories_chunk(
     # 依据：空产出多为抖动（同内容 fresh 调用可产出记忆），多一次带提示的重试能捞回；
     # 空结果不再进缓存后，「只重试一次」的容错也相应放宽。
     max_attempts = 3
+    # 缺口三（2026-11-30）：**空结果**重试上限可单独收窄（本地档 l1_max_retries）：
+    # 4B 对部分块连返 []，现行每轮都加提示重问、单块耗时 ×3。None = 与
+    # max_attempts 同口径（云端档 / 未配置 = 完全零行为变化）；1 = 空数组直接返回。
+    # 解析失败重试仍按 max_attempts，不受本上限影响。
+    empty_attempts = max_attempts
+    if empty_retry_max_attempts is not None:
+        try:
+            empty_attempts = min(max_attempts, max(1, int(empty_retry_max_attempts)))
+        except (TypeError, ValueError):
+            empty_attempts = max_attempts
     lang_retries = 0
     max_lang_retries = 1  # 语言漂移：额外允许 1 次（2026-09-12）
     last_error: Exception | None = None
@@ -1406,7 +1425,7 @@ def _extract_memories_chunk(
             conv_chars = len(conversation) if isinstance(conversation, str) else sum(
                 len(c) for c in conversation
             )
-            if not memories and attempt < max_attempts and conv_chars >= EMPTY_RETRY_MIN_CONV_CHARS:
+            if not memories and attempt < empty_attempts and conv_chars >= EMPTY_RETRY_MIN_CONV_CHARS:
                 logger.warning("L1 空结果 (attempt=%s)，加提示重试", attempt)
                 prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time) + \
                     "\n\n# 注意\n上次输出为空数组 []，但对话中可能仍有值得长期保存的记忆。" \

@@ -716,6 +716,10 @@ DEFAULT_REFINE_CONFIG = {
         "prompt_version": "",      # 钉版提示词（如 v029）；空 = 跟随 manifest active
         "chunk_size": 3000,        # 与训练/评测口径一致（云端档 6000）
         "max_tokens": 3400,        # 8K 上下文下的输出预算
+        # 本地档单块「空结果」最多问几次（缺口三，2026-11-30）。默认 3 = 现行
+        # l2_extraction 的 max_attempts（零行为变化）；4B 对部分块连返 [] 时每次
+        # 都加提示重问，单块耗时 ×3，本地档可配 1 → 只问一次。仅本地档生效。
+        "l1_max_retries": 3,
         "l3": {
             "enabled": False,      # L3 裁决本地档（独立开关，晚于 L1 上线）
             "max_write_per_batch": 3,   # 单批合并上限（治 21% 过度合并）
@@ -1778,6 +1782,11 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
             val = lm.get(key)
             if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
                 dst[key] = val
+        # 缺口三（2026-11-30）：本地档空结果最多问几次。有效范围 1..3（>3 无意义：
+        # 解析重试循环上限就是 3）；非法/越界 → 保持默认 3（零行为变化）。
+        lr = lm.get("l1_max_retries")
+        if isinstance(lr, int) and not isinstance(lr, bool) and 1 <= lr <= 3:
+            dst["l1_max_retries"] = lr
         l3 = lm.get("l3")
         if isinstance(l3, dict):
             if isinstance(l3.get("enabled"), bool):

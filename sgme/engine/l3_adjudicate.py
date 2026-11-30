@@ -112,10 +112,15 @@ class AdjudicationResult:
     #: 口径 P1（2026-11-29）L3 本地档观测计数（**不新增库表/列**，仅进程内 + 日志）：
     #: - local_decisions：本次由本地 LLM 档产出裁决的新记忆数（规则已决/无候选项不计）；
     #: - precondition_downgraded：update/merge 被写动作硬前置降级为 store 的条数；
+    #: - precondition_denials：上述降级按**拒绝原因**分桶（缺口二，2026-11-30）——
+    #:   ``{no_candidate|embed_unavailable|similarity|dimension|batch_cap: n}``。
+    #:   no_candidate 是真链路实测形态（模型给 update 但 candidate_ids 空/不可解析），
+    #:   此前只涨总数、不区分原因，事后无法回算「重复率被哪一类推高」；
     #: - soft_skipped：本地判 skip 但 soft_skip=true → 落 needs_review=1 的条数
     #:   （不计入 stored/skipped，独立口径供事后回算）。
     local_decisions: int = 0
     precondition_downgraded: int = 0
+    precondition_denials: dict = field(default_factory=dict)
     soft_skipped: int = 0
 
 
@@ -1080,6 +1085,45 @@ def _record_no_candidate_run(
     RefineRunRecorder.finish(
         mem_conn, run_id, memories_count=stored_n,
         action_counts={"no_candidate_store": stored_n}, status="ok", error=None,
+    )
+
+
+def _record_local_precondition_run(
+    mem_conn: sqlite3.Connection,
+    bucket_key: str,
+    denials: dict,
+    bucket_ctx,
+) -> None:
+    """缺口二（2026-11-30）：本地档写前置降级按**原因**独立记账（有信号才写）。
+
+    背景：真链路实测模型给 ``action=update`` 但 ``candidate_ids`` 为空 → 前置判
+    ``no_candidate`` 后降级 store。方向安全（重复而非误合），但此前只涨
+    ``precondition_downgraded`` 总数、不区分原因，事后无法回算「重复率被哪一类
+    推高」，日志里也只是一行 INFO。
+
+    与 ``_record_prescreen_skip_run`` / ``_record_empty_pool_run`` / ``_record_l3_rules_run``
+    同型：provider="local_precondition"，action_counts=
+    ``{f"local_precondition_{reason}": n}``，memories_count=降级条数。
+    **有降级才写**（无信号不产噪音）；denials 里的 0 值键跳过。
+    """
+    counts = {
+        f"local_precondition_{reason}": int(n)
+        for reason, n in (denials or {}).items()
+        if isinstance(n, int) and n > 0
+    }
+    if not counts:
+        return
+    from sgme.data.refine_dao import RefineRunRecorder
+
+    pv = PromptStore().get("l1_conflict", bucket_ctx)
+    run_id = RefineRunRecorder.start(
+        mem_conn, file_id=bucket_key, stage="l1_conflict",
+        version=pv.version, variant=pv.variant,
+        provider="local_precondition", bucket_key=bucket_key,
+    )
+    RefineRunRecorder.finish(
+        mem_conn, run_id, memories_count=sum(counts.values()),
+        action_counts=counts, status="ok", error=None,
     )
 
 
@@ -2167,6 +2211,11 @@ def resolve_conflicts(
                     batch_writes[batch_of_index[i]] += 1
                 else:
                     result.precondition_downgraded += 1
+                    # 缺口二（2026-11-30）：按拒绝原因分桶——no_candidate（模型给
+                    # update/merge 但 candidate_ids 空或不可解析）此前只涨总数、无
+                    # 法回算，且日志看不出是哪一类在推高重复率。
+                    result.precondition_denials[deny] = \
+                        result.precondition_denials.get(deny, 0) + 1
                     reason = (
                         f"{reason} | local_precondition:{deny}" if reason
                         else f"local_precondition:{deny}"
@@ -2176,6 +2225,15 @@ def resolve_conflicts(
                         "deny=%s candidates=%d",
                         i, action, deny, len(decision.candidate_ids or []),
                     )
+                    if deny == "no_candidate":
+                        # 真链路实测形态（验收 §四.1）：方向安全但必须可观测，
+                        # 提升为 WARNING 便于日志侧按原因计数。
+                        logger.warning(
+                            "L3 本地档写前置：模型给出 action=%s 但 candidate_ids "
+                            "为空/不可解析 → 明确降级 store（new_memory#%d），"
+                            "不计 update/merge",
+                            action, i,
+                        )
                     action = "store"
             # C. skip 软跳过：本地档判 skip 且 soft_skip=true → **不丢弃**，
             #    以 needs_review=1 落库（不进注入/检索，属「延迟入库」）；云端档不变。
@@ -2291,14 +2349,18 @@ def resolve_conflicts(
     # T-321：无候选默认 store 独立留痕（有信号才写——此后「记忆已落库但零裁决
     # 记录」不再可能出现：至少有一条 no_candidate run 承载）
     _record_no_candidate_run(mem_conn, bucket_key, no_cand_store_n, bucket_ctx)
+    # 缺口二（2026-11-30）：本地档写前置降级按原因独立记账（no_candidate 等，
+    # 有降级才写；云端档恒为空 dict，零影响）
+    _record_local_precondition_run(mem_conn, bucket_key, result.precondition_denials, bucket_ctx)
 
     # 本地档观测汇总（一行；不新增库表/列，供日志侧回算护栏触发率）
     if local_l3_on:
         logger.info(
             "L3 本地档汇总: tier=local provider=%s model=%s local_decisions=%d "
-            "precondition_downgraded=%d soft_skipped=%d",
+            "precondition_downgraded=%d precondition_denials=%s soft_skipped=%d",
             lm.get("provider"), lm.get("model"),
-            result.local_decisions, result.precondition_downgraded, result.soft_skipped,
+            result.local_decisions, result.precondition_downgraded,
+            dict(result.precondition_denials), result.soft_skipped,
         )
 
     logger.info(
