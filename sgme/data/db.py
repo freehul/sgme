@@ -92,6 +92,40 @@ CREATE INDEX IF NOT EXISTS idx_skill_nom_created ON skill_nominations(created_at
 CREATE INDEX IF NOT EXISTS idx_skill_nom_status ON skill_nominations(status);
 """
 
+# ---------- 本地提炼档护栏事件台账（2026-11-30） ----------
+# 背景：口径 P1 的三类护栏计数（local_decisions / precondition_downgraded /
+# soft_skipped）此前只在进程内变量与日志里——重启即归零，也无法按文件/原因做
+# 事后统计（验收-本地提炼档 §七 已知缺口）。本表把「哪次提炼、哪个阶段、什么
+# 原因、哪条记忆」逐条落库，供健康/看板与周会复盘回算。
+#
+# 口径：
+#   stage  l1（L1 抽提）/ l3（L3 裁决，原 L1.5）/ evolve（wiki 自进化）
+#   kind   local_decision          本地档做出的裁决（L3 逐条；L1 按文件一次）
+#          precondition_downgraded  本地档 update/merge 被写动作硬前置降级为 store
+#          soft_skipped             本地判 skip 但 soft_skip=true → needs_review=1 落库
+#   reason 人可读原因 / 拒绝原因（similarity / dimension / no_candidate / batch_cap 等）
+#   detail_json 扩展信息（action、candidate_ids、provider/model、计数等，JSON 对象）
+#
+# 追加式审计表（append-only），只增不改不删；清理策略随 raw 冷归档，本模块不负责删除。
+# 独立常量 + 拼进 MEMORY_DDL + 独立迁移函数：与 MEMORY_2_1_TABLES_DDL 同款
+# 「单一 SQL 真源、两处调用」模式（新库由 MEMORY_DDL 建，老库由迁移函数补齐）。
+MEMORY_LOCAL_TIER_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS local_tier_events (
+  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT,                 -- refine_runs.run_id 预留关联（当前写路径未接线，可为空）
+  file_id TEXT,                -- 提炼文件 / bucket_key（按文件反查的锚点）
+  stage TEXT NOT NULL
+        CHECK (stage IN ('l1', 'l3', 'evolve')),
+  kind TEXT NOT NULL
+        CHECK (kind IN ('local_decision', 'precondition_downgraded', 'soft_skipped')),
+  reason TEXT,                 -- 人可读原因 / 拒绝原因（similarity、batch_cap 等）
+  memory_id TEXT,              -- 关联记忆（软跳过=落库后的新 id；可空）
+  detail_json TEXT,            -- 扩展 JSON（action / candidate_ids / provider / model ...）
+  created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_lte_stage_kind ON local_tier_events(stage, kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lte_file ON local_tier_events(file_id, created_at DESC);
+"""
+
 # memory.db 建表 DDL（v1 基础六表 + v2 向量/信号表 + v3 refine_runs/prompt_version + v4 content_seg）
 MEMORY_DDL = """
 CREATE TABLE IF NOT EXISTS dimension_registry (
@@ -288,7 +322,7 @@ CREATE TABLE IF NOT EXISTS near_dup_quarantine (
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_matched ON near_dup_quarantine(matched_memory_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON near_dup_quarantine(status);
-""" + MEMORY_2_1_TABLES_DDL
+""" + MEMORY_2_1_TABLES_DDL + MEMORY_LOCAL_TIER_EVENTS_DDL
 
 # ============ SGME 2.0 迁移阶段 1：正式表与审计表 DDL（2026-11-04）============
 # 独立常量（照 DEMANDS_DDL 先例）：由 connect_memory 的 _migrate_2_0_tables 显式
@@ -881,6 +915,8 @@ def connect_memory(data_dir: str | Path | None = None) -> sqlite3.Connection:
     # 记忆九列与索引由上面的 _migrate_memory_2_0_columns 承载（架构 v1.1 修订：
     # 不另建 _migrate_memory_2_1_columns，避免同一份列清单两处漂移）。
     _migrate_2_1_tables(conn)
+    # 2026-11-30：本地档护栏事件台账（老库补表；新库同一条 DDL 真源）。
+    _migrate_local_tier_events_table(conn)
     return conn
 
 
@@ -1899,6 +1935,21 @@ def _migrate_memory_2_0_columns(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_mem_scope_role "
             "ON memories(scope, owner_role_id, status)"
         )
+    conn.commit()
+
+
+def _migrate_local_tier_events_table(conn: sqlite3.Connection) -> None:
+    """老库迁移（2026-11-30）：建本地档护栏事件台账 ``local_tier_events`` + 两索引。
+
+    背景：本地提炼档三类护栏计数（``local_decisions`` /
+    ``precondition_downgraded`` / ``soft_skipped``）此前只在进程内变量与日志里，
+    重启即归零、事后无法按文件/原因统计（验收-本地提炼档 §七 已知缺口）。
+
+    DDL 只有一份真源 ``MEMORY_LOCAL_TIER_EVENTS_DDL``：新库随 ``MEMORY_DDL`` 建，
+    老库由本函数补齐（``CREATE ... IF NOT EXISTS``，重复启动无副作用）。表为
+    append-only 审计面，不做存量回填（存量计数从未落过库，无从回填也不该编造）。
+    """
+    conn.executescript(MEMORY_LOCAL_TIER_EVENTS_DDL)
     conn.commit()
 
 
