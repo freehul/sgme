@@ -21,6 +21,7 @@ from typing import Any
 
 from sgme.data import evolve_dao
 from sgme.data import wiki_dao
+from sgme.engine import local_tier
 from sgme.llm import chain as llm_chain
 from sgme.operations.errors import OperationResult
 from sgme.operations.wiki import create_page as create_page_operation
@@ -48,6 +49,23 @@ def _llm_call(llm_cfg: dict, prompt: str) -> str:
     """
     text, _provider, _usage = llm_chain.call_with_fallback(llm_cfg, prompt, chain_name="refinement")
     return text
+
+
+def _local_tier_cfg(cfg: dict | None) -> dict:
+    """取含 ``refine.local_model`` 的配置（本地档判定用）。
+
+    HTTP/MCP 入口目前只把 llm 段传进来（``app.state.cfg["llm"]``），拿不到 refine 段，
+    故支持两条路：
+    - 调用方传完整运行时 cfg（含 refine）→ 直接用（推荐：新增入口一律这么传）；
+    - 未传 → 读一次落盘 sgme.yaml 的 refine 段（config_update 已落盘，读到的与运行态一致）。
+
+    缺省配置 = 本地档全关（``DEFAULT_REFINE_CONFIG``），行为与改造前一致。
+    """
+    if isinstance(cfg, dict) and isinstance(cfg.get("refine"), dict):
+        return cfg
+    from sgme import config as sgme_config
+
+    return {"refine": sgme_config.load_sgme_config().get("refine") or {}}
 
 
 # ---------- 内部 ----------
@@ -145,6 +163,7 @@ def evolve_trigger(
     limit: int = 5,
     min_rounds: int = 5,
     data_dir: str | None = None,
+    cfg: dict | None = None,
 ) -> OperationResult:
     """自进化触发（W4 方案 v0.3 §5.4）。
 
@@ -152,6 +171,10 @@ def evolve_trigger(
       缺省 → 扫 raw_files 中不在 wiki_evolve 的会话（独立游标）
     - 费用门禁：会话消息块 < min_rounds → skipped（不调 LLM）
     - LLM 提炼 → 规则闸门 → 写入（append/create）→ 审计
+    - cfg：完整运行时配置（含 refine 段，本地档判定用）；缺省读落盘 refine 段。
+      ``refine.local_model.evolve.enabled=true`` 时只把 refinement 链换成本地单节点
+      （口径 P1 内容零出本机），原 llm_cfg 不动；配置不完整 → deferred + 告警，
+      不调 LLM、不登记 wiki_evolve（保持待处理）、**不回退云端**。
     """
     if session_key:
         if evolve_dao.has_run(conn_wiki, session_key):
@@ -170,6 +193,34 @@ def evolve_trigger(
             if r["session_key"] and not evolve_dao.has_run(conn_wiki, r["session_key"])
         ][:limit]
 
+    # 本地档判定（口径 P1，2026-11-30）：wiki 自进化是第三个出网节点，与 L1/L3 同构。
+    # - 启用 → 只把 refinement 链换成本地单节点（build_local_llm_cfg 返回深拷贝，
+    #   原 llm_cfg 不动，answer/care 等其余链路不受影响）；
+    # - reason 非空 = 点名本地档但 provider/model 不完整 → 逐会话 deferred + ERROR：
+    #   不调 LLM、不登记 wiki_evolve（保持待处理，后续触发可重试）、**绝不回退云端**。
+    tier_cfg = _local_tier_cfg(cfg)
+    local_on, local_reason = local_tier.evolve_status(tier_cfg)
+    local_llm_cfg: dict | None = None
+    if local_reason:
+        logger.error(
+            "wiki 自进化本地档配置不可用（不调 LLM、不降级云端，保持待处理）: %s",
+            local_reason,
+        )
+    elif local_on:
+        lm = local_tier.local_model_cfg(tier_cfg)
+        try:
+            local_llm_cfg = local_tier.build_local_llm_cfg(llm_cfg, lm)
+        except local_tier.LocalTierError as e:
+            local_reason = str(e)
+            logger.error(
+                "wiki 自进化本地档链构造失败（不调 LLM、不降级云端，保持待处理）: %s", e,
+            )
+        else:
+            logger.info(
+                "wiki 自进化走本地档: tier=local provider=%s model=%s",
+                lm.get("provider"), lm.get("model"),
+            )
+
     processed: list[dict] = []
     for sk in candidates:
         row = conn_session.execute(
@@ -186,11 +237,25 @@ def evolve_trigger(
             processed.append({"session_key": sk, "status": "skipped"})
             continue
 
+        # 本地档配置不全 → 延后 + 告警（不登记 wiki_evolve = 保持待处理可重试；
+        # 绝不静默回退云端：内容零出本机是硬口径）
+        if local_reason:
+            logger.error(
+                "wiki 自进化 deferred（本地档配置不完整，session=%s）: %s", sk, local_reason,
+            )
+            processed.append({
+                "session_key": sk,
+                "status": "deferred",
+                "error": f"local_tier_unavailable: {local_reason}"[:200],
+            })
+            continue
+
         # LLM 提炼（一次调用；失败 → error 审计，不抛）
         try:
             prompt = _load_prompt("evolve_extraction")
             raw = _llm_call(
-                llm_cfg, prompt + "\n\n<session>\n" + content[:6000] + "\n</session>"
+                local_llm_cfg if local_llm_cfg is not None else llm_cfg,
+                prompt + "\n\n<session>\n" + content[:6000] + "\n</session>",
             )
             entries = _parse_entries(raw)
         except Exception as e:

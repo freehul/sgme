@@ -701,8 +701,9 @@ DEFAULT_REFINE_CONFIG = {
     # 此时 agent 声明模型降为备用。provider 必须在 providers.yaml 有连接。
     "llm_override": {},
     # 本地提炼档（2026-11-29，口径：P1 内容零出本机）
-    # 目的不是省钱，是让会话原文 / 记忆内容 / 提炼产物**零出本机**：L1 抽提与 L3 裁决
-    # 各有一个独立开关，默认全关（关 = 行为与云端档字节一致）。
+    # 目的不是省钱，是让会话原文 / 记忆内容 / 提炼产物**零出本机**：L1 抽提、L3 裁决、
+    # wiki 自进化（evolve_extraction）三个出网节点各有一个独立开关，默认全关
+    # （关 = 行为与云端档字节一致）。
     # ⚠️ 与 llm_override 的关系：生产 refine.llm_override 把提炼主链钉死在云端，而
     # resolve 规则 1 是 override 优先——本地档必须在 apply_llm_override **之前**分档，
     # 且显式跳过 override 与 agent_model，否则本地档永不生效、而且测试可能全绿
@@ -727,6 +728,11 @@ DEFAULT_REFINE_CONFIG = {
                 # 0.85 会漏 42% 真 update（253/600），故不复用 near_dup 灰区值
                 "threshold": 0.70,
             },
+        },
+        "evolve": {
+            # wiki 自进化（evolve_extraction）本地档（独立开关，与 L1/L3 同构）。
+            # 默认 false = 恒走云端 refinement 链（与改造前字节一致）。
+            "enabled": False,
         },
     },
     # 块级失败容忍度（2026-11-03）：单块提炼失败时，整份文件是否还算提炼完成。
@@ -1795,6 +1801,11 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
                 if (isinstance(thr, (int, float)) and not isinstance(thr, bool)
                         and 0.0 <= float(thr) <= 1.0):
                     dst["l3"]["write_preconditions"]["threshold"] = float(thr)
+        # wiki 自进化本地档（2026-11-30，第三个出网节点）：与 l3 段同款逐键透传。
+        # 不在合并白名单 → sgme.yaml / config_update 写的 evolve.enabled 会被静默丢弃。
+        ev = lm.get("evolve")
+        if isinstance(ev, dict) and isinstance(ev.get("enabled"), bool):
+            dst["evolve"]["enabled"] = ev["enabled"]
         base["local_model"] = dst
     return base
 
