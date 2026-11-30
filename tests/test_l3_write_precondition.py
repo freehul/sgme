@@ -69,7 +69,8 @@ def _base_cfg(cfg: dict, *, prescreen: dict | None = None) -> dict:
 
 def _enable_local(cfg: dict, *, max_writes: int = 3, threshold: float = 0.70,
                   soft_skip: bool = True, preconditions: bool = True,
-                  local_threshold: float | None = None) -> dict:
+                  local_threshold: float | None = None,
+                  dimension_escape: float | None = None) -> dict:
     lm = cfg["refine"]["local_model"]
     lm["enabled"] = True
     lm["provider"] = "local-extract"
@@ -77,6 +78,8 @@ def _enable_local(cfg: dict, *, max_writes: int = 3, threshold: float = 0.70,
     wp = {"enabled": preconditions, "threshold": threshold}
     if local_threshold is not None:
         wp["local_threshold"] = local_threshold
+    if dimension_escape is not None:
+        wp["dimension_escape_similarity"] = dimension_escape
     lm["l3"] = {
         "enabled": True,
         "max_write_per_batch": max_writes,
@@ -550,3 +553,172 @@ def test_local_threshold_ignored_when_local_tier_disabled(mem_conn, cfg, monkeyp
     assert result.precondition_downgraded == 0
     assert result.archived == [old]
     assert _archive_count(mem_conn) == 1
+
+
+# ---------- 12. dimension_escape：未配 → 维度不交集仍拒绝（现行为，零回归） ----------
+
+def _dim_mismatch_inputs(mem_conn, new_content: str, cand_content: str, *, new_dims, cand_dims,
+                         sim: float):
+    """维度不交集配对：向量预筛把候选召回，embedding 精确控制余弦。"""
+    old = _seed(mem_conn, cand_content, dims=cand_dims)
+    _EMBED_MAP[new_content] = [1.0, 0.0]
+    _EMBED_MAP[cand_content] = _like(sim)
+    return old
+
+
+def _prescreen_dim_mismatch(monkeypatch, cand_id: str, cand_content: str):
+    """候选池只给一条维度不交集的候选（维度 OR 召回不可能命中，必须走向量预筛）。"""
+    def fake_search(conn, vec, limit=10, **kwargs):
+        if limit == 1:  # near_dup 查询（落库守卫）→ 无命中
+            return []
+        return [{"memory_id": cand_id, "content": cand_content, "score": 0.99}]
+
+    monkeypatch.setattr(vector_mod, "vector_search", fake_search)
+
+
+def test_dimension_escape_unset_still_denies_dimension_mismatch(mem_conn, cfg, monkeypatch):
+    """未配逃生门 → 维度不交集一律降级 store（相似度再高也不放行）。"""
+    _base_cfg(cfg, prescreen={"enabled": True, "vector_top_k": 5, "dimension_top_n": 5,
+                              "fallback": "full_recall"})
+    _enable_local(cfg, threshold=0.70)  # 不配 dimension_escape_similarity
+    cand_content = "家属协同需升级"
+    new_content = "家属端升级"
+    old = _dim_mismatch_inputs(
+        mem_conn, new_content, cand_content,
+        new_dims=["goals"], cand_dims=["preferences"], sim=0.99,
+    )
+    _prescreen_dim_mismatch(monkeypatch, old, cand_content)
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert result.updated == [] and result.archived == []
+    assert len(result.stored) == 1
+    assert result.precondition_denials == {"dimension": 1}
+    assert "local_precondition:dimension" in result.decisions[0]["reason"]
+    assert _archive_count(mem_conn) == 0
+    assert sorted(_contents(mem_conn)) == sorted([cand_content, new_content])
+
+
+# ---------- 13. dimension_escape：相似度 ≥ 逃生门 → 维度不交集也放行 update ----------
+
+def test_dimension_escape_allows_update_above_gate(mem_conn, cfg, monkeypatch):
+    """逃生门 0.75 + 余弦 0.78 + 维度不交集 → 放行 update 并真实归档。"""
+    _base_cfg(cfg, prescreen={"enabled": True, "vector_top_k": 5, "dimension_top_n": 5,
+                              "fallback": "full_recall"})
+    _enable_local(cfg, threshold=0.70, dimension_escape=0.75)
+    cand_content = "家属协同需升级"
+    new_content = "家属端升级"
+    old = _dim_mismatch_inputs(
+        mem_conn, new_content, cand_content,
+        new_dims=["goals"], cand_dims=["preferences"], sim=0.78,
+    )
+    _prescreen_dim_mismatch(monkeypatch, old, cand_content)
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert len(result.updated) == 1, "相似度 ≥ 逃生门必须放行维度不交集的 update"
+    new_id = result.updated[0]
+    assert result.precondition_downgraded == 0
+    assert result.archived == [old]
+    assert "local_precondition:dimension_escape" in result.decisions[0]["reason"]
+
+    # ---- 判定依据落库（审计面可按线上分布回算） ----
+    row = mem_conn.execute(
+        "SELECT detail_json FROM local_tier_events WHERE kind='local_decision'"
+    ).fetchone()
+    assert row is not None, "逃生门放行必须落 local_decision 事件"
+    ev = json.loads(row[0])["dimension_escape"]
+    assert ev["threshold"] == 0.75
+    assert ev["candidates"][0]["candidate_id"] == old
+    assert abs(ev["candidates"][0]["similarity"] - 0.78) < 0.002
+
+    # ---- 数据库真实落库结果 ----
+    assert _contents(mem_conn) == [new_content]
+    arch = _archived(mem_conn)
+    assert len(arch) == 1
+    assert arch[0]["memory_id"] == old
+    assert arch[0]["superseded_by"] == new_id
+
+
+# ---------- 14. dimension_escape：相似度未达逃生门 → 仍拒绝 ----------
+
+def test_dimension_escape_below_gate_still_denies(mem_conn, cfg, monkeypatch):
+    """逃生门 0.75 + 余弦 0.70（≥ 阈值但 < 逃生门）→ 两个门槛未同时满足，仍拒绝。"""
+    _base_cfg(cfg, prescreen={"enabled": True, "vector_top_k": 5, "dimension_top_n": 5,
+                              "fallback": "full_recall"})
+    _enable_local(cfg, threshold=0.70, dimension_escape=0.75)
+    cand_content = "家属协同需升级"
+    new_content = "家属端升级"
+    old = _dim_mismatch_inputs(
+        mem_conn, new_content, cand_content,
+        new_dims=["goals"], cand_dims=["preferences"], sim=0.70,
+    )
+    _prescreen_dim_mismatch(monkeypatch, old, cand_content)
+
+    _patch_llm(monkeypatch, json.dumps([
+        {"new_memory_index": 0, "candidate_ids": [old], "action": "update",
+         "reason": "模型判更新"},
+    ]))
+    result = l3_adjudicate.resolve_conflicts([_new(new_content)], mem_conn, cfg)
+
+    assert result.updated == [] and result.archived == []
+    assert len(result.stored) == 1
+    assert result.precondition_denials == {"dimension": 1}
+    assert "local_precondition:dimension" in result.decisions[0]["reason"]
+    assert _archive_count(mem_conn) == 0
+    assert sorted(_contents(mem_conn)) == sorted([cand_content, new_content])
+
+    # ---- 拒绝依据落 detail_json：真实余弦 0.70 与逃生门 0.75 都可回算 ----
+    row = mem_conn.execute(
+        "SELECT detail_json FROM local_tier_events WHERE kind='precondition_downgraded'"
+    ).fetchone()
+    assert row is not None
+    wp = json.loads(row[0])["write_precondition"]
+    assert wp["dimension_escape_threshold"] == 0.75
+    assert abs(wp["similarity"] - 0.70) < 0.002
+
+
+# ---------- 15. config 合并层：dimension_escape_similarity 默认值与区间校验 ----------
+
+def test_default_config_declares_dimension_escape_none():
+    """出厂默认必须是 None（不启用），否则一升级就改变现网行为。"""
+    assert sgme_config.DEFAULT_REFINE_CONFIG["local_model"]["l3"][
+        "write_preconditions"
+    ]["dimension_escape_similarity"] is None
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (0.50, 0.50),
+    (0.75, 0.75),
+    (0.99, 0.99),
+    (0.49, None),
+    (1.0, None),
+    (0, None),
+    (True, None),
+    ("0.75", None),
+])
+def test_config_merge_validates_dimension_escape(raw, expected):
+    """0.50–0.99 数值生效；越界/布尔/字符串回落 None（= 不启用逃生门）。"""
+    merged = sgme_config._merge_refine_config({
+        "local_model": {"l3": {"write_preconditions": {
+            "dimension_escape_similarity": raw,
+        }}},
+    })
+    assert merged["local_model"]["l3"]["write_preconditions"][
+        "dimension_escape_similarity"
+    ] == expected
+
+
+def test_config_merge_absent_dimension_escape_stays_none():
+    merged = sgme_config._merge_refine_config({"local_model": {}})
+    assert merged["local_model"]["l3"]["write_preconditions"][
+        "dimension_escape_similarity"
+    ] is None

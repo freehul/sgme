@@ -298,9 +298,10 @@ def _merge_l3_config(user_cfg: dict | None) -> dict:
     只认 `rules` 下的已知键，其余忽略（与其它段同一口径：未知键不落到运行期）。
 
     注：本地档写前置（``refine.local_model.l3.write_preconditions``，含
-    ``local_threshold``）**不属于本段**（本段只承载 ``l3.rules``），其合并校验在
-    ``_merge_refine_config``——写到 ``l3:`` 段会被运行期读取方
-    ``_local_l3_settings`` 完全忽略（B121 系列静默丢弃缺陷的同类陷阱）。
+    ``local_threshold`` 与 ``dimension_escape_similarity``）**不属于本段**
+    （本段只承载 ``l3.rules``），其合并校验在 ``_merge_refine_config``——写到
+    ``l3:`` 段会被运行期读取方 ``_local_l3_settings`` 完全忽略（B121 系列静默
+    丢弃缺陷的同类陷阱）。
     """
     base = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_L3_CONFIG.items()}
     if not isinstance(user_cfg, dict):
@@ -679,6 +680,13 @@ DEFAULT_L3_ADJUDICATE_CONFIG = {
 LOCAL_L3_THRESHOLD_MIN = 0.30
 LOCAL_L3_THRESHOLD_MAX = 0.95
 
+#: 维度逃生门（dimension_escape_similarity）的有效区间（2026-11-30）。
+#: 语义：本地档写前置里，相似度 ≥ 该值时可绕过「维度必须交集」这一条；
+#: 0.50 = 再低就和随机配对噪声区分不开（实测 0.750 的误拒是本项起因）；
+#: 0.99 = 高于它等于恒不启用，故不接受。config 合并与 engine 兜底共用这对常量。
+LOCAL_L3_DIMENSION_ESCAPE_MIN = 0.50
+LOCAL_L3_DIMENSION_ESCAPE_MAX = 0.99
+
 # 提炼调度默认兜底（2026-08-04 新增：文件到达联动 + Batch 兜底扫描）
 # refine_on_append：append 写入后是否立即触发该文件提炼（默认关——高频写入场景每轮提炼浪费）
 # batch_scan.enabled：内部定时器扫 status=new 批量提炼（兜底，防会话异常退出导致记忆滞留）
@@ -761,6 +769,12 @@ DEFAULT_REFINE_CONFIG = {
                 # （2026-11-30 ab3 实测 0.465/0.530/0.602 全被 0.70 挡回）。
                 # 标定数据与建议值见 worktree `tmp-report.md` 与 D-95 台账。
                 "local_threshold": None,
+                # 维度逃生门（2026-11-30）：相似度 ≥ 此值时，update/merge 即使
+                # 维度不交集也放行（解决实测「余弦 0.750 已过阈值，却被维度交集
+                # 挡回 store」的误拒）。**默认 None = 不启用，零行为变化**；
+                # 0.50–0.99 内生效，非法值回落 None（等同未配）。
+                # 放行仍需同时满足生效相似度阈值（threshold / local_threshold）。
+                "dimension_escape_similarity": None,
             },
         },
         "evolve": {
@@ -1868,6 +1882,23 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
                         "local_model.l3.write_preconditions.local_threshold=%r 非法"
                         "（需 %s–%s 数值）→ 回落 threshold",
                         lt, LOCAL_L3_THRESHOLD_MIN, LOCAL_L3_THRESHOLD_MAX,
+                    )
+                # 维度逃生门（2026-11-30）：未配 / 显式 null / 非法值一律 None
+                # （不启用，维度必须交集——现行为零回归）；仅 0.50–0.99 数值生效。
+                # bool 是 int 子类，显式排除（True 不能被当成 1.0）。
+                des = wp.get("dimension_escape_similarity")
+                if des is None:
+                    dst["l3"]["write_preconditions"]["dimension_escape_similarity"] = None
+                elif (isinstance(des, (int, float)) and not isinstance(des, bool)
+                        and LOCAL_L3_DIMENSION_ESCAPE_MIN <= float(des)
+                        <= LOCAL_L3_DIMENSION_ESCAPE_MAX):
+                    dst["l3"]["write_preconditions"]["dimension_escape_similarity"] = float(des)
+                else:
+                    dst["l3"]["write_preconditions"]["dimension_escape_similarity"] = None
+                    logger.warning(
+                        "local_model.l3.write_preconditions.dimension_escape_similarity=%r 非法"
+                        "（需 %s–%s 数值）→ 不启用逃生门（维度必须交集）",
+                        des, LOCAL_L3_DIMENSION_ESCAPE_MIN, LOCAL_L3_DIMENSION_ESCAPE_MAX,
                     )
         # wiki 自进化本地档（2026-11-30，第三个出网节点）：与 l3 段同款逐键透传。
         # 不在合并白名单 → sgme.yaml / config_update 写的 evolve.enabled 会被静默丢弃。
