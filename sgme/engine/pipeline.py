@@ -355,6 +355,14 @@ def _fallback_direct_store(
     # belongs_to / causes 边——否则 L1.5 不可用期间落库的记忆全是裸事实（正是
     # 本次修复要消灭的形态）。边写入 fail-open，异常只 WARNING 不阻塞落库。
     unit_edges = _write_unit_edges_safe(mem_conn, refine_result.memories)
+    # T-321 收尾（2026-12-02）：降级直存必须留 l1_conflict 记账——否则「记忆已
+    # 落库但零裁决记录」在本路径仍可复现（3 文件诊断跑后两个文件的形态）。
+    # fail-open 在 helper 内部兜住（本函数就在 persist_memories 的 except 里被调），
+    # 记账失败绝不影响已落库结果。
+    l15_mod._record_fallback_store_run(
+        mem_conn, refine_result.file_id or "unknown", stored, skipped,
+        bucket_ctx=BucketCtx(bucket_key=refine_result.file_id or "unknown"),
+    )
     return {"stored": stored, "skipped": skipped, "updated": 0, "merged": 0, "archived": 0,
             "l15_error": "fallback_direct_store", "fallback": True,
             "unit_edges": unit_edges}

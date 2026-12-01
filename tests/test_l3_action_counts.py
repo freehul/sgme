@@ -65,7 +65,8 @@ def _batch_runs(mem_conn):
     return mem_conn.execute(
         "SELECT run_id, provider, action_counts, status, error FROM refine_runs "
         "WHERE stage='l1_conflict' AND provider NOT IN "
-        "('prescreen_skip', 'near_dup', 'empty_pool', 'idempotent_skip', 'no_candidate', 'l3_rules')",
+        "('prescreen_skip', 'near_dup', 'empty_pool', 'idempotent_skip', 'no_candidate', "
+        "'l3_rules', 'fallback_direct_store')",
     ).fetchall()
 
 
@@ -246,3 +247,58 @@ def test_no_candidate_run_absent_when_all_have_candidates(mem_conn, cfg):
         "SELECT run_id FROM refine_runs WHERE stage='l1_conflict' AND provider='no_candidate'",
     ).fetchall()
     assert rows == [], f"无信号不应写 no_candidate run，实际 {rows}"
+
+
+# ---------- T-321 残余：L1.5 降级直存留痕 ----------
+
+def test_fallback_direct_store_recorded_as_run(mem_conn, cfg):
+    """T-321：L1.5 不可用 → 降级直存也必须写 l1_conflict 记账。
+
+    与 3 文件诊断跑后两个文件的表观形态一致：记忆已落库、l1_conflict 零记录
+    （有候选 → 需调 LLM；LLM 不可用/裁决异常 → 降级直存）。``_fallback_direct_store``
+    此前完全不写 refine_runs，是该缺口唯一残余的零记录写入点。
+    """
+    from sgme.engine import pipeline
+    from sgme.engine.refine import RefineResult
+
+    fr = RefineResult(file_id="f-t321-fb", memories=[
+        {"content": "降级直存记忆一", "dimension_ids": ["goals"],
+         "memory_type": "persona", "priority": 50, "time_velocity": "static"},
+        {"content": "降级直存记忆二", "dimension_ids": ["goals"],
+         "memory_type": "persona", "priority": 50, "time_velocity": "static"},
+    ])
+    stats = pipeline._fallback_direct_store(
+        fr, mem_conn, cfg, ["f-t321-fb:1", "f-t321-fb:2"],
+    )
+    assert stats["stored"] == 2
+    rows = mem_conn.execute(
+        "SELECT provider, memories_count, action_counts, status, short_circuit_reason "
+        "FROM refine_runs WHERE stage='l1_conflict' AND file_id='f-t321-fb'",
+    ).fetchall()
+    assert len(rows) == 1, f"降级直存应恰好一条 l1_conflict run，实际 {[dict(r) for r in rows]}"
+    assert rows[0]["provider"] == "fallback_direct_store"
+    assert rows[0]["memories_count"] == 2
+    assert json.loads(rows[0]["action_counts"]) == {"fallback_direct_store": 2}
+    assert rows[0]["status"] == "ok"
+    assert rows[0]["short_circuit_reason"] == "l15_fallback"
+
+
+def test_fallback_direct_store_ledger_failure_nonblocking(mem_conn, cfg, monkeypatch):
+    """记账是旁路：refine_runs 不可写时降级直存照常落库（本函数在 except 分支内被调）。"""
+    from sgme.engine import pipeline
+    from sgme.engine.refine import RefineResult
+    from sgme.data.refine_dao import RefineRunRecorder
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("refine_runs 不可写（测试模拟）")
+
+    monkeypatch.setattr(RefineRunRecorder, "start", staticmethod(_boom))
+    fr = RefineResult(file_id="f-t321-fb2", memories=[
+        {"content": "降级直存记忆三", "dimension_ids": ["goals"],
+         "memory_type": "persona", "priority": 50, "time_velocity": "static"},
+    ])
+    stats = pipeline._fallback_direct_store(fr, mem_conn, cfg, ["f-t321-fb2:1"])
+    assert stats["stored"] == 1, "记账失败不得影响直存结果"
+    assert mem_conn.execute(
+        "SELECT COUNT(*) FROM memories WHERE content='降级直存记忆三'"
+    ).fetchone()[0] == 1

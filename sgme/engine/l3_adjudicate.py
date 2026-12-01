@@ -1264,6 +1264,49 @@ def _record_no_candidate_run(
     )
 
 
+def _record_fallback_store_run(
+    mem_conn: sqlite3.Connection,
+    bucket_key: str,
+    stored_n: int,
+    skipped_n: int = 0,
+    bucket_ctx=None,
+) -> None:
+    """T-321 收尾（2026-12-02）：L1.5 不可用 → 降级直存也必须留痕。
+
+    ``_record_empty_pool_run`` / ``_record_no_candidate_run`` 覆盖的都是「裁决链
+    正常跑完、只是没有候选」的分支；L1.5 直接不可用（LLM 链失败 / 裁决抛异常）
+    时由 ``pipeline._fallback_direct_store`` 落库，此前**一条 refine_runs 都不
+    写**——这是「记忆已落库但 l1_conflict 零记录」（3 文件诊断跑后两个文件的
+    表观形态）唯一仍可复现的写入路径。
+
+    与 empty_pool / no_candidate 同型：provider="fallback_direct_store"，
+    action_counts={"fallback_direct_store": stored}，short_circuit_reason=
+    "l15_fallback"。记账是旁路：本函数在 pipeline 的 ``except`` 分支内被调用，
+    任何异常只 WARNING，绝不把降级直存本身炸掉。
+    """
+    if stored_n <= 0 and skipped_n <= 0:
+        return
+    try:
+        from sgme.data.refine_dao import RefineRunRecorder
+
+        pv = PromptStore().get("l1_conflict", bucket_ctx)
+        run_id = RefineRunRecorder.start(
+            mem_conn, file_id=bucket_key, stage="l1_conflict",
+            version=pv.version, variant=pv.variant,
+            provider="fallback_direct_store", bucket_key=bucket_key,
+        )
+        counts = {"fallback_direct_store": stored_n}
+        if skipped_n:
+            counts["fallback_idempotent_skip"] = skipped_n
+        RefineRunRecorder.finish(
+            mem_conn, run_id, memories_count=stored_n,
+            action_counts=counts, status="ok", error=None,
+            short_circuit_reason="l15_fallback",
+        )
+    except Exception as exc:  # noqa: BLE001 —— 记账旁路，绝不阻塞直存结果
+        logger.warning("L1.5 降级直存留痕失败（不阻塞直存）: %s", exc)
+
+
 def _record_local_precondition_run(
     mem_conn: sqlite3.Connection,
     bucket_key: str,
