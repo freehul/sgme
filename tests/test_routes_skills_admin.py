@@ -13,6 +13,7 @@ skills.source_dirs 指向 tmp 下真实 git 仓库。
 """
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
@@ -487,3 +488,66 @@ class TestSkillsListDb:
             "SELECT COUNT(*) FROM skills WHERE COALESCE(status,'active')!='tombstone'"
         ).fetchone()[0]
         assert data["total"] == expected
+
+
+# ---------- T-467：旧 hub 回退带 WARNING + 进程内计数（D-97 迁移期兼容） ----------
+
+
+class TestLegacyHubFallbackWarning:
+    """source_dirs 未配置时仍走旧 hub，但必须留 WARNING + 计数（T-467）。"""
+
+    @pytest.fixture
+    def no_dirs_client(self, cfg, conns, no_bearer, tmp_path):
+        hub_dir = tmp_path / "legacy_hub"
+        hub_dir.mkdir()
+        cfg["skills"] = {"enabled": True, "source_dirs": []}
+        # 旧回退依赖 skills_hub 可用；map 模式指向临时目录，避免写进仓库
+        cfg["skills_hub"] = {"enabled": True, "mode": "map", "path": str(hub_dir)}
+        mem, session, wiki = conns
+        app = create_app(
+            cfg=cfg,
+            mem_conn=mem,
+            session_conn=session,
+            wiki_conn=wiki,
+            admin_key=ADMIN_KEY,
+            agent_key=AGENT_KEY,
+            agent_store_path=tmp_path / "agent_keys_no_dirs.json",
+            start_background_tasks=False,
+        )
+        return TestClient(app), hub_dir
+
+    def test_put_fallback_warns_and_counts(self, no_dirs_client, monkeypatch, caplog):
+        from sgme.server import routes_skills_admin as rsa
+
+        client, hub_dir = no_dirs_client
+        monkeypatch.setattr(rsa, "_LEGACY_HUB_FALLBACK_COUNT", 0)
+        with caplog.at_level(logging.WARNING, logger="sgme.server.skills"):
+            r = client.put(
+                f"{BASE}/no-dirs",
+                json={"content": valid_content("no-dirs")},
+                headers=ADMIN_HEADERS,
+            )
+        assert r.status_code == 200, r.text
+        assert (hub_dir / "no-dirs" / "SKILL.md").is_file()
+        assert rsa._LEGACY_HUB_FALLBACK_COUNT == 1
+        assert "旧 hub 回退路径命中" in caplog.text
+        assert "第 1 次" in caplog.text
+
+    def test_delete_fallback_warns_and_counts(self, no_dirs_client, monkeypatch, caplog):
+        from sgme.server import routes_skills_admin as rsa
+
+        client, _ = no_dirs_client
+        # 先经回退写入，再删；计数从 0 重置后应各 +1
+        client.put(
+            f"{BASE}/no-dirs",
+            json={"content": valid_content("no-dirs")},
+            headers=ADMIN_HEADERS,
+        )
+        monkeypatch.setattr(rsa, "_LEGACY_HUB_FALLBACK_COUNT", 0)
+        with caplog.at_level(logging.WARNING, logger="sgme.server.skills"):
+            r = client.delete(f"{BASE}/no-dirs", headers=ADMIN_HEADERS)
+        assert r.status_code == 200, r.text
+        assert r.json()["deleted"] is True
+        assert rsa._LEGACY_HUB_FALLBACK_COUNT == 1
+        assert "DELETE no-dirs" in caplog.text
+        assert "第 1 次" in caplog.text

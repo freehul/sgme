@@ -74,7 +74,7 @@ export function getSkillDigest(name: string) {
   return api.get<SkillDigest>(`/v1/skills/${encodeURIComponent(name)}/digest`)
 }
 
-/** 冷启动包（T-106 M5）：索引全量 + 热集全文 + SGME 操作手册 */
+/** 冷启动包（T-106 M5）：仅注入《技能检索协议》1 个 skill（全量不预载）+ SGME 操作手册 */
 export interface ColdstartPack {
   index: { items: SkillIndexItem[]; total: number }
   hotset: { name: string; content: string; sha256: string }[]

@@ -16,6 +16,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 项目根
 TESTS_DIR = os.path.join(BASE, "tests")
@@ -57,6 +59,52 @@ def find_tests(kws: set[str]) -> list[str]:
     return sorted(matched)
 
 
+def _parse_junit_counts(path: str) -> tuple[int, int] | None:
+    """解析 pytest junitxml：返回 (passed, failed)；文件缺失/损坏 → None。
+
+    passed 排除 skipped；failed = failures + errors（与「跑了几个失败」同口径）。
+    """
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+    if not suites:
+        return None
+
+    def _sum(attr: str) -> int:
+        total = 0
+        for suite in suites:
+            try:
+                total += int(suite.get(attr, "0"))
+            except ValueError:
+                pass
+        return total
+
+    failed = _sum("failures") + _sum("errors")
+    passed = max(_sum("tests") - failed - _sum("skipped"), 0)
+    return passed, failed
+
+
+def _parse_summary_counts(out: str) -> tuple[int, int] | None:
+    """兜底解析 pytest summary 行（如 ``4 passed, 1 warning in 1.88s``）。"""
+    for line in reversed(out.splitlines()):
+        text = line.strip().strip("=").strip()
+        if " in " not in text:
+            continue
+        m_passed = re.search(r"(\d+) passed\b", text)
+        m_failed = re.search(r"(\d+) failed\b", text)
+        m_errors = re.search(r"(\d+) errors?\b", text)
+        if not (m_passed or m_failed or m_errors):
+            continue
+        passed = int(m_passed.group(1)) if m_passed else 0
+        failed = (int(m_failed.group(1)) if m_failed else 0) + (
+            int(m_errors.group(1)) if m_errors else 0
+        )
+        return passed, failed
+    return None
+
+
 def main() -> None:
     args = sys.argv[1:]
     os.chdir(BASE)
@@ -80,15 +128,28 @@ def main() -> None:
         return
     print(f"关键词: {sorted(kws)}")
     print("匹配测试:", ", ".join(os.path.relpath(m, BASE) for m in matched))
-    # 项目 pytest 配置抑制 summary 行——手动数点汇报数字（汇报铁律：贴 passed/failed）
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q"] + matched, cwd=BASE,
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
+    # 计数口径（T-467）：junitxml 精确计数优先，summary 行兜底——原
+    # out.count(".") 会把警告文本/路径里的句点也算成 passed。
+    with tempfile.TemporaryDirectory(prefix="sgme-test-fast-") as tmpdir:
+        junit_path = os.path.join(tmpdir, "pytest.xml")
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", f"--junitxml={junit_path}"] + matched,
+            cwd=BASE,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        counts = _parse_junit_counts(junit_path)
     out = proc.stdout + proc.stderr
-    dots = out.count(".")
-    fails = out.count("FAILED") + out.count("ERROR")  # 警告路径含 File，不能数裸 F/E
-    print(f"结果: {dots} passed / {fails} failed / exit={proc.returncode}")
+    if counts is None:
+        counts = _parse_summary_counts(out)
+    if counts is None:
+        print("结果: 计数解析失败（junitxml 与 summary 均不可用）")
+        print(out)
+        sys.exit(proc.returncode)
+    passed, fails = counts
+    print(f"结果: {passed} passed / {fails} failed / exit={proc.returncode}")
     sys.exit(proc.returncode)
 
 

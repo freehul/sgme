@@ -16,13 +16,15 @@
     PUT    /v1/admin/skills/{name}/rename        {new_name} 改名（墓碑制，永不原地改名；主方法 PUT）
     POST   /v1/admin/skills/{name}/rename        同上（兼容别名，deprecated）
 
-兼容策略（迁移期）：``skills.source_dirs`` 未配置时回退旧 skills_hub 直写路径
-（无门禁覆盖写/物理删，行为与 routes_admin 旧端点一致），既有 hub 部署零影响；
-M4 wiki 迁移收敛后移除回退分支。
+兼容策略（迁移期，T-467）：``skills.source_dirs`` 未配置时仍回退旧 skills_hub
+直写路径（无门禁覆盖写/物理删），但每次命中记 WARNING + 进程内计数；
+D-97 已冻结 skills-hub，该分支计划在迁移收口（source_dirs 配置到位）后删除。
 
 鉴权：全部 Depends(require_admin_key)（403 缺失/非管理员）。
 """
 from __future__ import annotations
+
+import logging
 
 from fastapi import APIRouter, Depends, Request, Response
 
@@ -198,7 +200,11 @@ def lint_skill_endpoint(
     }
 
 
-# ---------- 兼容回退：skills_hub 直写路径（source_dirs 未配置时） ----------
+# ---------- 兼容回退：skills_hub 直写路径（source_dirs 未配置时，T-467 起带告警/计数） ----------
+
+# 迁移期告警计数（进程内）：每次命中旧 hub 回退 +1，日志里可看出实例是否仍在依赖它。
+# D-97 冻结 skills-hub 后该分支只作老部署兼容，迁移收口后连同 _legacy_hub 一并删除。
+_LEGACY_HUB_FALLBACK_COUNT = 0
 
 
 def _legacy_hub(request: Request):
@@ -212,6 +218,23 @@ def _legacy_hub(request: Request):
     if hub is None:
         raise api_error("ERR_INVALID_ARGS", "skills_hub 未启用（enabled=false）")
     return hub
+
+
+def _legacy_hub_fallback(request: Request, action: str):
+    """命中旧 hub 回退：记 WARNING + 计数（T-467），再返回 hub 实例。
+
+    迁移截止：``skills.source_dirs`` 配置到位后本分支删除（D-97 已冻结 skills-hub）。
+    """
+    global _LEGACY_HUB_FALLBACK_COUNT
+    _LEGACY_HUB_FALLBACK_COUNT += 1
+    logging.getLogger("sgme.server.skills").warning(
+        "旧 hub 回退路径命中（%s，第 %d 次）：skills.source_dirs 未配置，"
+        "写/删仍走已冻结的 skills-hub；请配置 source_dirs 迁移到治理版写侧，"
+        "该分支将在迁移收口后删除",
+        action,
+        _LEGACY_HUB_FALLBACK_COUNT,
+    )
+    return _legacy_hub(request)
 
 
 @router.put("/v1/admin/skills/{name}")
@@ -231,12 +254,13 @@ def put_skill(
 
     dirs = _source_dirs(request)
 
-    # 兼容回退：未配置 skills.source_dirs → 旧 hub 直写（无门禁，行为同 routes_admin 旧端点）
+    # 兼容回退：未配置 skills.source_dirs → 旧 hub 直写（无门禁，行为同 routes_admin
+    # 旧端点）；T-467 起每次命中都记 WARNING + 进程内计数，便于发现仍依赖的部署。
     if not dirs:
         content = (body or {}).get("content")
         if not isinstance(content, str) or not content.strip():
             raise api_error("ERR_INVALID_ARGS", "技能内容不能为空")
-        hub = _legacy_hub(request)
+        hub = _legacy_hub_fallback(request, f"PUT {name}")
         try:
             path = hub.put_skill(name, content)
         except ValueError as e:
@@ -331,9 +355,10 @@ def delete_skill(
 
     dirs = _source_dirs(request)
 
-    # 兼容回退：旧 hub 物理删除（幂等，返回 {"deleted": bool}，同 routes_admin 旧端点）
+    # 兼容回退：旧 hub 物理删除（幂等，返回 {"deleted": bool}，同 routes_admin 旧端点）；
+    # T-467 起每次命中都记 WARNING + 进程内计数。
     if not dirs:
-        hub = _legacy_hub(request)
+        hub = _legacy_hub_fallback(request, f"DELETE {name}")
         try:
             deleted = hub.remove_skill(name)
         except ValueError as e:

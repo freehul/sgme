@@ -90,7 +90,7 @@ def skills_coldstart(
     request: Request,
     _: str = Depends(require_agent_key),
 ):
-    """冷启动包：索引全量 + 热集（pattern=auto）全文 + SGME 操作手册。
+    """冷启动包：仅注入《技能检索协议》1 个 skill（全量技能不预载）+ SGME 操作手册。
 
     新 agent 一次拉取即刻可用（设计 §三「冷启动包」）；须注册在 ``/{name}``
     动态路由之前，否则 ``coldstart`` 会被当成技能名命中 L2 端点。
