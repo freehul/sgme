@@ -26,10 +26,11 @@
   真相）——逐文件 sha256 → canonical manifest（相对基点 = 技能根）；入口层先枚举算哈希
   再开流，归档内全部为服务端生成的相对路径（无宿主路径）
 
-数据源（2.0 全存库）：**库优先、盘回退**——``skills_conn`` 非 None 时按名读
+数据源（2026-12-02 真源切库）：**库优先、盘回退**——``skills_conn`` 非 None 时按名读
 ``skills.db``（``skills`` 正文 + ``skill_uses`` 依赖边），与 list/search 同源；
 未命中 / 空库 / 老库无表时回退 ``sgme.skills.index_all(source_dirs)`` 扫盘
-（git 工作区 SKILL.md，冷启动兜底，**不得删除**）。
+（**仅作首次入库引导**——skills.db 是唯一真源，引导源文件不再承担版本/同步职责；
+灾难恢复走备份快照，见 backup_manager 五库口径）。
 2026-08-28 起 wiki 桥接已移除，技能唯一来源为 ``skills.source_dirs`` 的 SKILL.md；
 ``wiki_conn`` 形参在部分操作（cold_start 手册检索）中仍用于取 SGME 操作手册，
 但不参与技能索引。本模块**不做索引缓存**（百条规模毫秒级重建，入口层可用 app.state
@@ -234,8 +235,8 @@ def _resolve_record(
 
     优先级（保证 get/digest/materialize/package 与 list/search 同源）：
     1. ``skills_conn`` 非 None 且库内命中且记录可信 → 返回库记录；
-    2. 否则 → ``index_all`` 现扫 ``source_dirs``（冷启动空库 / 老库无表 /
-       库内脏行都靠它；**不得删除**）。
+    2. 否则 → ``index_all`` 现扫 ``source_dirs``（首次入库引导 / 老库无表 /
+       库内脏行兜底；引导源不再承担真源职责，见模块头部「数据源」注释）。
 
     Raises:
         InvalidArgs: 名字非法（先校验再查，不对非法名扫盘）。
@@ -1453,6 +1454,25 @@ def sync_index(
 
     records = _load_records(cfg, wiki_conn)
     dicts = [_record_to_dict(r) for r in records]
+
+    # 真源保护（2026-12-02 定案：skills.db 唯一真源）：引导源扫描为空 + 库非空 →
+    # 绝不按「源里没有」删除——空引导源是引导源异常（配置丢失/目录不可达），
+    # 不是真源清空指令。（2026-12-01 事故：source_dirs 空配置把 534 行删光。）
+    if not dicts:
+        db_count = len(skills_dao.list_all_sha(skills_conn))
+        if db_count > 0:
+            logger.warning(
+                "技能引导源扫描为空但库内已有 %d 条——跳过删除（真源保护，"
+                "skills.db 是唯一真源）", db_count,
+            )
+            return OperationResult.succeed(
+                data={
+                    "inserted": 0, "updated": 0, "deleted": 0,
+                    "unchanged": db_count, "total": db_count,
+                    "embedded": 0, "pending_embed": 0,
+                    "source_empty": True,
+                },
+            )
 
     # T-402 uses 门禁：先校验整批，未通过则**一行不写**（不得先写后校验）。
     # 允许「A 依赖同批新写入的 B」；目标将被本次删除时 strong 阻断、weak 告警。

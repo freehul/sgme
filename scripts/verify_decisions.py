@@ -117,6 +117,7 @@ FILES = {
     "prompts_manager": S / "prompts" / "manager.py",
     "raw_store": S / "raw" / "store.py",
     "backup_manager": S / "backup" / "manager.py",
+    "skills_ops": S / "operations" / "skills.py",   # D-97：技能真源切库断言用
     "search": S / "data" / "search" / "__init__.py",  # T-423：检索回填读取路径断言用
     "mcp_server": S / "mcp_server.py",
     "config": S / "config.py",
@@ -1274,6 +1275,18 @@ def _(self):
         ("独立计数 soft_skipped（不计入 stored/skipped）",
          *has("l3_adjudicate", "result.soft_skipped += 1")),
         ("读配置 soft_skip（默认开）", *has("l3_adjudicate", '"soft_skip": bool(')),
+    ]
+
+
+@check("D-97", "技能真源切库：skills.db 唯一真源 + 备份五库 + 同步真源保护", "done")
+def _(self):
+    return [
+        ("备份五库口径（DB_FILENAMES 含 skills.db）",
+         *has("backup_manager", '"skills.db"')),
+        ("快照纳入 skills.db（文件存在性回退）",
+         *has("backup_manager", 'skills_src = sqlite3.connect(str(skills_path))')),
+        ("同步真源保护（空引导源拒绝删除）",
+         *has("skills_ops", "source_empty")),
     ]
 
 

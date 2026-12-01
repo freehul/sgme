@@ -573,8 +573,8 @@ class TestFtsDriftSelfHeal:
     def test_sync_index_tolerates_bad_dependency_in_batch(self, skills_cfg, wiki_conn, tmp_path):
         """批量同步容错：一个技能有悬空依赖，不得让整批同步失败（2026-11-02 实测踩坑）。
 
-        背景：生产库曾因 `sgme-adapter-development` 的 `uses: coding-workflow`（不存在的
-        技能）导致 534 个技能的全量同步**整体失败**，而写侧只看到 200 + 日志 warning——
+         背景：生产库曾因 `sgme-adapter-development` 的 `uses: coding-workflow`（不存在的
+         技能）导致 534 个技能的全量同步**整体失败**，而写侧只看到 200 + 日志 warning——
         技能库事实上停止同步且无人察觉。现在 strict_gate=True 保持单技能写入口的严格语义，
         strict_gate=False（所有批量调用方）逐个剔除违规技能、其余照常写入。
         """
@@ -686,6 +686,28 @@ def _try_symlink(target: Path, link: Path) -> bool:
         return True
     except (OSError, NotImplementedError):
         return False
+
+
+def test_sync_empty_source_preserves_db(skills_cfg, wiki_conn, tmp_path):
+    """真源保护（2026-12-02 定案 skills.db 唯一真源）：引导源扫描为空 + 库非空 →
+    不得按「源里没有」删库（2026-12-01 事故：source_dirs 空配置把 534 行删光）。"""
+    from sgme.data import db as db_mod
+    from sgme.operations.skills import sync_index
+
+    conn = db_mod.connect_skills(tmp_path)
+    r1 = sync_index(skills_cfg, conn, wiki_conn, max_embed=0, embed=False)
+    assert r1.ok is True
+    before = conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0]
+    assert before > 0
+
+    # 引导源为空（source_dirs=[]）→ 同步必须拒绝删除、库原样保留
+    empty_cfg = {**skills_cfg, "skills": {**skills_cfg["skills"], "source_dirs": []}}
+    r2 = sync_index(empty_cfg, conn, wiki_conn, max_embed=0, embed=False)
+    assert r2.ok is True
+    assert r2.data.get("deleted") == 0
+    assert r2.data.get("source_empty") is True
+    after = conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0]
+    assert after == before, "空引导源不得删除库内技能（真源保护）"
 
 
 class TestIterPackageFiles:

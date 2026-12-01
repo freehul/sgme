@@ -36,9 +36,9 @@ from sgme.data import db as db_mod
 
 logger = logging.getLogger("sgme.backup")
 
-# 四库文件名（快照/恢复统一口径，顺序 = (memory, session, wiki, credentials)）
-DB_FILENAMES: tuple[str, str, str, str] = (
-    "memory.db", "session.db", "wiki.db", "credentials.db",
+# 五库文件名（快照/恢复统一口径，顺序 = (memory, session, wiki, credentials, skills)）
+DB_FILENAMES: tuple[str, str, str, str, str] = (
+    "memory.db", "session.db", "wiki.db", "credentials.db", "skills.db",
 )
 
 
@@ -255,12 +255,22 @@ def create_snapshot(
             creds_src = sqlite3.connect(str(creds_path))
             own_conns.append(creds_src)
 
+    # skills.db（2026-12-02 真源切库）：技能唯一真源 → 快照必须覆盖；
+    # 文件存在性回退与 credentials 同口径（不在 → 跳过，不建空库）。
+    skills_path = data_dir / "skills.db"
+    skills_src: sqlite3.Connection | None = None
+    if skills_path.exists():
+        skills_src = sqlite3.connect(str(skills_path))
+        own_conns.append(skills_src)
+
     try:
         _backup_db(mem_src, snap_dir / "memory.db")
         _backup_db(session_src, snap_dir / "session.db")
         _backup_db(wiki_src, snap_dir / "wiki.db")
         if creds_src is not None:
             _backup_db(creds_src, snap_dir / "credentials.db")
+        if skills_src is not None:
+            _backup_db(skills_src, snap_dir / "skills.db")
     finally:
         for c in own_conns:
             try:

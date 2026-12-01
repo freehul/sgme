@@ -80,6 +80,66 @@ def _set_old_mtime(path: Path, days_ago: int) -> None:
     os.utime(path, (old_time, old_time))
 
 
+def test_create_snapshot_includes_skills_db(data_dir, backup_dir, raw_dir, conns):
+    """五库口径（2026-12-02）：skills.db 是真源 → 快照必须包含（文件存在性回退）。"""
+    from sgme.backup import manager as backup_manager
+    from sgme.data import db as db_mod
+
+    # 建 skills.db（真源存在）
+    skills_conn = db_mod.connect_skills(data_dir)
+    skills_conn.execute(
+        "INSERT INTO skills (name, sha256, description, category, version, pattern, "
+        "source, content) VALUES ('probe-skill', 'sha', '快照覆盖验证', 'deploy', "
+        "'1.0.0', 'manual', 'git', 'probe')"
+    )
+    skills_conn.commit()
+    skills_conn.close()
+
+    snap = backup_manager.create_snapshot(
+        data_dir=data_dir, dest_dir=backup_dir, level="full", conn_pair=conns,
+    )
+    files = set(snap["files"])
+    assert "skills.db" in files, "快照必须包含 skills.db（真源=库）"
+    import sqlite3
+
+    snap_db = sqlite3.connect(str(backup_dir / snap["snapshot_id"] / "skills.db"))
+    n = snap_db.execute("SELECT COUNT(*) FROM skills WHERE name='probe-skill'").fetchone()[0]
+    assert n == 1, "快照内 skills.db 应含写入的技能"
+
+
+def test_restore_recovers_skills_db(data_dir, backup_dir, raw_dir, conns, cfg):
+    """恢复路径同样覆盖 skills.db（DB_FILENAMES 五库循环）。"""
+    from sgme.backup import manager as backup_manager
+    from sgme.data import db as db_mod
+
+    skills_conn = db_mod.connect_skills(data_dir)
+    skills_conn.execute(
+        "INSERT INTO skills (name, sha256, description, category, version, pattern, "
+        "source, content) VALUES ('probe-restore', 'sha', '恢复验证', 'deploy', "
+        "'1.0.0', 'manual', 'git', 'probe')"
+    )
+    skills_conn.commit()
+    skills_conn.close()
+
+    snap = backup_manager.create_snapshot(
+        data_dir=data_dir, dest_dir=backup_dir, level="full", conn_pair=conns,
+    )
+    snap_path = backup_dir / snap["snapshot_id"]
+
+    # 破坏当前库
+    import sqlite3
+    victim = sqlite3.connect(str(data_dir / "skills.db"))
+    victim.execute("DELETE FROM skills")
+    victim.commit()
+    victim.close()
+
+    res = backup_manager.restore(snap_path, data_dir=data_dir, raw_dir=raw_dir, conn_pair=conns)
+    assert "skills.db" in res.get("restored", {}).get("files", []), "恢复清单须含 skills.db"
+    chk = sqlite3.connect(str(data_dir / "skills.db"))
+    n = chk.execute("SELECT COUNT(*) FROM skills WHERE name='probe-restore'").fetchone()[0]
+    assert n == 1, "恢复后 skills.db 应还原被删的技能"
+
+
 def _make_credentials_db(path: Path) -> None:
     """建一个最小 credentials.db（低熵假值，仅验证备份链文件存在性回退，T-273）。"""
     conn = sqlite3.connect(str(path))

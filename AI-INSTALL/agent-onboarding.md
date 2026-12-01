@@ -161,7 +161,7 @@ asyncio.run(main())
 | `skill_*` | 技能管理九工具：skill_list/skill_coldstart/skill_search/skill_digest/skill_get/skill_materialize/skill_put/skill_delete/skill_rename（B114 补齐 list/coldstart/写侧） | `skill_search(query)` / `skill_get(name)` / `skill_materialize(name, dest_dir)`（落盘在服务端；跨机改用包通道 GET /v1/skills/{name}/package，见 §6.1） |
 | `credential_list` / `credential_get` | 凭据模块（EP-11）：键名列表（不含值）/ 取单值（需 `credentials.enabled`；EP-11，2026-10-15） | 值不得进对话正文；标准姿势 `sgme-cred run` 注入（见 §4.3） |
 
-**自进化（W4，2026-08-16；B114 后双通道）**：会话经验回写按「归属口诀」选通道——世界知识/通用经验走 `wiki_evolve_trigger`（LLM 提炼后追加到 wiki 手册页，多 agent 共享）；**跟技能本体走的坑直接 `skill_put` 更新该技能的 SKILL.md**（技能真源在 skills 模块 git 仓，已不寄居 wiki）。
+**自进化（W4，2026-08-16；B114 后双通道）**：会话经验回写按「归属口诀」选通道——世界知识/通用经验走 `wiki_evolve_trigger`（LLM 提炼后追加到 wiki 手册页，多 agent 共享）；**跟技能本体走的坑直接 `skill_put` 更新该技能的 SKILL.md**（技能真源在 skills.db，2026-12-02 起；git 仓已冻结退役）。
 
 ## 4. 记忆写入与消费节奏（五条铁律）
 
