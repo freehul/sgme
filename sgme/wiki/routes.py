@@ -14,10 +14,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import threading
 import uuid
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -25,6 +27,11 @@ from pydantic import BaseModel
 
 from sgme.server.app import api_error, require_agent_key
 from sgme.operations.errors import InvalidArgs
+from sgme.sanitize import (
+    sanitize_source_path,
+    sanitize_source_ref,
+    sanitize_source_url,
+)
 from sgme.wiki import fts as wiki_fts_mod
 from sgme.data import db as db_mod
 from sgme.data import ingest_dao
@@ -38,6 +45,66 @@ router = APIRouter()
 # 执行一次恢复（数据模型语义：running → error 标记中断 / queued 保留可重跑）。
 _RECOVERED = False
 _RECOVER_LOCK = threading.Lock()
+
+# ---------- T-463①：ingest 写入并发上限 ----------
+# 原实现每个 ingest 请求新建 daemon 线程，LLM 提炼耗时数十秒，突发请求可无界
+# 创建线程/堆积任务。现在：进程级有界线程池（真正执行并发）+ in-flight 计数门
+# （限制排队+执行总量与单调用方在飞数）。额度满时入口直接 429，不创建任务行，
+# 不做阻塞等待（避免 HTTP 连接被排队拖死）。
+_INGEST_MAX_WORKERS = 2
+_INGEST_MAX_INFLIGHT = 8
+_INGEST_MAX_INFLIGHT_PER_CALLER = 2
+
+
+class _IngestGate:
+    """ingest in-flight 计数门（线程安全）：全局总量 + 每调用方上限。
+
+    ``try_acquire`` 不阻塞——满额即返回 False，由入口转 429。
+    """
+
+    def __init__(self, max_inflight: int, max_per_caller: int):
+        self._max_inflight = max(1, int(max_inflight))
+        self._max_per_caller = max(1, int(max_per_caller))
+        self._lock = threading.Lock()
+        self._total = 0
+        self._by_caller: dict[str, int] = {}
+
+    def try_acquire(self, caller: str) -> bool:
+        caller = caller or "unknown"
+        with self._lock:
+            if self._total >= self._max_inflight:
+                return False
+            if self._by_caller.get(caller, 0) >= self._max_per_caller:
+                return False
+            self._total += 1
+            self._by_caller[caller] = self._by_caller.get(caller, 0) + 1
+            return True
+
+    def release(self, caller: str) -> None:
+        caller = caller or "unknown"
+        with self._lock:
+            n = self._by_caller.get(caller, 0)
+            if n <= 1:
+                self._by_caller.pop(caller, None)
+            else:
+                self._by_caller[caller] = n - 1
+            if self._total > 0:
+                self._total -= 1
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"total": self._total, "by_caller": dict(self._by_caller)}
+
+
+_INGEST_GATE = _IngestGate(_INGEST_MAX_INFLIGHT, _INGEST_MAX_INFLIGHT_PER_CALLER)
+_INGEST_POOL = ThreadPoolExecutor(
+    max_workers=_INGEST_MAX_WORKERS, thread_name_prefix="wiki-ingest"
+)
+
+
+def _caller_tag(api_key: str) -> str:
+    """调用方标识：哈希后入计数表，不在进程内结构保留明文 API Key。"""
+    return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
 
 
 def _recover_tasks_if_needed(conn: sqlite3.Connection) -> None:
@@ -458,12 +525,14 @@ def promote_wiki_page(
 def ingest_wiki_source(
     payload: WikiIngestRequest,
     request: Request,
-    _: str = Depends(require_agent_key),
+    auth_key: str = Depends(require_agent_key),
 ):
     """提交知识提炼任务：text/file/url → refinery → wiki_pages。
 
-    同步排队 + 后台线程执行（LLM 提取可能耗时数十秒，不阻塞 HTTP）。
+    同步排队 + 后台执行（LLM 提取可能耗时数十秒，不阻塞 HTTP）。
     任务创建即落库 ingest_tasks（重启后状态可恢复）；进度查询 GET /v1/wiki/ingest/{task_id}。
+    T-463①：后台执行改为进程级有界线程池（2 worker），并按调用方限制在飞任务数；
+    额度满时返回 429 ERR_RATE_LIMITED，且不创建任务行。
     """
     if payload.source_type not in ("text", "file", "url"):
         raise api_error("ERR_INVALID_ARGS", f"source_type 必须是 text/file/url，收到: {payload.source_type}")
@@ -489,14 +558,29 @@ def ingest_wiki_source(
     conn = request.app.state.wiki_conn
     _recover_tasks_if_needed(conn)
 
+    # T-463①：先占 in-flight 额度再建任务——被拒请求不落 ingest_tasks 行。
+    caller = _caller_tag(auth_key)
+    if not _INGEST_GATE.try_acquire(caller):
+        raise api_error(
+            "ERR_RATE_LIMITED",
+            f"ingest 并发已达上限（单调用方 {_INGEST_MAX_INFLIGHT_PER_CALLER} 个 / "
+            f"全局 {_INGEST_MAX_INFLIGHT} 个），请等待进行中的任务完成后再试",
+        )
+
     task_id = uuid.uuid4().hex[:12]
-    ingest_dao.create_task(
-        conn,
-        task_id,
-        source_type=payload.source_type,
-        source_ref=source,
-        title=payload.title,
-    )
+    try:
+        ingest_dao.create_task(
+            conn,
+            task_id,
+            source_type=payload.source_type,
+            # T-464：来源标识落盘前去敏感——URL 去 userinfo/query/fragment，
+            # 本地路径只留 basename，text 仅擦密钥。
+            source_ref=sanitize_source_ref(payload.source_type, source),
+            title=payload.title,
+        )
+    except Exception:
+        _INGEST_GATE.release(caller)
+        raise
 
     def run() -> None:
         conn = None
@@ -512,7 +596,12 @@ def ingest_wiki_source(
             if not result.ok:
                 ingest_dao.update_status(conn, task_id, status="error", error=result.error)
                 return
-            page = to_wiki_page(result, source_url=payload.url, source_file=payload.path)
+            # T-464：wiki_pages 来源字段同口径脱敏（URL 去 userinfo/query，路径只留 basename）
+            page = to_wiki_page(
+                result,
+                source_url=sanitize_source_url(payload.url) if payload.url else None,
+                source_file=sanitize_source_path(payload.path) if payload.path else None,
+            )
             if payload.title:
                 page["title"] = payload.title
             if payload.category:
@@ -531,8 +620,16 @@ def ingest_wiki_source(
         finally:
             if conn is not None:
                 db_mod.close(conn)
+            # T-463①：任务结束（成功/失败/异常）必须归还 in-flight 额度
+            _INGEST_GATE.release(caller)
 
-    threading.Thread(target=run, daemon=True).start()
+    try:
+        _INGEST_POOL.submit(run)
+    except Exception as e:
+        # 线程池已关闭等提交失败：任务标 error 并归还额度，不留下永久 queued 行
+        _INGEST_GATE.release(caller)
+        ingest_dao.update_status(conn, task_id, status="error", error=f"ingest 线程池提交失败: {e}")
+        raise api_error("ERR_INTERNAL", "ingest 任务提交失败，请稍后重试")
     return {"task_id": task_id, "status": "queued"}
 
 

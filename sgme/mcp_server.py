@@ -992,7 +992,9 @@ def build_mcp_server():
             session_conn,
             cfg,
             query=query,
-            limit=min(limit, 20),
+            # T-463③：min() 只封顶不防负值（limit=-1 会原样下传成 SQLite LIMIT -1
+            # = 无限制）；入口先夹到 0..20，operations 层另有 0..50 clamp 兜底。
+            limit=max(0, min(limit, 20)),
             # MCP 的历史默认只查 memory；HTTP 才默认加入 skills。
             # 显式传 scopes 时仍允许 Agent 选择 wiki/skills/sessions。
             scopes=scopes if scopes is not None else ["memory"],
@@ -2250,7 +2252,7 @@ def build_mcp_server():
     @mcp.tool()
     @tool
     def skill_coldstart() -> str:
-        """技能冷启动包（ST-36 M5）：索引全量+热集全文+SGME操作手册，新 agent 一次拉取即刻可用。"""
+        """技能冷启动包（ST-36 M5）：仅注入《技能检索协议》1 个 skill（全量技能不预载）+ SGME 操作手册，教 agent 用 skill_search 按需检索、skill_get 拉全文注入。"""
         import json
 
         from sgme.operations.skills import cold_start as coldstart_operation

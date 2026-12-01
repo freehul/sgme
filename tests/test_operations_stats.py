@@ -392,10 +392,11 @@ def test_dao_failure_bubbles_up(conns, monkeypatch):
 
 
 def test_http_dao_failure_returns_500(lenient_client, monkeypatch):
-    """DAO 故障经 HTTP 入口 → 500（沿用 v0.6 的全局异常处理器形态，非 operations 失败态）。
+    """DAO 故障经 HTTP 入口 → 500 统一 ERR_INTERNAL（T-463④：细节只进日志）。
 
     关键点：run_operation **不**拦截非 InvalidArgs/OperationError 异常，
-    因此响应体是全局处理器的 ``内部错误: {e}``，而不是 operations 的失败态文案。
+    因此响应体是全局处理器的通用文案 + request_id，而不是 operations 的失败态文案；
+    异常细节（如表名）不得回传客户端。
     """
     # Arrange
     def _boom(conn):
@@ -410,4 +411,6 @@ def test_http_dao_failure_returns_500(lenient_client, monkeypatch):
     assert resp.status_code == 500, resp.text
     err = resp.json()["error"]
     assert err["code"] == "ERR_INTERNAL"
-    assert err["message"].startswith("内部错误: ")
+    assert "内部错误" in err["message"]
+    assert "no such table" not in err["message"], "异常细节不得回传客户端（T-463④）"
+    assert err["details"]["request_id"]

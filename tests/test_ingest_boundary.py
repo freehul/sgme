@@ -415,3 +415,119 @@ class TestWikiRouteBoundary:
             time.sleep(0.05)
         assert st["status"] == "done"
         assert seen["roots"] == [str(root)]
+
+
+# ---------------------------------------------------------------------------
+# T-464：ingest 来源标识落盘脱敏（URL 去 userinfo/query；本地路径只留 basename）
+# ---------------------------------------------------------------------------
+
+
+class _RedactFakeResult:
+    """最小 refinery 结果替身（T-464 用例只关心来源字段）。"""
+
+    ok = True
+    error = None
+    source_type = "url"
+    title = "来源页"
+    content = "# 来源内容"
+    category = "tech"
+    tags = ["来源"]
+    ingested_at = "2026-12-02T00:00:00Z"
+
+
+def _wait_done(client, task_id):
+    st = {}
+    for _ in range(50):
+        st = client.get(f"/v1/wiki/ingest/{task_id}", headers=AGENT).json()
+        if st["status"] != "queued":
+            break
+        time.sleep(0.05)
+    return st
+
+
+def test_sanitize_source_url_strips_userinfo_query_fragment():
+    """T-464：URL 只留 scheme://host[:port]/path。"""
+    from sgme.sanitize import sanitize_source_url
+
+    assert sanitize_source_url(
+        "https://user:pass@example.com:8443/a/b?token=abcdefghijklmnopqrstuvwx#frag"
+    ) == "https://example.com:8443/a/b"
+    assert sanitize_source_url("http://example.com") == "http://example.com/"
+    assert sanitize_source_url("not a url") == "<invalid-url>"
+    assert sanitize_source_url("") == ""
+
+
+def test_sanitize_source_path_keeps_basename_only():
+    """T-464：本地路径只留文件名（目录名常含用户名/项目代号）。"""
+    from sgme.sanitize import sanitize_source_path
+
+    assert sanitize_source_path("C:/Users/<用户名>/项目/报告.md") == "报告.md"
+    assert sanitize_source_path("C:\\Users\\<用户名>\\报告.md") == "报告.md"
+    assert sanitize_source_path("/data/inbox/sub/a.txt") == "a.txt"
+    assert sanitize_source_path("") == ""
+
+
+def test_route_stores_redacted_url(boundary_client, monkeypatch):
+    """T-464：URL 入库前去 userinfo/query——任务 source_ref 与 wiki 页 source_url 同口径。"""
+    import importlib
+
+    refinery_mod = importlib.import_module("sgme.refinery")
+    monkeypatch.setattr(ingest_mod, "validate_url_target", lambda url: None)
+    monkeypatch.setattr(refinery_mod, "refine", lambda source, *a, **kw: _RedactFakeResult())
+
+    url = (
+        "https://user:pass@example.com:8443/report"
+        "?token=abcdefghijklmnopqrstuvwx&email=user@example.com#frag"
+    )
+    r = boundary_client.post(
+        "/v1/wiki/ingest", json={"source_type": "url", "url": url}, headers=AGENT
+    )
+    assert r.status_code == 200
+    task_id = r.json()["task_id"]
+    st = _wait_done(boundary_client, task_id)
+    assert st["status"] == "done"
+
+    wiki_conn = boundary_client.app.state.wiki_conn
+    ref = wiki_conn.execute(
+        "SELECT source_ref FROM ingest_tasks WHERE task_id=?", (task_id,)
+    ).fetchone()[0]
+    assert ref == "https://example.com:8443/report"
+    src_url = wiki_conn.execute(
+        "SELECT source_url FROM wiki_pages WHERE page_id=?", (st["page_id"],)
+    ).fetchone()[0]
+    assert src_url == "https://example.com:8443/report"
+    assert "abcdefghijklmnopqrstuvwx" not in str(ref) + str(src_url)
+
+
+def test_route_stores_basename_for_file_source(boundary_client, monkeypatch):
+    """T-464：本地文件来源只存 basename，绝对路径不落 ingest_tasks / wiki_pages。"""
+    import importlib
+
+    refinery_mod = importlib.import_module("sgme.refinery")
+    root = boundary_client.app.state.t461_root
+    sub = root / "sub"
+    sub.mkdir()
+    inside = sub / "note.md"
+    inside.write_text("# 标题\n\n正文", encoding="utf-8")
+    monkeypatch.setattr(refinery_mod, "refine", lambda source, *a, **kw: _RedactFakeResult())
+
+    r = boundary_client.post(
+        "/v1/wiki/ingest",
+        json={"source_type": "file", "path": str(inside)},
+        headers=AGENT,
+    )
+    assert r.status_code == 200
+    task_id = r.json()["task_id"]
+    st = _wait_done(boundary_client, task_id)
+    assert st["status"] == "done"
+
+    wiki_conn = boundary_client.app.state.wiki_conn
+    ref = wiki_conn.execute(
+        "SELECT source_ref FROM ingest_tasks WHERE task_id=?", (task_id,)
+    ).fetchone()[0]
+    assert ref == "note.md"
+    src_file = wiki_conn.execute(
+        "SELECT source_file FROM wiki_pages WHERE page_id=?", (st["page_id"],)
+    ).fetchone()[0]
+    assert src_file == "note.md"
+    assert str(root) not in str(ref) + str(src_file)

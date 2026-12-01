@@ -30,7 +30,9 @@
     tests/test_server.py::test_search_no_memory_scope_returns_empty）
 - dimensions: 维度标签过滤（可选；match=any 至少命中一个 / match=all 全部命中）
 - match: 维度匹配语义，缺省 "any"
-- limit: 每层结果上限（HTTP 缺省 10；MCP 缺省 5，入口侧再 ``min(limit, 20)`` 封顶）
+- limit: 每层结果上限（HTTP 缺省 10；MCP 缺省 5，入口侧再 ``max(0, min(limit, 20))``
+  封顶）。统一收敛到 0..50：HTTP 走 pydantic Field(ge=0, le=50)，operations
+  层再做一次 clamp（T-463③），负值不会变成 SQLite 的无限制查询。
 - include_sources: 是否展开溯源 trace（缺省 True）
 - since / until: 记忆层 occurred_at 绝对时间窗（D-26 / T6，2026-11-13；
   只支持 ISO8601 绝对时间，**不解析**「上周/上个月」等相对表达）。
@@ -111,6 +113,11 @@ logger = logging.getLogger("sgme.operations.search")
 # HTTP meta.rrf_k 的历史硬编码值：v0.6 路由写死 60（不读 cfg search.rrf.k），
 # 为逐字节等价保留；v0.8 统一为 cfg 取值后删除本常量。
 META_RRF_K: int = 60
+
+# T-463③：检索条数上限。HTTP 入口用 pydantic Field(ge=0, le=50) 表达同一值；
+# operations 作为 HTTP/MCP/直调的共同收敛点，再做一次 clamp（防入口漏校验/
+# 内部直调把负数送进 data 层——SQLite 的 LIMIT -1 是「无限制」）。
+MAX_SEARCH_LIMIT: int = 50
 
 # scopes 缺省值：与 v0.6 SearchRequest 的 pydantic 缺省一致（HTTP 侧）。
 # T-207 ② 评估结论（2026-09-25）：HTTP 默认**不纳入** "sessions"——sessions 层
@@ -549,7 +556,8 @@ def search(
             未知 scope 值被忽略（v0.6 行为），不报错。
         dimensions: 维度标签过滤（可选）。
         match: "any"=命中任一维度 / "all"=全部命中，缺省 any。
-        limit: 每层结果上限。
+        limit: 每层结果上限。T-463③：统一 clamp 到 0..MAX_SEARCH_LIMIT（50），
+            负值按 0 处理（防 SQLite ``LIMIT -1`` 变成无限制查询）。
         budget: 2.1 三源并检的**合计条数预算**（缺省 None → 三源并检模式用
             DEFAULT_SOURCE_BUDGET=20，显式传值优先）。仅在三源并检模式
             （scopes 未显式传、由 cfg default_sources 驱动）或显式传入时生效；
@@ -580,6 +588,14 @@ def search(
     # —— 参数校验（镜像 v0.6 pydantic 校验语义；空 query 除外：v0.6 返回空结果） ——
     if not isinstance(query, str):
         raise InvalidArgs("query 必须为字符串")
+    # T-463③：limit 统一 clamp（负值 → 0；超上限 → MAX_SEARCH_LIMIT）。
+    # 不做 pydantic 之外的报错：MCP 工具参数没有 HTTP 的 422 校验层，
+    # clamp 才能保证各入口行为一致；直调 operations 也不会出现无限制查询。
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise InvalidArgs("limit 必须为整数") from None
+    limit = max(0, min(limit, MAX_SEARCH_LIMIT))
     # 2.1（§7.0 三源并检）：调用方未显式传 scopes 时，默认源列表取
     # cfg["search"]["default_sources"]（缺省 ["memory","wiki","skills"]）；
     # 缺键 / 空列表 / 类型不对 → 保持既有行为（DEFAULT_SCOPES，零回归）。

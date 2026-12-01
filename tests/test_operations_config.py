@@ -493,7 +493,11 @@ def test_http_update_multi_unknown_section_400(client):
 
 
 def test_http_update_persist_failure_returns_500(lenient_client, persist_fails):
-    """HTTP 落盘失败 → 500 「内部错误: ...」（全局处理器兜底，非 operations 失败态）。"""
+    """HTTP 落盘失败 → 500 统一 ERR_INTERNAL 通用文案（T-463④）。
+
+    原断言要求 message 回传异常细节（磁盘写保护）——T-463④ 起 500 不再回传
+    str(exc)，只给通用文案 + request_id；异常细节仅进服务日志。
+    """
     # Act
     resp = lenient_client.put("/v1/admin/config", headers=ADMIN_HEADERS,
                               json={"section": "refine", "values": {"refine_on_append": True}})
@@ -502,7 +506,9 @@ def test_http_update_persist_failure_returns_500(lenient_client, persist_fails):
     assert resp.status_code == 500, resp.text
     err = resp.json()["error"]
     assert err["code"] == "ERR_INTERNAL"
-    assert err["message"] == "内部错误: 磁盘写保护（可查看服务日志 sgme.log 获取堆栈）"
+    assert "内部错误" in err["message"]
+    assert "磁盘写保护" not in err["message"], "异常细节不得回传客户端（T-463④）"
+    assert err["details"]["request_id"]
 
 
 def test_http_config_persists_to_tmp_file_only(client, tmp_path):

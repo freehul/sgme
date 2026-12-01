@@ -27,6 +27,19 @@ from sgme.segment import current_segmenter_id, segment, segment_terms
 logger = logging.getLogger("sgme.data.search")
 
 
+def _clamp_limit(limit: int) -> int:
+    """T-463③：LIMIT 参数下限保护。
+
+    SQLite 的 ``LIMIT -1`` 等于「不限制」——负数若直通 SQL 会一次拉全库。
+    operations 层已按 0..50 clamp；这里对 data 层直调再做一次兜底（只防负值，
+    不改变上层对上限的语义）。
+    """
+    try:
+        return max(0, int(limit))
+    except (TypeError, ValueError):
+        return 10
+
+
 def _rows_to_dicts(cur: sqlite3.Cursor) -> list[dict]:
     """游标结果 → dict 列表（对未设 row_factory 的裸连接安全）。
 
@@ -305,6 +318,7 @@ def recall_routes(
     if not query or not query.strip():
         return [], [], []
 
+    limit = _clamp_limit(limit)
     # FTS5 查询：用 OR 连接分词后的词（简单空格切分）+ 停用词过滤（T-130）
     fts_query = _build_fts_query(query, use_stoplist=_stoplist_enabled(cfg))
     bm25_results: list[dict] = []
@@ -360,6 +374,8 @@ def _graph_candidates(
     bm25_results: list[dict],
     vec_results: list[dict],
     cfg: dict | None,
+    dimensions: list[str] | None = None,
+    match: str = "any",
 ) -> list[dict]:
     """图召回 v1（ST-38 T-134）：memory_edges 1-hop 邻居**增量**候选。
 
@@ -371,6 +387,9 @@ def _graph_candidates(
       归档链语义）；按得分降序取 ``search.graph.top_n``；
     - 只取 active 记忆（status='active' 且 lifecycle 非 'archived'——supersession
       不删行，其边仍在，候选侧必须按 lifecycle 排除）。
+    - T-466：请求带 ``dimensions`` 时，邻居候选在 top_n 截断**之前**按
+      dimensions/match 过滤（与 BM25/向量路同语义）；否则跨维度邻居会经图路
+      回流，绕过请求的维度过滤。无 dimensions → 保持原 1-hop 联想行为不变。
 
     Returns:
         按得分降序的 [{memory_id, content, priority, updated_at, score}]；
@@ -405,6 +424,14 @@ def _graph_candidates(
         if not nbrs:
             return []
         nbrs.sort(key=lambda x: (-x[1], x[0]))
+        # T-466：先按请求维度过滤，再 top_n 截断——否则高分跨维度邻居会挤掉
+        # 低分但维度匹配的邻居，过滤后出现「配额空转」。
+        if dimensions:
+            nbrs = _filter_neighbor_rows_by_dimensions(
+                mem_conn, nbrs, dimensions, match,
+            )
+            if not nbrs:
+                return []
         nbrs = nbrs[:_graph_top_n(cfg)]
         ids = [mid for mid, _ in nbrs]
         ph = ",".join("?" * len(ids))
@@ -438,6 +465,45 @@ def _graph_candidates(
     except Exception as e:
         logger.warning("图召回候选不可用（该路空结果）: %s", e)
         return []
+
+
+def _filter_neighbor_rows_by_dimensions(
+    mem_conn: sqlite3.Connection,
+    rows: list[tuple[str, float]],
+    dimensions: list[str],
+    match: str,
+) -> list[tuple[str, float]]:
+    """T-466：图邻居候选按维度标签过滤（在 top_n 截断前执行）。
+
+    - match='all'：邻居须含全部请求维度；否则（缺省 any）至少命中一个；
+      与 ``_filter_by_dimensions``（向量路）/ BM25 SQL 的维度语义一致。
+    - 批量主键 IN + 分批（400/批）防 SQLite 变量数上限；无标签邻居被排除。
+    - 查询异常向上抛，由 ``_graph_candidates`` 的兜底捕获（图路空结果，
+      不影响主检索）。
+    """
+    if not rows or not dimensions:
+        return rows
+    dim_ph = ",".join("?" * len(dimensions))
+    keep: set[str] = set()
+    for start in range(0, len(rows), 400):
+        chunk = [mid for mid, _ in rows[start:start + 400]]
+        ph = ",".join("?" * len(chunk))
+        if match == "all":
+            sql = (
+                f"SELECT memory_id FROM memory_tags WHERE memory_id IN ({ph}) "
+                f"AND dimension_id IN ({dim_ph}) "
+                "GROUP BY memory_id HAVING COUNT(DISTINCT dimension_id)=?"
+            )
+            params: list[Any] = [*chunk, *dimensions, len(dimensions)]
+        else:
+            sql = (
+                "SELECT DISTINCT memory_id FROM memory_tags "
+                f"WHERE memory_id IN ({ph}) AND dimension_id IN ({dim_ph})"
+            )
+            params = [*chunk, *dimensions]
+        cur = mem_conn.execute(sql, params)
+        keep.update(r["memory_id"] for r in _rows_to_dicts(cur))
+    return [(mid, w) for mid, w in rows if mid in keep]
 
 
 def _enrich_l2_context(
@@ -500,6 +566,7 @@ def search_memories(
 
     - dimensions 为空 → 仅 BM25 全文
     - dimensions 非空 → 标签过滤（match=any: OR; all: AND）+ BM25 排序
+      （图召回邻居同受 dimensions/match 过滤，T-466——带维度请求不做跨维度联想）
     - cfg 提供 + search.vector.enabled → 叠加向量检索 + RRF 融合
     - 向量不可达 → 自动降级纯 BM25
     - trace: memory_sources 展开 → raw_files.path
@@ -513,6 +580,7 @@ def search_memories(
     if not query or not query.strip():
         return []
 
+    limit = _clamp_limit(limit)
     bm25_results, vec_results, routes = recall_routes(
         mem_conn,
         query,
@@ -530,7 +598,10 @@ def search_memories(
     # RRF 融合：vec 或 graph 任一非空 ⇔ 进入融合分支（ST-38 T-134 图路并入）
     # - 仅 vec：行为与原实现逐字节等价（graph_results=None）
     # - 仅 graph（向量关闭）：BM25 + 图邻居融合（A/B 纯 BM25 臂即此形态）
-    graph_results = _graph_candidates(mem_conn, bm25_results, vec_results, cfg or {})
+    graph_results = _graph_candidates(
+        mem_conn, bm25_results, vec_results, cfg or {},
+        dimensions=dimensions, match=match,  # T-466：邻居同受请求维度过滤
+    )
     graph_active = bool(graph_results)
     results = bm25_results
     if vec_results or graph_results:

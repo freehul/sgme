@@ -82,7 +82,9 @@ class SearchRequest(BaseModel):
     scopes: list[str] = Field(default_factory=lambda: ["memory", "skills"])
     dimensions: list[str] | None = None
     match: str = "any"
-    limit: int = 10
+    # T-463③：limit 曾有负值直通 data 层（SQLite LIMIT -1 = 无限制），一次检索
+    # 可拉全库。入口收敛为 0..50；operations 层再做一次 clamp（直调/其他入口兜底）。
+    limit: int = Field(default=10, ge=0, le=50)
     include_sources: bool = True
     # D-26 / T6（2026-11-13）：记忆层 occurred_at 绝对时间窗（ISO8601，不做相对时间）
     since: str | None = None

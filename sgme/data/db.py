@@ -1609,16 +1609,23 @@ def _migrate_mem_status(conn: sqlite3.Connection) -> None:
     """老库迁移：memories 补 status/rejected_at/reject_reason 列（用户纠错「不采用」标记，2026-08-06）。
 
     用户反馈"这条记忆是错的"时打 rejected 标记（不删除、可恢复）；
-    查询/加载/搜索一律过滤 status='rejected'。幂等：列已存在则无操作。
+    查询/加载/搜索一律过滤 status='rejected'。
+
+    T-463②：逐列 PRAGMA 检查后逐列补。原实现以 ``"status" not in cols`` 单列
+    作总闸，一次性补三列——半迁移（status 已补、后两列未补时进程崩溃）后
+    status 已存在 → 永久跳过，rejected_at/reject_reason 再也补不上。逐列检查
+    使迁移可自愈且幂等（列已存在则该列无操作）。
     """
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()]
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
     if "status" not in cols:
         conn.execute(
             "ALTER TABLE memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
         )
+    if "rejected_at" not in cols:
         conn.execute("ALTER TABLE memories ADD COLUMN rejected_at TEXT")
+    if "reject_reason" not in cols:
         conn.execute("ALTER TABLE memories ADD COLUMN reject_reason TEXT")
-        conn.commit()
+    conn.commit()
 
 
 def _migrate_mem_occurred_at(conn: sqlite3.Connection) -> None:
