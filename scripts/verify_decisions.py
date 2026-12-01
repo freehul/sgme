@@ -117,6 +117,7 @@ FILES = {
     "batch_scan": S / "engine" / "batch_scan.py",
     "prompts_manager": S / "prompts" / "manager.py",
     "raw_store": S / "raw" / "store.py",
+    "capture_filter": S / "raw" / "capture_filter.py",  # D-19：捕获过滤纯规则（2026-12-02）
     "backup_manager": S / "backup" / "manager.py",
     "skills_ops": S / "operations" / "skills.py",   # D-97：技能真源切库断言用
     "search": S / "data" / "search" / "__init__.py",  # T-423：检索回填读取路径断言用
@@ -319,11 +320,23 @@ def _(self):
     ]
 
 
-@check("D-19", "捕获过滤（think 块/心跳/错误回灌，纯规则零 LLM）", "planned")
+@check("D-19", "捕获过滤（think 块/心跳/错误回灌，纯规则零 LLM）", "done")
 def _(self):
+    # 2026-12-02：施工已落地（sgme/raw/capture_filter.py + append_l0 接线）；
+    # 设计总纲 D-19 行与台账已同批回写，doc 改 done。
     return [
         ("keep_think 配置开关", *has("config", "keep_think")),
-        ("捕获侧 think 剥离", *has("raw_store", "keep_think")),
+        ("捕获过滤规则模块", *has(
+            "capture_filter",
+            "def strip_think_blocks",
+            "def is_heartbeat",
+            "def error_signature",
+            "def filter_capture_messages",
+        )),
+        ("keep_think 消费点", *has("capture_filter", "def keep_think_enabled")),
+        ("append_l0 接入捕获过滤", *has(
+            "pipeline", "capture_filter", "filter_capture_messages",
+        )),
     ]
 
 

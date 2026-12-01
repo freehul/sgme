@@ -695,9 +695,14 @@ def append_l0(
     同 session_key + 不同 started_at → 追加到既有文件（status 重置为 new）。
     refine_on_append 开启时后台触发该文件提炼（不阻塞 append）。
 
+    D-19 捕获过滤：落盘前按纯规则剥离 think 块 / 心跳 / 空消息 / 重复运行报错回灌
+    （``raw.keep_think=true`` 时保留 think）。全部消息被过滤时不建空文件，返回
+    ``{"status": "filtered", "filtered": True, ...}``（既有文件则原样返回其 file_id）。
+
     异常语义：解析失败抛 ValueError；raw 文件丢失抛 FileNotFoundError；
     其余写盘异常由调用方兜底（HTTP 转 api_error，MCP 转 error JSON）。
     """
+    from sgme.raw import capture_filter
     from sgme.raw import store as raw_store
     from sgme.data import session_dao
 
@@ -710,6 +715,7 @@ def append_l0(
         {"timestamp": m.timestamp, "role": m.role, "content": m.content, "tool_name": m.tool_name}
         for m in messages
     ]
+    keep_think = capture_filter.keep_think_enabled(cfg)
 
     # 查既有文件（按 session_key）→ F-4（2026-09-24 深度审查）：整个「查-写-插」
     # 临界区串行化——并发同参请求各自查空、各自新建会产出重复 L0 文件
@@ -725,6 +731,44 @@ def append_l0(
                 "path": existing["path"],
                 "status": existing["status"],
                 "idempotent": True,
+            }
+
+        # D-19 捕获过滤（纯规则零 LLM）：think 块 / 心跳 / 空消息 / 报错回灌。
+        # 跨 append 的报错去重要先读既有 L0 拿已出现签名；只在本次含报错 tool
+        # 回执时才读盘，普通追加零额外 I/O。
+        prior_sigs: set[str] = set()
+        if existing and capture_filter.has_error_tool_message(msg_dicts):
+            st_prior = existing.get("source_type") or source_type
+            try:
+                prev = raw_store.parse_file(existing["file_id"], source_type=st_prior)
+                prior_sigs = capture_filter.collect_error_signatures(prev.messages)
+            except Exception as e:  # noqa: BLE001 —— 历史文件坏不阻塞本次捕获
+                logger.debug("捕获过滤：读既有 L0 失败，跳过跨段报错去重: %s", e)
+        msg_dicts, fstats = capture_filter.filter_capture_messages(
+            msg_dicts, keep_think=keep_think, prior_error_signatures=prior_sigs,
+        )
+        if fstats["dropped"]:
+            logger.info(
+                "捕获过滤(D-19): think 剥离 %d / 心跳 %d / 空消息 %d / 报错回灌 %d，保留 %d 条",
+                fstats["think_stripped"], fstats["heartbeat_dropped"],
+                fstats["empty_dropped"], fstats["error_echo_dropped"], fstats["kept"],
+            )
+        if not msg_dicts:
+            # 全部被过滤：不建空 L0 文件（空块会让 L2 白跑/报错）；已有文件则原样返回。
+            if existing:
+                return {
+                    "file_id": existing["file_id"],
+                    "path": existing["path"],
+                    "status": existing["status"],
+                    "filtered": True,
+                    "dropped": fstats["dropped"],
+                }
+            return {
+                "file_id": None,
+                "path": None,
+                "status": "filtered",
+                "filtered": True,
+                "dropped": fstats["dropped"],
             }
 
         if existing:
