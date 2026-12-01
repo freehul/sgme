@@ -450,7 +450,7 @@ def insert_memory(
 
 
 def get_memory(conn: sqlite3.Connection, memory_id: str) -> dict | None:
-    """返回单条记忆（含 tags 与 sources）。"""
+    """返回单条记忆（含 tags / sources / D-29 proof_count）。"""
     cur = conn.execute("SELECT * FROM memories WHERE memory_id=?", (memory_id,))
     row = cur.fetchone()
     if not row:
@@ -474,6 +474,9 @@ def get_memory(conn: sqlite3.Connection, memory_id: str) -> dict | None:
             (memory_id,),
         ).fetchall()
     ]
+    # D-29（Hindsight observations）：proof_count = COUNT(DISTINCT source ids)。
+    # 读侧派生，不新增列——memory_sources 是证据真源，并集写入后计数自然增长。
+    mem["proof_count"] = len({s["source_ref"] for s in mem["sources"] if s.get("source_ref")})
     return mem
 
 

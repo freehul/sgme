@@ -1523,11 +1523,15 @@ def _store_memory(
     prompt_version: str | None = None,
     write_2_0: bool = True,
     cfg: dict | None = None,
+    sources_override: list[tuple[str, str]] | None = None,
 ) -> str:
     """store 动作：INSERT 新记忆 + 落库成功后同步向量回填（E1）。
 
     cfg：L1.5 全局配置（回填读 search.vector.enabled）；缺省 None = 不回填
     （旧调用签名向后兼容——直接单测 _store_memory 时不触网、不写向量）。
+
+    sources_override（D-29，2026-12-02）：update/merge 的**证据并集**。非 None 时
+    直接作为溯源写入（调用方已按 source_ref 去重），取代默认的单条 source_ref。
     """
     ttl = _backfill_ttl(
         new_mem.get("ttl_days"),
@@ -1535,7 +1539,11 @@ def _store_memory(
         dimensions,
         memory_type=new_mem.get("memory_type"),
     )
-    sources = [(source_ref, "session")] if source_ref else None
+    if sources_override is not None:
+        sources = list(sources_override)
+    else:
+        sources = [(source_ref, "session")] if source_ref else None
+
     extra = _extra_of(new_mem)
     # D-78 惊讶度先验：落库时算（纯词法零 LLM；旁路失败返回 None，不阻塞存储）
     from sgme.engine.surprise import compute_for_store
@@ -1571,6 +1579,41 @@ def _store_memory(
     return new_id
 
 
+# ---------- D-29 证据并集（refine 而非覆盖） ----------
+
+def _evidence_union(
+    mem_conn: sqlite3.Connection,
+    candidate_ids: list[str],
+    source_ref: str | None,
+    *,
+    candidate_rows: list[dict | None] | None = None,
+) -> list[tuple[str, str]]:
+    """D-29 证据并集：候选 ``memory_sources`` + 本次新来源，按 source_ref 去重保序。
+
+    - 候选来源在前（保留原溯源顺序），本次新来源在后；
+    - 去重锚点 = source_ref（与 ``memory_sources`` 主键、proof_count 口径一致）；
+      同一 source_ref 的 source_type 冲突时保留首条（候选优先，不改旧溯源类型）；
+    - ``candidate_rows`` 可传已取到的候选详情，避免 merge 路径重复查库。
+    """
+    rows = (
+        candidate_rows
+        if candidate_rows is not None
+        else [memory_dao.get_memory(mem_conn, cid) for cid in candidate_ids]
+    )
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for cand in rows:
+        for s in (cand or {}).get("sources") or []:
+            ref = s.get("source_ref")
+            if ref and ref not in seen:
+                seen.add(ref)
+                out.append((ref, s.get("source_type") or "session"))
+    if source_ref and source_ref not in seen:
+        seen.add(source_ref)
+        out.append((source_ref, "session"))
+    return out
+
+
 def _update_memory(
     mem_conn: sqlite3.Connection,
     new_mem: dict,
@@ -1590,6 +1633,11 @@ def _update_memory(
     **不改共享的 ``new_mem`` 字典**（下游 unit_edges / 场景关联还要用它），
     只对副本替换 content。
 
+    D-29（2026-12-02，refine 而非覆盖）：证据同样不随归档消失——候选的
+    ``memory_sources`` 与本次新来源做并集写入新行；``proof_count``
+    （COUNT(DISTINCT source_ref)）由读侧派生（memory_dao.get_memory），
+    **不写 evidence_count**（该列语义属 D21-21 CONFIRM，未落地前不挪用）。
+
     归档范围（2026-11-30 记账口径）：**只归档 ``candidate_id`` 一个**，其余
     candidate_ids 不归档。原因：update 语义是「一条新记忆替换一条旧记忆」，
     ``superseded_by`` 也只能指向一个新行；模型在 update 时会把多条相关候选一并
@@ -1597,12 +1645,14 @@ def _update_memory(
     调用侧 ``result.archived`` 记账必须只记 ``candidate_id``，与实际
     ``memory_archive`` 新增行数严格一致。
     """
-    store_mem = new_mem
+    evidence = _evidence_union(mem_conn, [candidate_id], source_ref)
+    store_mem = dict(new_mem)
     if merged_content and isinstance(merged_content, str) and merged_content.strip():
-        store_mem = {**new_mem, "content": merged_content}
+        store_mem["content"] = merged_content
     new_id = _store_memory(
         mem_conn, store_mem, dimensions, source_ref,
         prompt_version=prompt_version, write_2_0=write_2_0, cfg=cfg,
+        sources_override=evidence,
     )
     memory_dao.archive_memory(mem_conn, candidate_id, superseded_by=new_id)
     return new_id
@@ -1635,10 +1685,12 @@ def _merge_memory(
 ) -> str:
     """merge 动作：INSERT 合并行 + 归档所有命中候选（含 E1 向量回填，透传 cfg）。
 
-    合并行：
+    合并行（D-29 refine 而非覆盖）：
     - content = merged_content
     - updated_at = 候选 + 新记忆时间戳并集（取最大）
     - priority = 新记忆 priority（或可提升，简单实现取新值）
+    - **证据并集**：候选 memory_sources + 新来源；proof_count 读侧派生
+    - **tags 并集**：候选维度标签并入，合并行不因只取新记忆标签而丢旧维度
     """
     # 取候选中最大 updated_at 作为合并行 updated_at（时间戳并集 = 取最大）
     max_updated = new_mem.get("updated_at")
@@ -1649,8 +1701,13 @@ def _merge_memory(
     # fallback/unknown，库里留下 5,539+ 条 extract 时间挂 fallback 来源的历史脏数据）。
     occ_source = new_mem.get("occurred_at_source")
     occ_precision = new_mem.get("occurred_precision")
+    # D-29 tags 并集：新记忆维度在前，候选独有维度追加（保持注册表顺序不可知，
+    # 仅按首次出现顺序——注入侧只做过滤，不依赖顺序）。
+    dim_ids = list(new_mem.get("dimension_ids") or new_mem.get("dimensions") or [])
+    cand_rows: list[dict | None] = []
     for cid in candidate_ids:
         cand = memory_dao.get_memory(mem_conn, cid)
+        cand_rows.append(cand)
         if cand and cand.get("updated_at"):
             if not max_updated or cand["updated_at"] > max_updated:
                 max_updated = cand["updated_at"]
@@ -1659,7 +1716,13 @@ def _merge_memory(
                 max_occurred = cand["occurred_at"]
                 occ_source = cand.get("occurred_at_source")
                 occ_precision = cand.get("occurred_precision")
+        for tag in (cand or {}).get("tags") or []:
+            if tag not in dim_ids:
+                dim_ids.append(tag)
 
+    evidence = _evidence_union(
+        mem_conn, candidate_ids, source_ref, candidate_rows=cand_rows,
+    )
     merged_mem = {
         **new_mem,
         "content": merged_content,
@@ -1667,10 +1730,13 @@ def _merge_memory(
         "occurred_at": max_occurred,
         "occurred_at_source": occ_source,
         "occurred_precision": occ_precision,
+        "dimension_ids": dim_ids,
+        "dimensions": dim_ids,
     }
     new_id = _store_memory(
         mem_conn, merged_mem, dimensions, source_ref,
         prompt_version=prompt_version, write_2_0=write_2_0, cfg=cfg,
+        sources_override=evidence,
     )
     # 归档所有命中候选
     for cid in candidate_ids:

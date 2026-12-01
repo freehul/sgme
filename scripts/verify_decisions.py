@@ -86,6 +86,8 @@ FILES = {
     "l3_adjudicate": S / "engine" / "l3_adjudicate.py",
     "l2_split": S / "engine" / "l2_split.py",
     "l3_rules": S / "engine" / "l3_rules.py",
+    "route_rules": S / "engine" / "route_rules.py",   # D-31：L2 route 价值判断断言用
+    "l1_conflict_prompt": S / "resources" / "prompts" / "l1_conflict.txt",  # D-29：LLM 裁决口径
     "dream": S / "engine" / "dream.py",
     "surprise": S / "engine" / "surprise.py",
     "recall_aging": S / "engine" / "recall_aging.py",
@@ -410,11 +412,30 @@ def _(self):
     ]
 
 
-@check("D-29", "合并语义三闸（精确归一→语义 top-5→LLM 1v1）", "planned")
+@check("D-29", "合并语义三闸（精确归一→语义 top-5→LLM 1v1）", "partial")
 def _(self):
-    # 文档 §八第 25 条明写「D-29 合并闸无代码」→ 断言用于探测是否已偷偷落地。
+    # 2026-12-02 取证：原断言 has("scene_aggregate", "proof_count", "merge_gate")
+    # 指向已删除的 scene_aggregate.py（D-53/T-427 场景层退役，文件不在工作树），
+    # 断言恒失败，把已落地的语义闸误判成待施工。按实际实现拆断言：
+    #   闸1 精确归一 = l3_rules.normalize_text + 完全重复短路
+    #   闸2 语义 top-5 = candidate_recall.vector_neighbors(top_n=5) + 低/高阈值闸
+    #   闸3 LLM 裁决 = l1_conflict 提示词的 update/同一主体口径（批次裁决，非逐对 1v1）
+    #   refine 而非覆盖 = update 并集正文 + 证据并集 + proof_count（2026-12-02 补）
+    # partial 缺口（已登记，见台账 D-29 行）：闸3 真·逐对 1v1 未做；提示词
+    # 「倾向 UPDATE」与 T-202 B1「宁 store 勿误合并」两条拍板口径并存待定；
+    # 两闸（rules.enabled / semantic_gate / vector_neighbors）出厂默认关。
     return [
-        ("merge 三闸实现", *has("scene_aggregate", "proof_count", "merge_gate")),
+        ("闸1 精确归一", *has("l3_rules", "def normalize_text", "cand_text == new_text")),
+        ("闸2 语义近邻 top-5 召回", *has("config", '"vector_neighbors"', '"top_n": 5')),
+        ("闸2 语义闸低/高阈值",
+         *has("l3_adjudicate", "def _semantic_gate_override", '"low"', '"high"')),
+        ("闸2 语义闸接线", *has("l3_adjudicate", 'gate_cfg.get("enabled")')),
+        ("闸3 LLM 裁决 update 口径（批次，非 1v1）",
+         *has("l1_conflict_prompt", "update", "同一主体")),
+        ("refine 不覆盖（update 并集正文）",
+         *has("l3_adjudicate", "update_use_merged_content")),
+        ("证据并集（source ids 去重）", *has("l3_adjudicate", "_evidence_union")),
+        ("proof_count 读路径", *has("memory_dao", 'mem["proof_count"]', "COUNT(DISTINCT")),
     ]
 
 
@@ -436,13 +457,26 @@ def _(self):
     ]
 
 
-@check("D-31", "双分数不加 + 手动文档对账（七条对账规则）", "planned")
+@check("D-31", "双分数不加 + 手动档案对账（七条对账规则）", "partial")
 def _(self):
-    # 文档 §八第 9 条：「引擎侧 P0（规则预判层、手动文档对账、召回排除会话）——待施工排期」；
-    # D-31 的对账七条（手动优先/触发苛刻/软停用旧记忆/不全文导入/不确定不动手/批量上限/
-    # 快照去重）当前无实现符号 → 待施工，与文档一致。
+    # 2026-12-02 取证：
+    # ① 已落地——L2 route 承担价值判断（discard 四类），L3 规则层只判「与存量关系」
+    #    （store/skip/supersede/llm 四动作），无 importance/置信度自评双分数；
+    #    低价值淘汰用使用热度（memory_stats.last_recalled_at/recall_count + recall_aging；
+    #    注意 view_count 只在 wiki_pages，memories 侧口径是 recall_count——偏差待回写）。
+    # ② 未落地（partial 缺口，见台账 D-31 行）——手动档案对账七条（手动优先/触发苛刻/
+    #    软停用旧记忆/不全文导入/不确定不动手/批量上限/快照去重）：全仓无 manual_profile/
+    #    doc_reconcile；D-79 core 卡只有人工编辑+历史。承接=新任务或按 §30.11 卡片化重定义。
+    no_importance = "importance" not in src("l3_rules") and "importance" not in src("l3_adjudicate")
     return [
-        ("手动档案对账实现", *has("refine", "manual_profile", "doc_reconcile")),
+        ("① L3 只判与存量关系（四动作）",
+         *has("l3_rules", 'DecisionKind = Literal["store", "skip", "supersede", "llm"]')),
+        ("① L3 无重要性自评双分数", no_importance,
+         "l3_rules/l3_adjudicate 均无 importance 自评" if no_importance else "命中 importance 自评"),
+        ("① L2 route 承担价值判断（discard）",
+         *has("route_rules", "def decide_route", "discard")),
+        ("① 低价值淘汰用使用热度（memories 侧=recall_count）",
+         *has("memory_stats_dao", "last_recalled_at", "recall_count")),
     ]
 
 
