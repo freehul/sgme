@@ -16,7 +16,7 @@
 
 ## 权限边界
 
-- **能做（agent key）**：health / append / inject / search / answer / memory_get / memory_reject / memory_unreject / events_pull / events_after / skill_list / skill_coldstart / skill_search / skill_digest / skill_get / skill_materialize / wiki_search / wiki_pages / wiki_page / wiki_page_add / wiki_page_update / wiki_raw（HTTP）；agent_onboarding / refine_trigger / refine_batch / refine_status / stats / config_get / idea_add / demand_create / project_register / signal_pull / signal_claim / signal_ack / role_list / role_assemble / role_active_get / role_active_set / wiki_evolve_trigger（MCP）。
+- **能做（agent key）**：health / append / inject / search / answer / memory_get / memory_reject / memory_unreject / events_pull / events_after / skill_list / skill_coldstart / skill_search / skill_digest / skill_get / skill_materialize / wiki_search / wiki_pages / wiki_page / wiki_page_add / wiki_page_update（HTTP）；agent_onboarding / refine_trigger / refine_batch / refine_status / stats / config_get / idea_add / demand_create / project_register / signal_pull / signal_claim / signal_ack / role_list / role_assemble / role_active_get / role_active_set / wiki_evolve_trigger（MCP）。
 - **能做（需 SGME_ADMIN_KEY）**：skill_put / skill_delete / skill_rename（MCP 服务端强制管理员 Key）；config_update / signal_clear（有管理员 Key 时自动使用）。
 - **不能做**：admin HTTP 接口（`/v1/admin/*`）——agents 注册/撤销、HTTP 端 refine、待办状态流转等，须管理员 Key（HTTP 403）。
 - **网络**：忽略代理环境变量（防代理劫持内网），仅访问内网 SGME。
@@ -25,8 +25,8 @@
 
 | 项 | 状态 |
 |---|---|
-| 方法层（sgme_client.py class SGME） | 41/41（基准业务方法）+ 5 项自有扩展（events_pull / events_after / wiki_raw / mcp_raw / describe 诊断） |
-| CLI 命令层（能力面 = 命令面） | 41/41 基准子命令 + 6 个扩展命令（events-pull / events-after / wiki-raw / mcp / capabilities / env-info）= 47 个 |
+| 方法层（sgme_client.py class SGME） | 41/41（基准业务方法）+ 4 项自有扩展（events_pull / events_after / mcp_raw / describe 诊断） |
+| CLI 命令层（能力面 = 命令面） | 41/41 基准子命令 + 5 个扩展命令（events-pull / events-after / mcp / capabilities / env-info）= 46 个 |
 | 离线自证 | `python scripts/sgme_client.py capabilities` → `41/41` |
 | 自检 | `python scripts/selfcheck.py` → 静态矩阵 41/41 + 连通性 14 项全绿 |
 

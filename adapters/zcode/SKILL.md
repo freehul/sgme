@@ -164,7 +164,7 @@ HTTP 层零依赖；MCP 层需 mcp 库，用 `<project-root>/.venv/Scripts/pytho
 | 59 | card_update | MCP | `card-update`（写 core 卡一个槽位，旧值进历史；需用户授权） |
 | 60 | card_history | MCP | `card-history`（core 记忆卡修改历史） |
 
-扩展命令：`fetch <name> <dest_dir>`（跨机取技能完整包：两级缓存（目录版本短路 + package_sha256 比对，命中零下载）→ 未命中才下载 → MANIFEST 校验 → 安全解包；失败不留残件） / `events-pull` / `events-after` / `wiki-raw` / `capabilities` / `env-info` / `mcp <tool> k=v …`。
+扩展命令：`fetch <name> <dest_dir>`（跨机取技能完整包：两级缓存（目录版本短路 + package_sha256 比对，命中零下载）→ 未命中才下载 → MANIFEST 校验 → 安全解包；失败不留残件） / `events-pull` / `events-after` / `capabilities` / `env-info` / `mcp <tool> k=v …`。
 
 ## 主动关怀守护（可选，默认不启用）
 

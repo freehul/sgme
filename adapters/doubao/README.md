@@ -26,9 +26,9 @@
 |---|---|---|
 | HTTP（零依赖，21 个） | `health` `append` `inject` `search` `answer` `memory-get/reject/unreject` `skill-list/coldstart/search/digest/get/materialize` `wiki-search/pages/page/page-add/page-update` `credential-list/get` | 记忆/检索/技能读/wiki 读写/凭据读侧 |
 | MCP（需 mcp 库，28 个） | `agent-onboarding` `refine-trigger/batch/status` `review-list/approve/reject/auto-resolve` `stats` `config-get/update` `idea-add` `demand-create` `project-register` `signal-pull/claim/ack/clear` `role-list/assemble/active-get/active-set` `persona-fill` `guard-reply` `wiki-evolve-trigger` `skill-put/delete/rename` | 提炼/待审队列/统计/配置/三池/信号闭环/角色/越界自检/自进化/技能写侧 |
-| 适配器扩展（7 个） | `fetch`（跨机取技能完整包：下载 → MANIFEST 校验 → 安全解包）`events-pull` `events-after` `wiki-raw` `mcp`（逃生口）`capabilities` `env-info` | 超出基准的自有通道 |
+| 适配器扩展（6 个） | `fetch`（跨机取技能完整包：下载 → MANIFEST 校验 → 安全解包）`events-pull` `events-after` `mcp`（逃生口）`capabilities` `env-info` | 超出基准的自有通道 |
 
-CLI 子命令 = 基准工具 + 7 扩展（数量以 `capabilities` 输出为准）。
+CLI 子命令 = 基准工具 + 6 扩展（数量以 `capabilities` 输出为准）。
 
 - 离线核对全量矩阵：`python scripts/sgme_client.py capabilities`（输出 54/54 覆盖表）。
 - 写侧/管理类（`skill-put` / `skill-delete` / `skill-rename` 服务端强制；`config-update` / `signal-clear` 有管理员 Key 时自动使用）走环境变量 `SGME_ADMIN_KEY`。

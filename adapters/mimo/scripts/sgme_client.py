@@ -644,9 +644,6 @@ class SGME:
         return self._http("PATCH", f"/v1/wiki/pages/{urllib.parse.quote(page_id)}",
                           body)
 
-    def wiki_raw(self, file_hash: str):
-        return self._http("GET", f"/v1/wiki/raw/{urllib.parse.quote(file_hash)}")
-
     # ---------- MCP 层：接入 / 提炼 / 统计 ----------
     def agent_onboarding(self):
         return self._mcp("agent_onboarding", {})
@@ -1005,7 +1002,7 @@ def _print_matrix(_c, _a):
         print(f"  {mark} {r['tool']:<22} {r['layer']:<4} 方法={r['method']:<22} "
               f"命令=sgme_client.py {r['cli']}")
     print("\n另含适配器自有扩展命令：fetch（跨机取技能完整包：下载 → 校验 → 解包）"
-          " / events-pull / events-after / wiki-raw / mcp（逃生口） / capabilities / env-info")
+          " / events-pull / events-after / mcp（逃生口） / capabilities / env-info")
 
 
 def _print_env_info(_c, _a):
@@ -1233,11 +1230,6 @@ CMD_SPECS: list[dict] = [
         "run": lambda c, a: c.wiki_page_update(
             a.page_id, _read_text_arg(a.content, a.file, "wiki-page-update"),
             origin=_origin_arg(a), occurred_at=a.occurred_at, time_kind=a.time_kind),
-    },
-    {
-        "cli": "wiki-raw", "help": "取原始文件内容（扩展）",
-        "positionals": [{"dest": "file_hash", "help": "原始文件 hash"}],
-        "run": lambda c, a: c.wiki_raw(a.file_hash),
     },
     # ---- MCP 层：接入 / 提炼 / 统计 ----
     {"cli": "agent-onboarding", "help": "MCP 层接入指引（能力面/坑位清单）",

@@ -9,7 +9,6 @@
 - GET  /v1/wiki/pages/{page_id}      详情 JSON（?view=html → 渲染 HTML）
 - GET  /v1/wiki/pages/{page_id}/export  自包含 HTML 导出
 - GET  /v1/wiki/search               搜索（wiki_fts BM25 + LIKE 兜底）
-- GET  /v1/wiki/raw/{hash}           遗留端点（D21-38 废弃，调用方迁移后移除）
 - POST /v1/wiki/ingest               提交提炼任务（对接 refinery，PR-11 后启用）
 - GET  /v1/wiki/ingest/{task_id}     任务进度（PR-11 后启用）
 """
@@ -19,10 +18,9 @@ import html
 import threading
 import uuid
 import sqlite3
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from sgme.server.app import api_error, require_agent_key
@@ -33,10 +31,6 @@ from sgme.data import ingest_dao
 from sgme.data import wiki_dao
 
 router = APIRouter()
-
-# D21-38 废弃标记：wiki raw 端点为迁移窗口保留，调用方（4 适配器 wiki-raw CLI）
-# 迁完后整段删除。Deprecation header 让调用方/网关可观测，不影响响应体契约。
-_DEPRECATION_HEADERS = {"Deprecation": "true"}
 
 # T-13：ingest 任务持久化——原 `_TASKS` 内存字典 → SQLite ingest_tasks 表（wiki.db）。
 # 任务创建/状态流转/查询全走 ingest_dao，进程重启后 queued/running 任务可恢复。
@@ -545,34 +539,3 @@ def get_wiki_ingest_status(
     task.pop("result_page_id", None)
     return task
 
-
-@router.get("/v1/wiki/raw/{file_hash}")
-def get_wiki_raw(
-    file_hash: str,
-    request: Request,
-    _: str = Depends(require_agent_key),
-):
-    """遗留端点：按 hash 下载 wiki/raw/ 归档原件（D21-38 废弃，调用方迁移后移除）。
-
-    D21-38（用户 2026-11-25 定案）：wiki 不实现原件归档，出处只记来源标识。
-    本端点仅为既有适配器（doubao/mimo/workbuddy/zcode 的 `wiki-raw` CLI）保留
-    兼容窗口；响应带 ``Deprecation: true``，调用方迁移完成后整段删除。
-    """
-    data_dir: Path = request.app.state.cfg.get("paths", {}).get("data_dir")
-    raw_root = Path(data_dir) / "wiki_raw" if data_dir else Path("data") / "wiki_raw"
-    if not raw_root.is_dir():
-        # 直接返回 JSONResponse（而非 HTTPException）：统一异常处理器会重建
-        # 响应并丢掉 headers，导致 Deprecation 标记在 404 分支丢失。
-        return JSONResponse(
-            status_code=404,
-            content={"error": {"code": "ERR_NOT_FOUND", "message": "原件目录不存在"}},
-            headers=_DEPRECATION_HEADERS,
-        )
-    hits = list(raw_root.rglob(f"{file_hash}.*"))
-    if not hits:
-        return JSONResponse(
-            status_code=404,
-            content={"error": {"code": "ERR_NOT_FOUND", "message": f"原件不存在: {file_hash}"}},
-            headers=_DEPRECATION_HEADERS,
-        )
-    return FileResponse(hits[0], headers=_DEPRECATION_HEADERS)
