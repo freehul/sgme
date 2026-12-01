@@ -102,7 +102,7 @@ def _by_source(res, source: str) -> list[dict]:
 def test_default_three_sources_merged(conns, cfg, mock_vector, tmp_path):
     """scopes 不传 → cfg default_sources 驱动三源并检，三层结果并存。"""
     mem_conn, session_conn, wiki_conn = conns
-    _insert_memory(mem_conn, "NAS 部署配置记录", ["tech_stack"])
+    _insert_memory(mem_conn, "NAS 部署配置记录", ["preferences"])
     wiki_dao.insert_page(
         wiki_conn, "page-nas", "NAS 部署指南", "NAS 部署的完整流程说明",
     )
@@ -166,10 +166,10 @@ def test_memory_route_filter_locks_alias_normalization(conns, cfg, mock_vector):
     """route='skill'（2.1 新值）与 route='skill_candidate'（2.0 旧别名）都不进
     memory 结果；route=NULL 照常返回；显式 scopes 同样过滤。"""
     mem_conn, session_conn, wiki_conn = conns
-    mid_plain = _insert_memory(mem_conn, "NAS 部署配置记录", ["tech_stack"])
-    mid_new = _insert_memory(mem_conn, "NAS 部署技能页", ["tech_stack"], route="skill")
+    mid_plain = _insert_memory(mem_conn, "NAS 部署配置记录", ["preferences"])
+    mid_new = _insert_memory(mem_conn, "NAS 部署技能页", ["preferences"], route="skill")
     mid_old = _insert_memory(
-        mem_conn, "NAS 部署候选条目", ["tech_stack"], route="skill_candidate",
+        mem_conn, "NAS 部署候选条目", ["preferences"], route="skill_candidate",
     )
 
     # 三源并检（scopes 不传）
@@ -194,7 +194,7 @@ def test_memory_route_filter_locks_alias_normalization(conns, cfg, mock_vector):
 def test_empty_default_sources_zero_regression(conns, cfg, mock_vector):
     """default_sources 空列表 / 缺键 → 保持既有行为（memory+skills，不查 wiki）。"""
     mem_conn, session_conn, wiki_conn = conns
-    _insert_memory(mem_conn, "NAS 部署配置记录", ["tech_stack"])
+    _insert_memory(mem_conn, "NAS 部署配置记录", ["preferences"])
     wiki_dao.insert_page(
         wiki_conn, "page-nas", "NAS 部署指南", "NAS 部署的完整流程说明",
     )
@@ -221,7 +221,7 @@ def test_budget_trims_total(conns, cfg, mock_vector, tmp_path):
     """三源各命中若干条 → budget=2 时合计条数 ≤2（按源顺序截断）。"""
     mem_conn, session_conn, wiki_conn = conns
     for i in range(3):
-        _insert_memory(mem_conn, f"NAS 部署配置记录第 {i} 条", ["tech_stack"])
+        _insert_memory(mem_conn, f"NAS 部署配置记录第 {i} 条", ["preferences"])
     wiki_dao.insert_page(
         wiki_conn, "page-nas", "NAS 部署指南", "NAS 部署的完整流程说明",
     )

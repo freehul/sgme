@@ -48,6 +48,8 @@ logger = logging.getLogger("sgme.engine.meaning_anchor")
 
 # v2 维度先验：数值 = 「一年后仍值得保留」的先验强度。
 # 与 D-50 原档位的差异见模块头注释（tech_stack 降档是核心修正）。
+# 注：tech_stack/environment 已于 2026-12-02 按 D21-20 从注册表删除；先验保留仅为
+# 存量记忆（含归档）的意义锚历史评分兼容，新写入不再产生这两个维度标签。
 DIMENSION_PRIOR: dict[str, float] = {
     "identity": 1.00,
     "values": 1.00,

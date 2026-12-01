@@ -55,7 +55,7 @@ def test_memory_gets_linked_to_sunk_page(env, monkeypatch):
     _seed(sess, "f-sunk")
     fake_memory = {
         "content": "用户的雷池 SafeLine WAF 部署在 VPS 上，当前已全停",
-        "dimensions": ["tech_stack"],
+        "dimensions": ["skills"],
         "memory_type": "fact",
         "priority": 50,
         "time_velocity": "static",

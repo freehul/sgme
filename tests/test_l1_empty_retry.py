@@ -24,7 +24,7 @@ def cfg():
 
 _MEM = {
     "content": "用户每天通勤单程 45 分钟",
-    "dimensions": ["技术栈"],
+    "dimensions": ["能力"],
     "memory_type": "persona",
     "priority": 70,
     "time_velocity": "static",

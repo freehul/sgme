@@ -65,7 +65,8 @@ def test_load_daily_template(cfg):
 def test_load_coding_template(cfg):
     t = template.load_template("coding", cfg["dimensions"])
     assert t["name"] == "coding"
-    assert "tech_stack" in t["memory_types"]
+    assert "skills" in t["memory_types"]
+    assert "tech_stack" not in t["memory_types"]  # D21-20：维度已删
 
 
 def test_load_work_template(cfg):
@@ -77,8 +78,9 @@ def test_load_full_template(cfg):
     t = template.load_template("full", cfg["dimensions"])
     assert t["name"] == "full"
     # 全量：2026-08-18 移除 projects/tasks（15→13）→ 2026-09-25 T-203 G2
-    # 停用 style（13→12）；ideas 创意池不入注入模板
-    assert len(t["memory_types"]) == 12
+    # 停用 style（13→12）；ideas 创意池不入注入模板；2026-12-02 D21-20
+    # 删除 tech_stack/environment（12→10）
+    assert len(t["memory_types"]) == 10
 
 
 def test_load_template_not_found_raises():

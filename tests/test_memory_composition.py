@@ -22,6 +22,17 @@ def mem_conn(tmp_path):
     conn = db_mod.connect_memory(tmp_path)
     cfg = config.load_config()
     memory_dao.import_registry(conn, cfg["dimensions"], cfg["aliases"])
+    # D21-20：tech_stack/environment 已从注册表删除，但存量 memory_tags 仍可能带这两个
+    # 历史标签；本文件的 tech_ratio 口径测试必须能写入历史标签 → 在测试库补齐两行
+    # （生产库由启动同步保留行并置 active=0，历史 tags 不动）。
+    for dim_id, name in (("tech_stack", "技术栈"), ("environment", "环境")):
+        conn.execute(
+            "INSERT OR IGNORE INTO dimension_registry "
+            "(id, display_name, category, time_velocity, active, created_at) "
+            "VALUES (?,?,?,?,0,?)",
+            (dim_id, name, "静态", "static", "2026-12-02T00:00:00Z"),
+        )
+    conn.commit()
     yield conn
     conn.close()
 
@@ -52,7 +63,7 @@ def test_empty_db(mem_conn):
 def test_person_and_tech_ratio(mem_conn):
     _add(mem_conn, "m1", ["preferences"])          # person
     _add(mem_conn, "m2", ["habits", "goals"])      # person（多维度只算一次）
-    _add(mem_conn, "m3", ["tech_stack"])           # tech
+    _add(mem_conn, "m3", ["tech_stack"])           # tech（D21-20：维度已删，历史标签仍计入）
     _add(mem_conn, "m4", ["tech_stack", "preferences"])  # 两边都算（口径不互斥）
     comp = stats_dao.memory_composition(mem_conn)
     assert comp["total"] == 4

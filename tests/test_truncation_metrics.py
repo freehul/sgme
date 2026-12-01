@@ -30,7 +30,7 @@ from sgme.raw import store
 
 
 DIMS = [
-    {"id": "tech_stack", "display_name": "技术栈", "type": "static"},
+    {"id": "skills", "display_name": "能力", "type": "static"},
     {"id": "goals", "display_name": "目标", "type": "dynamic"},
 ]
 LLM_CFG = {"chains": {"refinement": []}, "rules": {}}
@@ -40,7 +40,7 @@ GOOD_MEM = {
     "memory_type": "persona",
     "priority": 70,
     "time_velocity": "static",
-    "dimensions": ["技术栈"],
+    "dimensions": ["能力"],
 }
 
 _NODE = {"base_url": "http://127.0.0.1:1/v1", "model": "m", "context_window": 65536}

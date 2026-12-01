@@ -72,7 +72,7 @@ def test_import_persists_memories_and_advances_cursor(home):
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps([
         {"content": "用户有 4080S 显卡", "memory_type": "fact",
-         "priority": 50, "time_velocity": "static", "dimensions": ["tech_stack"]},
+         "priority": 50, "time_velocity": "static", "dimensions": ["skills"]},
     ], ensure_ascii=False), encoding="utf-8")
 
     rc = zcode_import.main(["--home", str(home), "--staging", str(staging)])

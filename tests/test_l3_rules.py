@@ -65,7 +65,7 @@ def test_change_signal_supersedes_same_dimension():
 
 
 def test_change_signal_without_dim_overlap_goes_to_llm_or_store():
-    old = _mem("m1", "用户偏好用 Notion 记笔记", dims=("tech_stack",))
+    old = _mem("m1", "用户偏好用 Notion 记笔记", dims=("skills",))
     d = adjudicate(_new("用户不再用 Notion 记笔记"), [old])
     assert d.kind in ("store", "llm")
 

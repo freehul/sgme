@@ -1046,16 +1046,20 @@ def _(self):
 
 @check("D-32", "能力维度并入技术栈（唯一结构合并）", "done")
 def _(self):
-    # 唯一可判核心：13 维终版注册表里 tech_stack 存在、capability/capabilities
-    # 不独立存在（并入=不再有独立能力维度；将来若新增 capability 维度即违反本决策）。
-    # 注册表其余语义（display_name 等）由 D-6 断言承载。
+    # 唯一可判核心：capability/capabilities 不独立成维（并入=不再有独立能力维度；
+    # 将来若新增 capability 维度即违反本决策）。注册表其余语义（display_name 等）
+    # 由 D-6 断言承载。
+    # ⚠️ 2026-12-02 口径更新（D21-20）：tech_stack 维度已从注册表正式删除，
+    # 「并入 tech_stack」这一结构结论被 2.1 取代——断言改为「tech_stack 不得回潜」，
+    # 与 D21-20 的注册表移除同向；D-32 的「不独立成 capability」部分继续成立。
     body = src("registry_dimensions")
     if not body:
         return [("注册表可读", False, "resources/registry/dimensions.yaml 不存在")]
-    has_ts = "id: tech_stack" in body
+    has_ts = "\n  - id: tech_stack" in body
     leaked = [kw for kw in ("id: capability",) if kw in body]
     return [
-        ("tech_stack 维度存在", has_ts, "resources/registry/dimensions.yaml: id: tech_stack"),
+        ("tech_stack 已按 D21-20 从注册表删除", not has_ts,
+         "resources/registry/dimensions.yaml: 不应再有 active 的 id: tech_stack"),
         ("capability 不再独立成维", not leaked,
          (f"resources/registry/dimensions.yaml: 泄漏 {leaked}") if leaked
          else "resources/registry/dimensions.yaml: 无 capability 独立维度"),

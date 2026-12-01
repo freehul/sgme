@@ -79,7 +79,7 @@ def _mock_embed_unavailable_client() -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
 
 
-def _insert_memory(mem_conn, content="测试内容", dim_ids=("tech_stack",)) -> str:
+def _insert_memory(mem_conn, content="测试内容", dim_ids=("skills",)) -> str:
     """插入一条记忆并返回 memory_id。"""
     return memory_dao.insert_memory(
         mem_conn, content=content, memory_type="persona",
@@ -288,7 +288,7 @@ def test_search_memories_with_rrf(mem_conn, session_conn, cfg):
     results = do_search(
         mem_conn, session_conn,
         query="Python",
-        dimensions=["tech_stack"],
+        dimensions=["skills"],
         limit=10,
         cfg=cfg,
         client=cli,
@@ -313,7 +313,7 @@ def test_search_memories_vector_unavailable(mem_conn, session_conn, cfg):
     results = do_search(
         mem_conn, session_conn,
         query="Python",
-        dimensions=["tech_stack"],
+        dimensions=["skills"],
         limit=10,
         cfg=cfg,
         client=cli,
@@ -343,7 +343,7 @@ def test_recall_routes_consistency_with_search_memories(mem_conn, session_conn, 
     ) is True
 
     bm25, vec, routes = recall_routes(
-        mem_conn, "Python", dimensions=["tech_stack"], limit=10, cfg=cfg, client=cli,
+        mem_conn, "Python", dimensions=["skills"], limit=10, cfg=cfg, client=cli,
     )
     # 向量可用 ⇒ routes 提示调用方执行 RRF 融合
     assert "rrf" in routes
@@ -351,7 +351,7 @@ def test_recall_routes_consistency_with_search_memories(mem_conn, session_conn, 
 
     fused = do_search(
         mem_conn, session_conn, query="Python",
-        dimensions=["tech_stack"], limit=10, cfg=cfg, client=cli,
+        dimensions=["skills"], limit=10, cfg=cfg, client=cli,
     )
     fused_ids = {r["memory_id"] for r in fused}
     recall_ids = {r["memory_id"] for r in bm25} | {r["memory_id"] for r in vec}
@@ -370,7 +370,7 @@ def test_recall_routes_no_fusion(mem_conn, cfg):
     ) is True
 
     bm25, vec, routes = recall_routes(
-        mem_conn, "Python", dimensions=["tech_stack"], limit=10, cfg=cfg, client=cli,
+        mem_conn, "Python", dimensions=["skills"], limit=10, cfg=cfg, client=cli,
     )
     # bm25 结果保持原始 BM25 列表（未被融合改写）
     assert isinstance(bm25, list)
@@ -422,7 +422,7 @@ def test_search_memories_dedup_same_content(mem_conn, session_conn, cfg):
     # Act
     results = do_search(
         mem_conn, session_conn,
-        query="Python", dimensions=["tech_stack"], limit=10,
+        query="Python", dimensions=["skills"], limit=10,
         cfg=cfg, client=cli,
     )
 
@@ -449,7 +449,7 @@ def test_search_memories_limit_respected(mem_conn, session_conn, cfg):
     # Act：limit=5
     results = do_search(
         mem_conn, session_conn,
-        query="Python", dimensions=["tech_stack"], limit=5,
+        query="Python", dimensions=["skills"], limit=5,
         cfg=cfg, client=cli,
     )
 

@@ -149,7 +149,7 @@ class TestComputeInjectMetrics:
         """模拟 build_inject_blocks 输出（case_id=eval-900）。"""
         return [
             {
-                "title": "🧩 技术栈与踩坑",
+                "title": "🧩 能力与踩坑",
                 "items": [
                     {"content": "张明，深圳，后端开发", "memory_id": "eval-900#0"},
                 ],
@@ -264,9 +264,9 @@ class TestRunnerInject:
             difficulty="easy",
             conversation="[msg#1] user: 我用 Python 做后端，会 Rust",
             expected_l1=L1GroundTruth(memories=[
-                GtMemory(content="Python 后端开发", dimensions=["tech_stack", "skills"],
+                GtMemory(content="Python 后端开发", dimensions=["skills"],
                          memory_type="persona", priority=85, time_velocity="static"),
-                GtMemory(content="Rust 系统编程", dimensions=["tech_stack"],
+                GtMemory(content="Rust 系统编程", dimensions=["skills"],
                          memory_type="episodic", priority=75, time_velocity="static"),
                 GtMemory(content="代码注释用中文", dimensions=["style", "preferences"],
                          memory_type="instruction", priority=80, time_velocity="static"),
@@ -291,7 +291,7 @@ class TestRunnerInject:
         # EvalResult 增加 inject 字段（聚合）
         assert result.inject is not None
         assert result.inject.total_blocks >= 1
-        # 引用记忆 [1] = Rust 系统编程 → coding 模板 tech_stack section 应命中
+        # 引用记忆 [1] = Rust 系统编程 → coding 模板 skills section 应命中
         assert result.inject.reference_coverage > 0.0
         assert 0.0 <= result.inject.inject_hit_rate <= 1.0
 
@@ -335,7 +335,7 @@ class TestReporterInject:
             difficulty="easy",
             conversation="[msg#1] user: 我用 Python 做后端",
             expected_l1=L1GroundTruth(memories=[
-                GtMemory(content="Python 后端开发", dimensions=["tech_stack", "skills"],
+                GtMemory(content="Python 后端开发", dimensions=["skills"],
                          memory_type="persona", priority=85, time_velocity="static"),
             ]),
             expected_inject=InjectGroundTruth(

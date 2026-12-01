@@ -194,9 +194,9 @@ def test_e2e_refine_with_dimensions_and_ttl(client, raw_dir):
     r = client.get("/v1/admin/stats", headers=ADMIN)
     stats = r.json()
     assert stats["memories"]["total"] >= 1
-    # 维度分布中应有 tech_stack（"技术栈"归一化后）
+    # 维度分布中应有 skills（"能力"归一化后）
     dim_ids = {d["id"] for d in stats["dimension_distribution"] if d["count"] > 0}
-    assert "tech_stack" in dim_ids or "identity" in dim_ids
+    assert "skills" in dim_ids or "identity" in dim_ids
 
 
 def test_e2e_search_with_dimension_filter(client, raw_dir):

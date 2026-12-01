@@ -72,7 +72,7 @@ def _cands(n: int = 3) -> list[dict]:
     return [{
         "memory_id": f"m{i}",
         "content": f"第 {i} 条候选的正文内容，含一些中文描述用于估算体积",
-        "tags": ["tech_stack", "habits"],
+        "tags": ["skills", "habits"],
         "memory_type": "fact",
         "priority": 50 + i,
         "updated_at": "2026-05-0%dT00:00:00Z" % (i + 1),
@@ -81,7 +81,7 @@ def _cands(n: int = 3) -> list[dict]:
 
 def test_full_output_contains_all_metadata():
     out = l3_adjudicate._format_candidates(_cands(1))
-    assert "dimensions: ['tech_stack', 'habits']" in out
+    assert "dimensions: ['skills', 'habits']" in out
     assert "memory_type: fact" in out
     assert "priority: 50" in out
     assert "2026-05-01T00:00:00Z" in out

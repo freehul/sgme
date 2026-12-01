@@ -164,11 +164,11 @@ def mcp(conns, cfg, raw_dir, mock_llm):
 
 def _insert_memory(mem_conn: sqlite3.Connection, content: str, mid: str | None = None,
                    occurred_at: str | None = None) -> str:
-    """插入一条测试记忆（tech_stack 维度 + 可选溯源）。"""
+    """插入一条测试记忆（preferences 维度 + 可选溯源）。"""
     return memory_dao.insert_memory(
         mem_conn, content=content, memory_type="persona",
         priority=80, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["preferences"],
         memory_id=mid,
         sources=None,
         occurred_at=occurred_at,
@@ -239,7 +239,7 @@ def test_search_memory_with_dimensions_adds_label_route(conns, cfg, mock_vector)
     # Act
     data = search(
         mem_conn, session_conn, cfg,
-        query="Python", scopes=["memory"], dimensions=["tech_stack"], match="any",
+        query="Python", scopes=["memory"], dimensions=["preferences"], match="any",
     ).data
 
     # Assert

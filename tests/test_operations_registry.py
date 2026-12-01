@@ -196,9 +196,9 @@ def test_registry_update_dim_unknown_fails_not_found(conns):
 def test_registry_create_alias_returns_operation_result_ok(conns, cfg):
     """registry_create_alias → ok=True，alias/dimension_id 回显。"""
     mem_conn, _, _ = conns
-    res = registry_create_alias(mem_conn, cfg, alias="技术选型", dimension_id="tech_stack")
+    res = registry_create_alias(mem_conn, cfg, alias="编程能力", dimension_id="skills")
     assert res.ok is True
-    assert res.data == {"status": "ok", "alias": "技术选型", "dimension_id": "tech_stack"}
+    assert res.data == {"status": "ok", "alias": "编程能力", "dimension_id": "skills"}
 
 
 def test_registry_create_alias_unknown_dim_fails_not_found(conns):
@@ -271,10 +271,10 @@ def test_alias_http_shape_complete(conns, cfg):
     """registry_create_alias / registry_delete_alias 的 data 投影键序冻结。"""
     mem_conn, _, _ = conns
     create_body = http_payload(
-        registry_create_alias(mem_conn, cfg, alias="技术选型", dimension_id="tech_stack").data
+        registry_create_alias(mem_conn, cfg, alias="编程能力", dimension_id="skills").data
     )
     assert list(create_body.keys()) == ALIAS_TOP_KEYS
-    delete_body = http_payload(registry_delete_alias(mem_conn, cfg, "技术选型").data)
+    delete_body = http_payload(registry_delete_alias(mem_conn, cfg, "编程能力").data)
     assert list(delete_body.keys()) == DELETE_TOP_KEYS
 
 
@@ -288,7 +288,7 @@ def test_list_endpoint_contract_unchanged(client):
     assert list(body.keys()) == LIST_TOP_KEYS
     assert body["total"] == len(sgme_config.load_config()["dimensions"])
     dims = {d["id"] for d in body["dimensions"]}
-    assert {"identity", "family", "goals", "tech_stack"} <= dims
+    assert {"identity", "family", "goals", "skills"} <= dims
     identity = next(d for d in body["dimensions"] if d["id"] == "identity")
     assert list(identity.keys()) == DIMENSION_FIELD_KEYS
     assert "身份" in identity["aliases"]
@@ -361,12 +361,12 @@ def test_update_endpoint_contract_unchanged(client):
 def test_alias_create_endpoint_contract_unchanged(client):
     """POST /v1/admin/registry/aliases：别名出现在维度详情（改造前逐条一致）。"""
     resp = client.post("/v1/admin/registry/aliases", json={
-        "alias": "技术选型", "dimension_id": "tech_stack",
+        "alias": "编程能力", "dimension_id": "skills",
     }, headers=ADMIN_HEADERS)
     assert resp.status_code == 200, resp.text
     assert list(resp.json().keys()) == ALIAS_TOP_KEYS
-    resp2 = client.get("/v1/admin/registry/tech_stack", headers=ADMIN_HEADERS)
-    assert "技术选型" in resp2.json()["dimension"]["aliases"]
+    resp2 = client.get("/v1/admin/registry/skills", headers=ADMIN_HEADERS)
+    assert "编程能力" in resp2.json()["dimension"]["aliases"]
 
 
 def test_alias_delete_endpoint_contract_unchanged(client):
@@ -431,7 +431,7 @@ def test_deactivate_dim_refreshes_cfg_dimensions(conns, cfg):
 # ---------- 5. T-128 维度注册表一致性校验 ----------
 
 def test_dim_consistency_healthy_is_consistent(conns):
-    """健康态（import 自 YAML 的 14 维度全 active）：consistent=True 无差集。"""
+    """健康态（import 自 YAML 的 11 维度全 active）：consistent=True 无差集。"""
     mem_conn, _, _ = conns
     yaml_ids = {d["id"] for d in sgme_config.load_config()["dimensions"]}
     report = memory_dao.check_dimension_consistency(mem_conn, yaml_ids)

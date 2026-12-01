@@ -284,7 +284,8 @@ PERSON_DIMENSIONS = frozenset({
 #: 但更容易和技术内容混同，故与严格口径分开报，供对照判读）
 PERSON_DIMENSIONS_EXTENDED = PERSON_DIMENSIONS | {"focus", "skills", "ideas"}
 
-#: 技术类维度
+#: 技术类维度（D21-20 已于 2026-12-02 从注册表删除；此处保留用于读存量标签的
+#: 历史指标——新记忆不会再产生这两个标签，tech_ratio 按构造趋近 0）
 TECH_DIMENSIONS = frozenset({"tech_stack", "environment"})
 
 

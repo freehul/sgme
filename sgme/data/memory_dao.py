@@ -156,6 +156,50 @@ def count_dimensions(conn: sqlite3.Connection) -> int:
     return cur.fetchone()["c"]
 
 
+#: D21-20（2026-12-02）：已从注册表正式删除的维度 id。
+#: 种子不再导入它们；启动时若 YAML 未声明而 DB 仍是 active=1，则置 active=0，
+#: 并清掉 DB 里的别名映射（否则 L1 仍会把「技术栈」归一化回已删维度）。
+#: 历史 memory_tags / 记忆行一律不动。回滚：恢复 YAML 条目 + 将两行 active 置回 1；
+#: 别名会由 import_registry 按 YAML 重新导入（整表回滚）。
+RETIRED_DIMENSION_IDS = frozenset({"tech_stack", "environment"})
+
+
+def deactivate_retired_dimensions(
+    conn: sqlite3.Connection, yaml_dim_ids: set[str] | frozenset[str]
+) -> list[str]:
+    """D21-20：停用注册表已删除、但 DB 存量行仍 active 的维度，并清其别名。
+
+    YAML 只要重新声明该维度（回滚）就不在此处停用——rollback 时由运维把
+    DB 行 active 置回 1（整表回滚），避免「停用维度重启复活」的旧语义被破坏。
+
+    别名必须一并删除：``build_alias_map`` 读 DB，不删的话模型输出「技术栈」
+    仍会被归一化回 ``tech_stack``，等于注册表删了但打标通道还在。
+
+    Returns:
+        实际被停用的维度 id 列表（幂等：已 active=0 / 行不存在 → 不计入）。
+    """
+    retired = sorted(RETIRED_DIMENSION_IDS - set(yaml_dim_ids))
+    deactivated: list[str] = []
+    changed = False
+    for dim_id in retired:
+        row = conn.execute(
+            "SELECT active FROM dimension_registry WHERE id=?", (dim_id,)
+        ).fetchone()
+        if row is not None and row["active"] == 1:
+            conn.execute(
+                "UPDATE dimension_registry SET active=0 WHERE id=?", (dim_id,)
+            )
+            deactivated.append(dim_id)
+            changed = True
+        # 别名是配置不是历史数据：删除不影响溯源；回滚时 import_registry 会重建
+        cur = conn.execute("DELETE FROM dimension_alias WHERE dimension_id=?", (dim_id,))
+        if cur.rowcount:
+            changed = True
+    if changed:
+        conn.commit()
+    return deactivated
+
+
 def get_dimension(conn: sqlite3.Connection, dim_id: str) -> dict | None:
     cur = conn.execute(
         "SELECT * FROM dimension_registry WHERE id=?", (dim_id,)

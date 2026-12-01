@@ -33,7 +33,7 @@ BASE_TS = "2026-03-01T00:00:00Z"
 #: ⚠️ 时间线设计（2026-10-17 修正，首轮实跑踩坑）：
 #: 池条目的 `updated_at` **必须比填充条目更新**。
 #: 因为候选池按 `updated_at DESC` 取 top-n 截断——首版让填充比池更新，结果
-#: `pool-0001` / `pool-0008` 被 60 条填充挤出候选池（environment 维度共 63 条），
+#: `pool-0001` / `pool-0008` 被 60 条填充挤出候选池（habits 维度共 63 条），
 #: 目标候选根本没送到模型眼前，`skip_subsumed` / `escape_path` 两条 expect
 #: **在物理上不可达成**（模型只好判 store，理由也写得很对）。那是语料缺陷，
 #: 不是模型能力问题——绝对准确率因此被严重低估（实测 50%）。
@@ -62,7 +62,7 @@ POOL: list[dict[str, Any]] = [
         # 池条目，批序就会互相破坏（先跑的那条把候选归档掉，后跑的就找不到目标）。
         "memory_id": "pool-0001",
         "content": "用户的家庭服务器上部署了 SGME 记忆引擎",
-        "dimension_ids": ["environment"],
+        "dimension_ids": ["habits"],
         "memory_type": "fact",
         "priority": 60,
         "updated_day": 61,
@@ -70,7 +70,7 @@ POOL: list[dict[str, Any]] = [
     {
         "memory_id": "pool-update-increment",
         "content": "用户的家庭服务器上部署了反向代理服务",
-        "dimension_ids": ["environment"],
+        "dimension_ids": ["habits"],
         "memory_type": "fact",
         "priority": 55,
         "updated_day": 69,
@@ -102,7 +102,7 @@ POOL: list[dict[str, Any]] = [
     {
         "memory_id": "pool-0005",
         "content": "用户的家庭服务器是纯 CPU 推理，没有独立显卡",
-        "dimension_ids": ["environment"],
+        "dimension_ids": ["habits"],
         "memory_type": "fact",
         "priority": 50,
         "updated_day": 65,
@@ -132,7 +132,7 @@ POOL: list[dict[str, Any]] = [
         # 含 Windows 风格路径：JSON 转义 / 就地修复专项场景
         "memory_id": "pool-0008",
         "content": r"用户的样例项目目录结构是 C:\work\demo 下的 src 与 tests",
-        "dimension_ids": ["environment"],
+        "dimension_ids": ["habits"],
         "memory_type": "fact",
         "priority": 45,
         "updated_day": 68,
@@ -163,7 +163,7 @@ BATCHES: list[dict[str, Any]] = [
         "new_memories": [
             {
                 "content": "用户在一台服务器上部署了软件",
-                "dimension_ids": ["environment"],
+                "dimension_ids": ["habits"],
                 "memory_type": "fact",
             }
         ],
@@ -176,7 +176,7 @@ BATCHES: list[dict[str, Any]] = [
         "new_memories": [
             {
                 "content": "用户的家庭服务器上部署了反向代理服务，并配置了每日自动备份、备份保留 7 份",
-                "dimension_ids": ["environment"],
+                "dimension_ids": ["habits"],
                 "memory_type": "fact",
             }
         ],
@@ -220,7 +220,7 @@ BATCHES: list[dict[str, Any]] = [
         "new_memories": [
             {
                 "content": r"用户的样例项目目录结构调整为 C:\work\demo 下的 src / tests / docs 三个子目录",
-                "dimension_ids": ["environment"],
+                "dimension_ids": ["habits"],
                 "memory_type": "fact",
             }
         ],
@@ -295,7 +295,7 @@ _FAMILIES: list[tuple[str, str, str, str | None, str]] = [
     ("merge_display", "tech_stack", "merge",
      "用户的外接显示器是双 4K 27 寸，一台 144Hz、一台标准刷新率",
      "用户的显示器用双屏气动支架，桌面走线走理线槽收纳"),
-    ("merge_backup", "environment", "merge",
+    ("merge_backup", "habits", "merge",
      "用户的家庭服务器上部署了备份服务，每日快照保留 30 天",
      "备份同时落一份到外置硬盘，每周做一次离线校验"),
     ("merge_file_mgmt", "habits", "merge",
@@ -427,7 +427,7 @@ POOL.extend(_build_families()[0])
 BATCHES.extend(_build_families()[1])
 
 
-def make_fillers(n: int, *, dimension: str = "environment") -> list[dict[str, Any]]:
+def make_fillers(n: int, *, dimension: str = "habits") -> list[dict[str, Any]]:
     """生成 n 条**同维度、语义相近**的填充记忆（确定性，不经 LLM）。
 
     目的：把总候选数顶到 prescreen 上限之上，让截断真的发生（池太小时
@@ -463,7 +463,7 @@ def build_pool(fillers: int = 0, boundary_fillers: int = 0) -> list[dict[str, An
     """池 = POOL + 环境填充 + 边界填充。
 
     Args:
-        fillers: 环境填充条数（`environment` 维度，把总候选数顶到上限之上）。
+        fillers: 环境填充条数（`habits` 维度，把总候选数顶到上限之上）。
         boundary_fillers: 边界填充条数（`focus` 维度，把边界目标挤到 31..50 之间）。
     """
     return list(POOL) + make_fillers(fillers) + make_boundary_fillers(boundary_fillers)

@@ -83,7 +83,7 @@ def _stub_deepseek_l1(monkeypatch):
             "memory_type": "persona",
             "priority": 70,
             "time_velocity": "static",
-            "dimensions": ["技术栈"],
+            "dimensions": ["能力"],
         }], "deepseek", {"stage": "l1_extraction", "version": "v019", "variant": None})
 
     monkeypatch.setattr(refine_mod.l2_extraction, "extract_memories", fake_extract)

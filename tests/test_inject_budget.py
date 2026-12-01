@@ -108,8 +108,8 @@ def _seed_full_34(mem_conn) -> None:
     for i in range(10):
         _insert(mem_conn, f"身份记忆{i}", ["identity"])
     for i in range(8):
-        # section2 为 match=all（默认），需要两个标签同时命中
-        _insert(mem_conn, f"技术记忆{i}", ["skills", "tech_stack"])
+        # section2 为 match=all（默认）；D21-20 后仅 skills 一个维度
+        _insert(mem_conn, f"技术记忆{i}", ["skills"])
     for i in range(8):
         _insert(mem_conn, f"偏好记忆{i}", ["preferences"])
     for i in range(8):

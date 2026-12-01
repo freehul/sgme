@@ -108,7 +108,7 @@ class TestGroundTruthDerivation:
             ),
             expected_l1=L1GroundTruth(memories=[
                 GtMemory(content="张明在深圳做后端", dimensions=["identity"]),
-                GtMemory(content="用 Python 和 Go", dimensions=["tech_stack"]),
+                GtMemory(content="用 Python 和 Go", dimensions=["skills"]),
             ]),
         )
 
@@ -186,7 +186,7 @@ class TestFtsOrderingInvariant:
         memory_dao.insert_memory(
             eval_db, content="Python FastAPI 底座", memory_type="persona",
             priority=50, time_velocity="static", ttl_days=None,
-            dimension_ids=["tech_stack"],
+            dimension_ids=["skills"],
         )
         init_fts(eval_db)  # ← 晚于 insert（旧实现：已有行不回填 FTS；新实现：自愈重建）
 
@@ -207,7 +207,7 @@ class TestFtsOrderingInvariant:
         memory_dao.insert_memory(
             eval_db, content="Python FastAPI 底座", memory_type="persona",
             priority=50, time_velocity="static", ttl_days=None,
-            dimension_ids=["tech_stack"],
+            dimension_ids=["skills"],
         )
         rows = eval_db.execute(
             "SELECT m.memory_id FROM memories_fts f "
@@ -267,7 +267,7 @@ class TestBuildCorpus:
             conversation="[msg#1] 2026-01-01T10:00:00Z user:\n 张明在深圳用 Python\n",
             expected_l1=L1GroundTruth(memories=[
                 GtMemory(content="张明在深圳", dimensions=["identity"]),
-                GtMemory(content="用 Python", dimensions=["tech_stack"]),
+                GtMemory(content="用 Python", dimensions=["skills"]),
             ]),
         )
         corpus = build_corpus(

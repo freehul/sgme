@@ -347,7 +347,7 @@ def test_refine_publishes_memory_updated(mem_conn, session_conn, cfg, raw_dir, m
 
     # mock L1 + L2（L2 用空场景避免触发聚合）
     l1_body = json.dumps([
-        {"content": "用户用 Python 写后端", "dimensions": ["技术栈"],
+        {"content": "用户用 Python 写后端", "dimensions": ["能力"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static",
          "source_message_ids": [1]},
     ])

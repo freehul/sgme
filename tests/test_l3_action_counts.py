@@ -74,11 +74,11 @@ def _batch_runs(mem_conn):
 def test_batch_action_counts_recorded(mem_conn, cfg):
     """一批两条决策（update + skip）→ 批 run 的 action_counts 含各 action 计数。"""
     cfg["l3_adjudicate"] = {"prescreen": None}
-    old_id = _insert_existing(mem_conn, "旧技术栈：Python 3.10", ["tech_stack"])
+    old_id = _insert_existing(mem_conn, "旧技术栈：Python 3.10", ["skills"])
     new_memories = [
-        {"content": "新技术栈：Python 3.11", "dimension_ids": ["tech_stack"],
+        {"content": "新技术栈：Python 3.11", "dimension_ids": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
-        {"content": "重复信息：Python 3.10 相关", "dimension_ids": ["tech_stack"],
+        {"content": "重复信息：Python 3.10 相关", "dimension_ids": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
     ]
     body = json.dumps([
@@ -208,10 +208,10 @@ def test_no_candidate_store_recorded_as_separate_run(mem_conn, cfg):
     「记忆已落库但零裁决记录」的根因（分支未记账，非写入失败）。
     """
     cfg["l3_adjudicate"] = {"prescreen": None}
-    _insert_existing(mem_conn, "旧技术栈：Python 3.10", ["tech_stack"])
+    _insert_existing(mem_conn, "旧技术栈：Python 3.10", ["skills"])
     new_memories = [
         {   # 有候选：同维度 + 关键词重叠 → 进批送 LLM
-            "content": "新技术栈：Python 3.11", "dimension_ids": ["tech_stack"],
+            "content": "新技术栈：Python 3.11", "dimension_ids": ["skills"],
             "memory_type": "persona", "priority": 80, "time_velocity": "static",
         },
         {   # 无候选：goals 池为空 → 组级候选为空，不进批，走「无裁决默认 store」

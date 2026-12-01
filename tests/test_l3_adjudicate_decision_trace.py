@@ -54,7 +54,7 @@ def _mock_llm(body: str):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def _new(idx_content: str, dimension: str = "tech_stack") -> dict:
+def _new(idx_content: str, dimension: str = "skills") -> dict:
     return {
         "content": idx_content, "dimension_ids": [dimension],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
@@ -70,7 +70,7 @@ def _insert_existing(conn, content: str, dims: list[str]) -> str:
 
 def test_decisions_aligned_with_new_memories(mem_conn, cfg):
     """每条新记忆一个留痕项，下标与输入对齐（跨臂比对的键）。"""
-    _insert_existing(mem_conn, "旧记忆", ["tech_stack"])
+    _insert_existing(mem_conn, "旧记忆", ["skills"])
     new_memories = [_new("新记忆甲"), _new("新记忆乙")]
     body = json.dumps([
         {"new_memory_index": 0, "candidate_ids": [], "action": "store", "reason": "全新"},
@@ -85,7 +85,7 @@ def test_decisions_aligned_with_new_memories(mem_conn, cfg):
 
 def test_decisions_record_candidate_ids_and_reason(mem_conn, cfg):
     """命中候选的 id 与理由入留痕（G3-c 需要能看出「判给了谁」）。"""
-    old_id = _insert_existing(mem_conn, "用户用 A 工具", ["tech_stack"])
+    old_id = _insert_existing(mem_conn, "用户用 A 工具", ["skills"])
     new_memories = [_new("用户用 A 工具和 B 工具")]
     body = json.dumps([{
         "new_memory_index": 0, "candidate_ids": [old_id], "action": "update",
@@ -101,7 +101,7 @@ def test_decisions_record_candidate_ids_and_reason(mem_conn, cfg):
 
 def test_decisions_fallback_store_recorded(mem_conn, cfg):
     """LLM 未给某条新记忆裁决 → 走「无裁决默认 store」，留痕如实记为 store。"""
-    _insert_existing(mem_conn, "旧", ["tech_stack"])
+    _insert_existing(mem_conn, "旧", ["skills"])
     new_memories = [_new("甲"), _new("乙")]
     # 只给 index 0 的裁决，index 1 缺失
     body = json.dumps([{"new_memory_index": 0, "candidate_ids": [], "action": "skip"}])
@@ -115,7 +115,7 @@ def test_decisions_fallback_store_recorded(mem_conn, cfg):
 
 def test_decisions_not_persisted_to_db(mem_conn, cfg):
     """留痕**不落库**：refine_runs 无新列（零迁移约束）。"""
-    _insert_existing(mem_conn, "旧", ["tech_stack"])
+    _insert_existing(mem_conn, "旧", ["skills"])
     body = json.dumps([{"new_memory_index": 0, "candidate_ids": [], "action": "store"}])
     l3_adjudicate.resolve_conflicts([_new("甲")], mem_conn, cfg, client=_mock_llm(body))
 

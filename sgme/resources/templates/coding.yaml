@@ -1,14 +1,9 @@
 # 2.1（SGME2.1 改造方案 V2.2 D-31）：mode 模板将降级为维度白名单（D-31）；I1/I2/I3 注入路径不读本文件。
 name: coding
 display_name: 编码模式
-memory_types: [tech_stack, skills, preferences]  # T-203 G2：style 并入 preferences
+memory_types: [skills, preferences]  # D21-20（2026-12-02）：tech_stack 维度已删除（技术内容迁 wiki）
 token_budget: 600
 sections:
-  - title: "🧩 技术栈与踩坑"
-    query:
-      dimensions: [tech_stack]
-      priority_min: 70
-      limit: 5
   - title: "⚙️ 工作方式"
     query:
       dimensions: [skills, preferences]  # T-203 G2：原 [style, skills]，style 并入 preferences

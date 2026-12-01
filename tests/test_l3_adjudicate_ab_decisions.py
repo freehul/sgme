@@ -56,7 +56,7 @@ def test_fillers_deterministic_and_same_dimension():
     a = C.make_fillers(5)
     b = C.make_fillers(5)
     assert [x["content"] for x in a] == [x["content"] for x in b]
-    assert all(x["dimension_ids"] == ["environment"] for x in a)
+    assert all(x["dimension_ids"] == ["habits"] for x in a)
     # 填充的 updated_at 必须**比池条目旧** —— 否则会把池条目挤出候选池，
     # 目标候选根本送不到模型眼前，expect 在物理上不可达成（首版踩坑，见模块注释）
     assert max(x["updated_day"] for x in a) < min(m["updated_day"] for m in C.POOL)
@@ -69,7 +69,7 @@ def test_pool_entries_survive_candidate_cap():
     导致 `skip_subsumed`/`escape_path` 两条 expect 不可达成、准确率被严重低估。
     """
     pool = C.build_pool(60)
-    env = [m for m in pool if "environment" in m["dimension_ids"]]
+    env = [m for m in pool if "habits" in m["dimension_ids"]]
     env_sorted = sorted(env, key=lambda m: -m["updated_day"])
     hand = [m["memory_id"] for m in env if not m["memory_id"].startswith("filler")]
     assert len(env) > 50, "候选数必须超过最大上限，否则截断不发生 → 假绿灯"

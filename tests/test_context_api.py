@@ -121,7 +121,7 @@ def _insert(
         priority=70,
         time_velocity="dynamic",
         ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
         memory_id=mid,
         facts=facts,
         extra=extra,

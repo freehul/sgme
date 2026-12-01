@@ -99,11 +99,11 @@ def client(app):
 # ---------- 工具 ----------
 
 def _insert_memory(mem_conn: sqlite3.Connection, content: str, mid: str | None = None) -> str:
-    """插入一条测试记忆（tech_stack 维度）。"""
+    """插入一条测试记忆（skills 维度）。"""
     return memory_dao.insert_memory(
         mem_conn, content=content, memory_type="persona",
         priority=80, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
         memory_id=mid,
         sources=None,
     )

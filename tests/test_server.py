@@ -341,7 +341,7 @@ def test_search_returns_trace(client, raw_dir):
     memory_dao.insert_memory(
         mem_conn, content="SGME 底座从 Fork 改为 Python 自研",
         memory_type="persona", priority=85, time_velocity="static",
-        ttl_days=None, dimension_ids=["goals", "tech_stack"],
+        ttl_days=None, dimension_ids=["goals", "skills"],
         sources=[(f"{file_id}:1", "session")],
     )
 

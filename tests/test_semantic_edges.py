@@ -114,7 +114,7 @@ def test_parse_adjudication_output_with_relations_and_legacy():
 # ---------- _write_semantic_edges 过滤 ----------
 
 def test_write_edges_writes_valid(mem_conn, cfg):
-    cand = _insert_existing(mem_conn, "旧记忆：用户喜欢打飞盘", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆：用户喜欢打飞盘", ["skills"])
     decision = l3_adjudicate.ConflictDecision(
         new_memory_index=0, candidate_ids=[], action="store",
         relations=[l3_adjudicate.RelationEdge(cand, "similar", 0.85)],
@@ -129,7 +129,7 @@ def test_write_edges_writes_valid(mem_conn, cfg):
 
 
 def test_write_edges_below_min_weight_skipped(mem_conn, cfg):
-    cand = _insert_existing(mem_conn, "旧记忆", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆", ["skills"])
     decision = l3_adjudicate.ConflictDecision(
         0, [], "store",
         relations=[l3_adjudicate.RelationEdge(cand, "similar", 0.4)],  # < 0.6 默认阈值
@@ -140,7 +140,7 @@ def test_write_edges_below_min_weight_skipped(mem_conn, cfg):
 
 def test_write_edges_skips_archived_candidates(mem_conn, cfg):
     """被 update/merge 归档的候选跳过（替代关系由 archive 链承载）。"""
-    cand = _insert_existing(mem_conn, "旧记忆", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆", ["skills"])
     decision = l3_adjudicate.ConflictDecision(
         0, [cand], "update",  # candidate_ids 命中 → 归档 → relations 里的它跳过
         relations=[l3_adjudicate.RelationEdge(cand, "similar", 0.95)],
@@ -150,7 +150,7 @@ def test_write_edges_skips_archived_candidates(mem_conn, cfg):
 
 
 def test_write_edges_skips_inactive_candidate(mem_conn, cfg):
-    cand = _insert_existing(mem_conn, "旧记忆", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆", ["skills"])
     memory_dao.reject_memory(mem_conn, cand, "测试 reject")
     decision = l3_adjudicate.ConflictDecision(
         0, [], "store",
@@ -161,7 +161,7 @@ def test_write_edges_skips_inactive_candidate(mem_conn, cfg):
 
 
 def test_write_edges_disabled_by_config(mem_conn, cfg):
-    cand = _insert_existing(mem_conn, "旧记忆", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆", ["skills"])
     cfg2 = json.loads(json.dumps(cfg))
     cfg2["l3_adjudicate"]["semantic_edges"]["enabled"] = False
     decision = l3_adjudicate.ConflictDecision(
@@ -172,7 +172,7 @@ def test_write_edges_disabled_by_config(mem_conn, cfg):
 
 
 def test_write_edges_no_memory_id_or_no_relations(mem_conn, cfg):
-    cand = _insert_existing(mem_conn, "旧记忆", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆", ["skills"])
     # 无 memory_id（skip 决策路径）
     d1 = l3_adjudicate.ConflictDecision(0, [], "skip", relations=[l3_adjudicate.RelationEdge(cand, "similar", 0.9)])
     assert l3_adjudicate._write_semantic_edges(mem_conn, {}, d1, cfg) == 0
@@ -186,8 +186,8 @@ def test_write_edges_no_memory_id_or_no_relations(mem_conn, cfg):
 def test_resolve_conflicts_writes_semantic_edges(monkeypatch, mem_conn, cfg):
     """LLM 输出带 relations 的 store 裁决 → 落库后写边 + 计数。"""
     monkeypatch.setattr(l3_adjudicate.llm_chain, "batch_budget", lambda *a, **k: 10000)
-    cand1 = _insert_existing(mem_conn, "旧记忆：经常去公园打飞盘", ["tech_stack"])
-    cand2 = _insert_existing(mem_conn, "旧记忆：喜欢喝咖啡", ["tech_stack"])
+    cand1 = _insert_existing(mem_conn, "旧记忆：经常去公园打飞盘", ["skills"])
+    cand2 = _insert_existing(mem_conn, "旧记忆：喜欢喝咖啡", ["skills"])
     body = json.dumps([{
         "new_memory_index": 0, "candidate_ids": [], "action": "store", "reason": "r",
         "relations": [
@@ -197,7 +197,7 @@ def test_resolve_conflicts_writes_semantic_edges(monkeypatch, mem_conn, cfg):
     }])
     cli = _mock_llm_client(body)
     new_memories = [{
-        "content": "新记忆：上周末和朋友去公园玩飞盘", "dimension_ids": ["tech_stack"],
+        "content": "新记忆：上周末和朋友去公园玩飞盘", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     result = l3_adjudicate.resolve_conflicts(new_memories, mem_conn, cfg, client=cli)
@@ -213,14 +213,14 @@ def test_resolve_conflicts_writes_semantic_edges(monkeypatch, mem_conn, cfg):
 def test_resolve_conflicts_update_archives_no_semantic_edge(monkeypatch, mem_conn, cfg):
     """update 命中候选 → 候选归档 → relations 里的它不写边（archive 链承载替代关系）。"""
     monkeypatch.setattr(l3_adjudicate.llm_chain, "batch_budget", lambda *a, **k: 10000)
-    cand = _insert_existing(mem_conn, "旧记忆：喜欢喝咖啡", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆：喜欢喝咖啡", ["skills"])
     body = json.dumps([{
         "new_memory_index": 0, "candidate_ids": [cand], "action": "update", "reason": "r",
         "relations": [{"candidate_id": cand, "relation": "similar", "confidence": 0.95}],
     }])
     cli = _mock_llm_client(body)
     new_memories = [{
-        "content": "新记忆：更喜欢喝美式咖啡", "dimension_ids": ["tech_stack"],
+        "content": "新记忆：更喜欢喝美式咖啡", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     result = l3_adjudicate.resolve_conflicts(new_memories, mem_conn, cfg, client=cli)
@@ -233,7 +233,7 @@ def test_resolve_conflicts_multiple_memories_first_with_edges(monkeypatch, mem_c
     """回归：多条新记忆且首条带语义边——_write_semantic_edges 隐式事务必须提交，
     否则第二条 insert_memory 的 BEGIN 抛 "cannot start a transaction within a transaction"。"""
     monkeypatch.setattr(l3_adjudicate.llm_chain, "batch_budget", lambda *a, **k: 10000)
-    cand = _insert_existing(mem_conn, "旧记忆：飞盘俱乐部", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆：飞盘俱乐部", ["skills"])
     body = json.dumps([
         {
             "new_memory_index": 0, "candidate_ids": [], "action": "store", "reason": "r",
@@ -243,9 +243,9 @@ def test_resolve_conflicts_multiple_memories_first_with_edges(monkeypatch, mem_c
     ])
     cli = _mock_llm_client(body)
     new_memories = [
-        {"content": "新记忆1：玩飞盘", "dimension_ids": ["tech_stack"],
+        {"content": "新记忆1：玩飞盘", "dimension_ids": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
-        {"content": "新记忆2：喝咖啡", "dimension_ids": ["tech_stack"],
+        {"content": "新记忆2：喝咖啡", "dimension_ids": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
     ]
     result = l3_adjudicate.resolve_conflicts(new_memories, mem_conn, cfg, client=cli)
@@ -257,14 +257,14 @@ def test_resolve_conflicts_multiple_memories_first_with_edges(monkeypatch, mem_c
 def test_resolve_conflicts_rerun_idempotent(monkeypatch, mem_conn, cfg):
     """确定性 edge_id 幂等：同一裁决重跑不产生重复边。"""
     monkeypatch.setattr(l3_adjudicate.llm_chain, "batch_budget", lambda *a, **k: 10000)
-    cand = _insert_existing(mem_conn, "旧记忆：打飞盘", ["tech_stack"])
+    cand = _insert_existing(mem_conn, "旧记忆：打飞盘", ["skills"])
     body = json.dumps([{
         "new_memory_index": 0, "candidate_ids": [], "action": "store", "reason": "r",
         "relations": [{"candidate_id": cand, "relation": "similar", "confidence": 0.8}],
     }])
     cli = _mock_llm_client(body)
     new_memories = [{
-        "content": "新记忆：飞盘俱乐部训练", "dimension_ids": ["tech_stack"],
+        "content": "新记忆：飞盘俱乐部训练", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     # 第一次：store 新记忆 + 写 1 边（带 source_ref 供幂等比对）

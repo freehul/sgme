@@ -68,7 +68,7 @@ def _shared_group(idx: int, shared_id: str, shared_len: int = 8000):
     """构造引用同一条共享候选的分组（三组共享 → sum 口径重复计费三次）。"""
     return l3_adjudicate.CandidateGroup(
         new_memory_index=idx,
-        new_memory={"content": f"NM{idx}", "dimension_ids": ["tech_stack"]},
+        new_memory={"content": f"NM{idx}", "dimension_ids": ["skills"]},
         candidates=[{"memory_id": shared_id, "content": "x" * shared_len}],
     )
 
@@ -105,10 +105,10 @@ def _setup_one_batch(mem_conn, cfg):
     old_id = memory_dao.insert_memory(
         mem_conn, content="旧事实：项目使用 Python 3.10",
         memory_type="persona", priority=60, time_velocity="static",
-        ttl_days=None, dimension_ids=["tech_stack"],
+        ttl_days=None, dimension_ids=["skills"],
     )
     new_memories = [{"content": "新事实：项目升级到 Python 3.11",
-                     "dimension_ids": ["tech_stack"], "memory_type": "persona",
+                     "dimension_ids": ["skills"], "memory_type": "persona",
                      "priority": 80, "time_velocity": "static"}]
     return old_id, new_memories
 

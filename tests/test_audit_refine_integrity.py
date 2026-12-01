@@ -98,7 +98,7 @@ def _make_raw_file(session_conn, file_id="f-audit", messages=None,
     """构造 raw 文件 + raw_files 行（照 test_engine._setup_raw_file）。"""
     msgs = messages or [
         {"timestamp": "2026-08-04T10:00:00Z", "role": "user", "content": "我用 Python 3.11 写 SGME 项目"},
-        {"timestamp": "2026-08-04T10:01:00Z", "role": "assistant", "content": "了解，技术栈记下了"},
+        {"timestamp": "2026-08-04T10:01:00Z", "role": "assistant", "content": "了解，能力记下了"},
     ]
     raw_store.write_new_file(
         file_id=file_id, session_key="sess_audit",
@@ -120,7 +120,7 @@ def _stub_l1_one_memory(monkeypatch, calls: list):
         calls.append(1)
         return ([{
             "content": "用户使用 Python 3.11",
-            "dimensions": ["技术栈"],
+            "dimensions": ["能力"],
             "memory_type": "persona", "priority": 80, "time_velocity": "static",
             "source_message_ids": [2],
         }], "mock", {"stage": "l1_extraction", "version": "test-mock", "variant": None})

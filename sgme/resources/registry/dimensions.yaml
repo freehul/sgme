@@ -55,17 +55,12 @@ dimensions:
     category: 静态
     time_velocity: static
     ttl_days: null
-    description: 技能栈与知识领域（Python 熟练、懂架构设计）。
-    boundaries: "vs 技术栈：能力=人会什么；技术栈=系统/项目用了什么、选型与踩坑"
+    description: 用户能力与知识领域（Python 熟练、懂架构设计）。
+    boundaries: "vs 偏好：能力=这个人会不会（可验证的能力事实）；偏好=喜欢怎样做事。技术选型/踩坑属 wiki，不入画像维度（D21-20）"
 
-  - id: tech_stack
-    display_name: 技术栈
-    priority: 80
-    category: 静态
-    time_velocity: static
-    ttl_days: null
-    description: 技术选型、方案决策、踩坑记录（LM Studio 64K、read_file 误判 binary）。
-    boundaries: "vs 能力：见能力；vs 项目：方案决策归技术栈，项目进展归项目"
+  # tech_stack / environment 已删除（2026-12-02 D21-20）：环境事实不是「这个人」，
+  # 内容迁 wiki；历史 memory_tags 与记忆行不动，存量 DB 维度行由启动同步置 active=0。
+  # 回滚 = 恢复本文件对应条目 + 将 DB 两行 active 置回 1（整表回滚，见设计总纲 §10.11）。
 
   # ── 偏好/模式（周~月，按慢变处理 time_velocity=static，无 TTL）──
   - id: preferences
@@ -84,16 +79,7 @@ dimensions:
     time_velocity: static
     ttl_days: null
     description: 行为模式与生活节奏（上午编码效率高）。
-    boundaries: "vs 环境：习惯=行为节奏，环境=设备设施；vs 家庭：护理事实双标签"
-
-  - id: environment
-    display_name: 环境
-    priority: 90
-    category: 偏好
-    time_velocity: static
-    ttl_days: null
-    description: 设备/工具/物理环境（PC/NAS/笔记本、3 块显示器）。
-    boundaries: "vs 技术栈：环境=硬件与部署位置，技术栈=软件选型与方案"
+    boundaries: "vs 家庭：护理事实双标签。环境/设备事实已按 D21-20 移出画像维度（迁 wiki）"
 
   # style 维度已停用（2026-09-25 T-203 G2）：语义与 preferences 重叠，14→13 维度。
   # 存量标签由运维迁移至 preferences（见 B207）；此行保留为留痕，不再作为种子导入。

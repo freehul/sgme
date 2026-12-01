@@ -44,6 +44,7 @@ TECH_PATTERNS = [
 PERSON_DIMENSIONS = (
     "identity", "family", "social", "preferences", "habits", "status", "goals", "values",
 )
+#: 技术类维度（D21-20 已从注册表删除；此处保留用于读存量标签的只读报表）
 TECH_DIMENSIONS = ("tech_stack", "environment")
 
 

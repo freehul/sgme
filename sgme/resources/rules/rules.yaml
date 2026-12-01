@@ -390,9 +390,5 @@ pending_integration:
     blocking: D-20 / 路由改造
     note: 需在 P1 落地时同步改写该条
 
-  - conflict_id: X-004
-    target: 维度注册表 dimensions.yaml
-    current: 含 tech_stack / environment
-    new: 两维度删除，内容迁 wiki 环境页（V2.0 D-20）
-    blocking: D-20
-    note: 待 P3 切库时一并改
+  # X-004（tech_stack / environment 维度删除）已于 2026-12-02 按 D21-20 落地，
+  # 注册表已移除两维度，冲突项关闭。

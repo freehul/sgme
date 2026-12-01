@@ -165,7 +165,7 @@ def _build_prompt(inp: list[dict], valid_dims: dict[str, dict]) -> str:
         "Output STRICTLY one JSON object only: keys are memory_id, values are "
         "arrays of dimension ids to ADD:"
     )
-    lines.append('Example: {"id1": ["tech_stack"], "id2": []}')
+    lines.append('Example: {"id1": ["skills"], "id2": []}')
     lines.append("No explanatory text.")
     return "\n".join(lines)
 

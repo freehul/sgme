@@ -28,7 +28,8 @@ CATEGORY_TARGETS: dict[str, int] = {
     "multi_turn": 2,
 }
 
-# 与 sgme/resources/registry/dimensions.yaml 一致的 13 维（health 已并入 status）
+# 标注集冻结版维度（health 已并入 status）。D21-20（2026-12-02）后运行时注册表为
+# 11 维（tech_stack/environment 已删），但本黄金集按造标时口径冻结，校验仍接受历史标签。
 DIMENSIONS = {
     "identity", "family", "social", "values", "skills", "tech_stack",
     "preferences", "habits", "environment", "focus", "goals", "status", "ideas",

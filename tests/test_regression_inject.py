@@ -24,7 +24,7 @@ def conn(tmp_path):
     )
     memory_dao.insert_memory(
         c, "技术栈用 Python + SQLite。", memory_type="fact", priority=80,
-        time_velocity="static", ttl_days=None, dimension_ids=["tech_stack"],
+        time_velocity="static", ttl_days=None, dimension_ids=["preferences"],
         agent_tag="dsh", memory_id="m-tech-1",
     )
     c.commit()
@@ -38,7 +38,7 @@ def test_run_ten_queries_deterministic(conn):
     assert len(a) == 10 and len(b) == 10
     assert [q["hash"] for q in a] == [q["hash"] for q in b]
     names = {q["name"] for q in a}
-    assert {"身份", "技术栈", "空分类"} <= names
+    assert {"身份", "偏好", "空分类"} <= names
     idq = [q for q in a if q["name"] == "身份"][0]
     assert idq["count"] >= 1
 

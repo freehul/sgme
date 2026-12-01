@@ -50,21 +50,7 @@ aliases:
     - 知识领域
     - 熟练
     - 会什么
-  tech_stack:
-    - 技术栈
-    - 技术选型
-    - 技术方案
-    - 方案决策
-    - 踩坑
-    - 踩过的坑
-    - 工具选型
-    - 框架选型
-    - performance
-    - technology
-    - 技术
-    - cost
-    - 成本
-    - price
+  # tech_stack 别名段已删除（2026-12-02 D21-20：维度从注册表移除，技术选型/踩坑迁 wiki）
   preferences:
     - 偏好
     - 喜欢
@@ -89,14 +75,7 @@ aliases:
     - 每天
     - process
     - 流程
-  environment:
-    - 环境
-    - 设备
-    - 硬件
-    - 部署环境
-    - 显示器
-    - 电脑
-    - NAS
+  # environment 别名段已删除（2026-12-02 D21-20：维度从注册表移除，环境事实迁 wiki）
   # style 段已移除（T-203 G2：维度并入 preferences，别名一并迁移至 preferences）
   focus:
     - 关注

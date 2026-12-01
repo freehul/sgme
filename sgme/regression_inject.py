@@ -2,7 +2,7 @@
 """sgme/regression_inject.py：9.4 #9 注入回归对照（记忆路零漂移，2026-11-04）。
 
 设计 §9.4 第 9 项口径：
-- 10 条固定查询（身份 / 家庭 / 健康 / 技术栈 / 状态 / 目标 / 角色 / 技能 / 知识 / 空分类）；
+- 10 条固定查询（身份 / 家庭 / 健康 / 偏好 / 状态 / 目标 / 角色 / 技能 / 关注 / 空分类）；
 - 两侧都关场景路（检索统一 scopes=["memory"]；/v1/inject 本身不含场景路径）；
 - 结果哈希差异率 ≤1% 才允许切读。
 
@@ -18,18 +18,20 @@ import json
 import sqlite3
 from pathlib import Path
 
-# 10 条固定查询（标签对应设计清单；维度映射按 13 维注册表，健康并入 status，
-# 「角色」用社交+价值观两条身份近邻维度、「知识」用环境维度、空分类用创意维度）。
+# 10 条固定查询（标签对应设计清单；维度映射按 11 维注册表，健康并入 status，
+# 「角色」用社交+价值观两条身份近邻维度、空分类用创意维度）。
+# 2026-12-02 D21-20：原「技术栈 / 知识」两条查询所用维度已从注册表删除，
+# 改用仍存活的 preferences / focus 保持 10 条覆盖面（基线需重新生成）。
 QUERIES: list[dict] = [
     {"name": "身份", "dims": ["identity"], "match": "any", "limit": 10},
     {"name": "家庭", "dims": ["family"], "match": "any", "limit": 10},
     {"name": "健康", "dims": ["status"], "match": "any", "limit": 10},
-    {"name": "技术栈", "dims": ["tech_stack"], "match": "any", "limit": 10},
+    {"name": "偏好", "dims": ["preferences"], "match": "any", "limit": 10},
     {"name": "状态", "dims": ["focus", "habits"], "match": "any", "limit": 10},
     {"name": "目标", "dims": ["goals"], "match": "any", "limit": 10},
     {"name": "角色", "dims": ["social", "values"], "match": "any", "limit": 10},
     {"name": "技能", "dims": ["skills"], "match": "any", "limit": 10},
-    {"name": "知识", "dims": ["environment"], "match": "any", "limit": 10},
+    {"name": "关注", "dims": ["focus"], "match": "any", "limit": 10},
     {"name": "空分类", "dims": ["ideas"], "match": "any", "limit": 5},
 ]
 

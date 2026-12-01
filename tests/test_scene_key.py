@@ -21,7 +21,7 @@ def _seed_registry(conn) -> None:
     rows = [
         ("identity", "身份", 10),
         ("family", "家庭", 20),
-        ("tech_stack", "技术栈", 80),
+        ("skills", "能力", 80),
         ("status", "状态", 120),
     ]
     for dim_id, name, prio in rows:
@@ -50,8 +50,8 @@ def _insert_memory(conn, mid, dims, agent_tag):
 
 
 def test_main_dimension_r1_r2_r3():
-    prios = {"identity": 10, "family": 20, "tech_stack": 80, "unknown_dim": None}
-    assert sk.main_dimension(["tech_stack", "identity", "family"], prios) == "identity"
+    prios = {"identity": 10, "family": 20, "skills": 80, "unknown_dim": None}
+    assert sk.main_dimension(["skills", "identity", "family"], prios) == "identity"
     # R2：并列取字典序；未知维度（priority None）排最后
     assert sk.main_dimension(["family", "identity"], {"family": 10, "identity": 10}) == "family"
     assert sk.main_dimension(["unknown_dim", "family"], prios) == "family"
@@ -84,7 +84,7 @@ def test_insert_memory_writes_scene_key(tmp_path):
     conn = db.connect_memory(tmp_path)
     _seed_registry(conn)
     conn.commit()
-    _insert_memory(conn, "m1", ["tech_stack", "identity"], "dsh")
+    _insert_memory(conn, "m1", ["skills", "identity"], "dsh")
     _insert_memory(conn, "m2", ["identity"], None)
     conn.commit()
     keys = dict(

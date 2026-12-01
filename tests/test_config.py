@@ -20,14 +20,15 @@ def test_load_config_returns_dict_with_required_keys():
 
 
 def test_dimensions_count():
-    """维度注册表必须含 13 维。
+    """维度注册表必须含 11 维。
 
     沿革：16 → 14（2026-08-18 三池重构移除 projects/tasks，ideas 于
     2026-08-12 加入）→ **13（2026-09-25 T-203 G2：style 语义与 preferences
-    重叠，停用并入 preferences）**。
+    重叠，停用并入 preferences）** → **11（2026-12-02 D21-20：删除
+    tech_stack / environment，环境事实迁 wiki）**。
     """
     cfg = config.load_config()
-    assert len(cfg["dimensions"]) == 13
+    assert len(cfg["dimensions"]) == 11
 
 
 def test_dimension_fields_complete():
@@ -47,20 +48,23 @@ def test_dimension_ids_unique():
 
 
 def test_known_dimension_ids_present():
-    """关键维度 id 必须存在（identity/tech_stack/status 等）。
+    """关键维度 id 必须存在（identity/skills/status 等）。
 
     projects/tasks 已移除（2026-08-18 三池重构：项目池 project_meta /
     待办池 demands 为专用落地点）；**style 已停用**（2026-09-25 T-203 G2，
-    并入 preferences）——二者都不应再出现在注册表。
+    并入 preferences）；**tech_stack/environment 已删除**（2026-12-02 D21-20）
+    ——都不应再出现在注册表。
     """
     cfg = config.load_config()
     ids = {d["id"] for d in cfg["dimensions"]}
-    for must in ("identity", "family", "social", "values", "skills", "tech_stack",
-                 "preferences", "habits", "environment",
+    for must in ("identity", "family", "social", "values", "skills",
+                 "preferences", "habits",
                  "focus", "goals", "status", "ideas"):
         assert must in ids, f"缺关键维度 {must}"
     assert "projects" not in ids and "tasks" not in ids, "projects/tasks 已移除，不应回潜"
     assert "style" not in ids, "style 已并入 preferences，不应回潜"
+    assert "tech_stack" not in ids and "environment" not in ids, \
+        "tech_stack/environment 已按 D21-20 删除，不应回潜"
 
 
 def test_dynamic_dimensions_have_ttl():
@@ -93,11 +97,13 @@ def test_aliases_keys_subset_of_dimension_ids():
 
 
 def test_aliases_contain_known_mappings():
-    """关键中文别名必须存在（如技术栈→tech_stack）。"""
+    """关键中文别名必须存在（如能力→skills）。"""
     cfg = config.load_config()
-    assert "技术栈" in cfg["aliases"]["tech_stack"]
+    assert "能力" in cfg["aliases"]["skills"]
     assert "身份" in cfg["aliases"]["identity"]
     assert "状态" in cfg["aliases"]["status"]
+    # D21-20：tech_stack/environment 别名段已随维度删除
+    assert "tech_stack" not in cfg["aliases"] and "environment" not in cfg["aliases"]
 
 
 def test_llm_config_has_refinement_chain():

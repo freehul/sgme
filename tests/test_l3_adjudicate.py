@@ -105,9 +105,9 @@ def _insert_existing(mem_conn, content, dim_ids, **kw):
 
 def test_render_adjudication_replaces_placeholders(cfg):
     prompt = l3_adjudicate.render_adjudication(
-        [{"content": "新事实", "dimension_ids": ["tech_stack"], "memory_type": "persona",
+        [{"content": "新事实", "dimension_ids": ["skills"], "memory_type": "persona",
           "priority": 80, "time_velocity": "static"}],
-        [{"memory_id": "c1", "content": "旧事实", "tags": ["tech_stack"],
+        [{"memory_id": "c1", "content": "旧事实", "tags": ["skills"],
           "memory_type": "persona", "priority": 60, "updated_at": "2026-01-01T00:00:00Z"}],
     )
     assert "{{new_memories}}" not in prompt
@@ -164,15 +164,15 @@ def test_parse_adjudication_output_unescaped_quotes_raises_l15error():
 
 def test_candidate_pool_or_semantics(mem_conn):
     """候选池 OR：任一新记忆维度命中即召回。"""
-    _insert_existing(mem_conn, "旧 A", ["tech_stack"])
+    _insert_existing(mem_conn, "旧 A", ["skills"])
     _insert_existing(mem_conn, "旧 B", ["identity"])
     _insert_existing(mem_conn, "旧 C", ["status"])
     new_memories = [
-        {"content": "新", "dimension_ids": ["tech_stack", "identity"]},
+        {"content": "新", "dimension_ids": ["skills", "identity"]},
     ]
     candidates, warn = l3_adjudicate.build_candidate_pool(mem_conn, new_memories)
     contents = {c["content"] for c in candidates}
-    # tech_stack 或 identity 维度的旧记忆都应召回（OR）
+    # skills 或 identity 维度的旧记忆都应召回（OR）
     assert "旧 A" in contents
     assert "旧 B" in contents
     # status 维度不在新记忆维度中，不召回
@@ -182,7 +182,7 @@ def test_candidate_pool_or_semantics(mem_conn):
 
 def test_candidate_pool_empty_when_no_shared_dim(mem_conn):
     """新记忆维度无任何旧记忆 → 候选池空。"""
-    _insert_existing(mem_conn, "旧", ["tech_stack"])
+    _insert_existing(mem_conn, "旧", ["skills"])
     new_memories = [{"content": "新", "dimension_ids": ["status"]}]
     candidates, _ = l3_adjudicate.build_candidate_pool(mem_conn, new_memories)
     assert candidates == []
@@ -192,8 +192,8 @@ def test_candidate_pool_topk_truncation_warns(mem_conn):
     """候选池不再硬截断 top_k；小池全量返回，超 char_budget 才截断。"""
     # 插入 60 条同维度旧记忆
     for i in range(60):
-        _insert_existing(mem_conn, f"旧 {i}", ["tech_stack"])
-    new_memories = [{"content": "新", "dimension_ids": ["tech_stack"]}]
+        _insert_existing(mem_conn, f"旧 {i}", ["skills"])
+    new_memories = [{"content": "新", "dimension_ids": ["skills"]}]
     candidates, warn = l3_adjudicate.build_candidate_pool(mem_conn, new_memories)
     # 60 条短内容不超 char_budget → 全量返回，无 warn
     assert len(candidates) == 60
@@ -204,8 +204,8 @@ def test_candidate_pool_1000_candidates_truncation(mem_conn):
     """超预算 edge：长内容候选超 char_budget → 截断 + anomaly_warn（不崩溃）。"""
     long_content = "x" * 200  # 每条 ~200 字符
     for i in range(200):
-        _insert_existing(mem_conn, f"{long_content} {i}", ["tech_stack"])
-    new_memories = [{"content": "新", "dimension_ids": ["tech_stack"]}]
+        _insert_existing(mem_conn, f"{long_content} {i}", ["skills"])
+    new_memories = [{"content": "新", "dimension_ids": ["skills"]}]
     candidates, warn = l3_adjudicate.build_candidate_pool(mem_conn, new_memories)
     # 200 × 200 = 40K > 24K char_budget → 截断，warn=True
     assert len(candidates) < 200
@@ -219,7 +219,7 @@ def test_candidate_pool_no_whole_pool_truncation_across_groups(mem_conn):
 
     旧 B2 实现按整池 char_budget 截断（可能漏冲突）；铁律 #7 仅允许单记忆候选超预算截断。
     """
-    dims = ["tech_stack", "identity", "status", "family", "goals"]
+    dims = ["skills", "identity", "status", "family", "goals"]
     long = "x" * 200
     for dim in dims:
         for i in range(60):
@@ -234,8 +234,8 @@ def test_candidate_pool_no_whole_pool_truncation_across_groups(mem_conn):
 def test_candidate_pool_per_memory_topk_truncation_warns(mem_conn):
     """T-18：单记忆候选超预算 → 按 priority 降序 top-k 截断 + anomaly_warn。"""
     for i in range(100):
-        _insert_existing(mem_conn, f"{'y' * 500}-{i:03d}", ["tech_stack"], priority=100 - i)
-    new_memories = [{"content": "新", "dimension_ids": ["tech_stack"]}]
+        _insert_existing(mem_conn, f"{'y' * 500}-{i:03d}", ["skills"], priority=100 - i)
+    new_memories = [{"content": "新", "dimension_ids": ["skills"]}]
     candidates, warn = l3_adjudicate.build_candidate_pool(mem_conn, new_memories)
     assert warn is True
     assert len(candidates) == l3_adjudicate.DEFAULT_TOP_K
@@ -251,7 +251,7 @@ def _mk_group(idx: int, n_cands: int, content_len: int) -> l3_adjudicate.Candida
     """构造候选分组（不落库）：新记忆 + n_cands 条指定长度候选。"""
     return l3_adjudicate.CandidateGroup(
         new_memory_index=idx,
-        new_memory={"content": f"NM{idx}", "dimension_ids": ["tech_stack"]},
+        new_memory={"content": f"NM{idx}", "dimension_ids": ["skills"]},
         candidates=[{"memory_id": f"c{idx}_{j}", "content": "x" * content_len}
                     for j in range(n_cands)],
     )
@@ -313,7 +313,7 @@ def test_action_store_inserts_new_memory(mem_conn, cfg):
     """store：INSERT 新记忆，无归档。"""
     _insert_existing(mem_conn, "无关旧记忆", ["identity"])
     new_memories = [{
-        "content": "全新事实", "dimension_ids": ["tech_stack"],
+        "content": "全新事实", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     body = json.dumps([{"new_memory_index": 0, "candidate_ids": [], "action": "store"}])
@@ -323,14 +323,14 @@ def test_action_store_inserts_new_memory(mem_conn, cfg):
     assert result.archived == []
     mem = memory_dao.get_memory(mem_conn, result.stored[0])
     assert mem["content"] == "全新事实"
-    assert "tech_stack" in mem["tags"]
+    assert "skills" in mem["tags"]
 
 
 def test_action_skip_no_change(mem_conn, cfg):
     """skip：不动，不写入。"""
-    _insert_existing(mem_conn, "旧", ["tech_stack"])
+    _insert_existing(mem_conn, "旧", ["skills"])
     new_memories = [{
-        "content": "重复信息", "dimension_ids": ["tech_stack"],
+        "content": "重复信息", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     body = json.dumps([{"new_memory_index": 0, "candidate_ids": ["x"], "action": "skip"}])
@@ -347,9 +347,9 @@ def test_action_update_archives_old(mem_conn, cfg):
 
     checklist: 旧行出现在 memory_archive 且 superseded_by=新行 id。
     """
-    old_id = _insert_existing(mem_conn, "旧技术栈：Python 3.10", ["tech_stack"])
+    old_id = _insert_existing(mem_conn, "旧技术栈：Python 3.10", ["skills"])
     new_memories = [{
-        "content": "新技术栈：Python 3.11", "dimension_ids": ["tech_stack"],
+        "content": "新技术栈：Python 3.11", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 85, "time_velocity": "static",
     }]
     body = json.dumps([{
@@ -380,15 +380,15 @@ def test_action_merge_combines_and_archives(mem_conn, cfg):
     checklist: 时间戳并集存在（merged 记忆 updated_at 覆盖双方）。
     """
     old1 = _insert_existing(
-        mem_conn, "用户用 Python", ["tech_stack"],
+        mem_conn, "用户用 Python", ["skills"],
         updated_at="2026-01-01T00:00:00Z",
     )
     old2 = _insert_existing(
-        mem_conn, "用户写 SGME 项目", ["tech_stack", "goals"],
+        mem_conn, "用户写 SGME 项目", ["skills", "goals"],
         updated_at="2026-02-01T00:00:00Z",
     )
     new_memories = [{
-        "content": "用户用 Python 写 SGME 项目（补充）", "dimension_ids": ["tech_stack"],
+        "content": "用户用 Python 写 SGME 项目（补充）", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 85, "time_velocity": "static",
         "updated_at": "2026-03-01T00:00:00Z",
     }]
@@ -417,7 +417,7 @@ def test_action_merge_combines_and_archives(mem_conn, cfg):
 def test_action_update_no_candidate_falls_back_to_store(mem_conn, cfg):
     """update 但无候选 id → 退化为 store。"""
     new_memories = [{
-        "content": "新事实", "dimension_ids": ["tech_stack"],
+        "content": "新事实", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     body = json.dumps([{
@@ -432,9 +432,9 @@ def test_action_update_no_candidate_falls_back_to_store(mem_conn, cfg):
 
 def test_action_merge_no_merged_content_falls_back_to_store(mem_conn, cfg):
     """merge 但无 merged_content → 退化为 store。"""
-    old = _insert_existing(mem_conn, "旧", ["tech_stack"])
+    old = _insert_existing(mem_conn, "旧", ["skills"])
     new_memories = [{
-        "content": "新", "dimension_ids": ["tech_stack"],
+        "content": "新", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     body = json.dumps([{
@@ -531,9 +531,9 @@ def test_same_new_memory_only_in_one_batch(mem_conn, cfg):
     """同一新记忆只进一批：即使候选分批，新记忆只裁决一次。"""
     # 插入足够多候选触发分批
     for i in range(100):
-        _insert_existing(mem_conn, f"旧 {i}", ["tech_stack"])
+        _insert_existing(mem_conn, f"旧 {i}", ["skills"])
     new_memories = [{
-        "content": "新事实", "dimension_ids": ["tech_stack"],
+        "content": "新事实", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     # 两批候选，每批都返回 store（如果跨批重复裁决，会插入 2 条）
@@ -552,19 +552,19 @@ def test_resolve_conflicts_multi_batch_full_recall_no_dup(monkeypatch, mem_conn,
     captured: list[str] = []
     cli = _mock_llm_client_capture(captured)
     inserted: list[str] = []
-    # tech_stack 组小（~1.7K tokens），identity/status 组大（~4.9K tokens）
-    for dim, n in (("tech_stack", 10), ("identity", 30), ("status", 30)):
+    # skills 组小（~1.7K tokens），identity/status 组大（~4.9K tokens）
+    for dim, n in (("skills", 10), ("identity", 30), ("status", 30)):
         for i in range(n):
             inserted.append(_insert_existing(mem_conn, f"{'x' * 200} {dim}-{i}", [dim]))
     new_memories = [
         {"content": f"NM-{d}", "dimension_ids": [d],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"}
-        for d in ("tech_stack", "identity", "status")
+        for d in ("skills", "identity", "status")
     ]
     result = l3_adjudicate.resolve_conflicts(new_memories, mem_conn, cfg, client=cli)
     # 3 组 ~71K 字符总候选 > 旧 24000 整池预算；新语义下不整池截断、无 anomaly_warn
     assert result.anomaly_warn is False
-    # 按上下文预算分批：tech_stack+identity 一批，status 一批（组不拆散）
+    # 按上下文预算分批：skills+identity 一批，status 一批（组不拆散）
     assert len(captured) == 2
     # 全部 70 条候选均参与比对（每条至少出现在某批 prompt）
     for mid in inserted:
@@ -580,10 +580,10 @@ def test_resolve_conflicts_decision_index_remap(monkeypatch, mem_conn, cfg):
     """T-18：批内裁决索引重映射回全局——第 2 批的 index 0 作用于全局第 2 条新记忆。"""
     monkeypatch.setattr(l3_adjudicate.llm_chain, "batch_budget", lambda *a, **k: 1000)
     for i in range(10):
-        _insert_existing(mem_conn, f"{'x' * 200} 旧A {i}", ["tech_stack"])
+        _insert_existing(mem_conn, f"{'x' * 200} 旧A {i}", ["skills"])
     old1 = _insert_existing(mem_conn, f"{'x' * 200} 旧B", ["identity"])
     new_memories = [
-        {"content": "NM0", "dimension_ids": ["tech_stack"],
+        {"content": "NM0", "dimension_ids": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
         {"content": "NM1", "dimension_ids": ["identity"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
@@ -605,11 +605,11 @@ def test_resolve_conflicts_decision_index_remap(monkeypatch, mem_conn, cfg):
 
 def test_resolve_conflicts_candidate_less_memory_skips_llm(mem_conn, cfg):
     """T-18：无候选的新记忆不进 LLM 批 → 落库阶段默认 store（短路到单记忆粒度）。"""
-    _insert_existing(mem_conn, "旧 tech", ["tech_stack"])
+    _insert_existing(mem_conn, "旧 tech", ["skills"])
     captured: list[str] = []
     cli = _mock_llm_client_capture(captured)
     new_memories = [
-        {"content": "NM0", "dimension_ids": ["tech_stack"],
+        {"content": "NM0", "dimension_ids": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
         {"content": "NM1", "dimension_ids": ["family"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
@@ -626,9 +626,9 @@ def test_resolve_conflicts_per_memory_truncation_warns(monkeypatch, mem_conn, cf
     """T-18：单记忆候选超上下文预算 → top-k 截断 + anomaly_warn（保留告警语义）。"""
     monkeypatch.setattr(l3_adjudicate.llm_chain, "batch_budget", lambda *a, **k: 500)
     for i in range(60):
-        _insert_existing(mem_conn, f"{'x' * 200} {i}", ["tech_stack"])
+        _insert_existing(mem_conn, f"{'x' * 200} {i}", ["skills"])
     new_memories = [{
-        "content": "新", "dimension_ids": ["tech_stack"],
+        "content": "新", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     captured: list[str] = []
@@ -675,13 +675,13 @@ def test_resolve_conflicts_no_candidates_short_circuit(mem_conn, cfg):
 def test_resolve_conflicts_llm_unavailable_marks_error(mem_conn, cfg):
     """LLM 全链失败 → error + anomaly_warn（候选池非空时才调 LLM）。"""
     # 先插入候选，确保候选池非空 → 走 LLM 裁决路径
-    _insert_existing(mem_conn, "旧记忆", ["tech_stack"])
+    _insert_existing(mem_conn, "旧记忆", ["skills"])
 
     def handler(req):
         raise httpx.ConnectError("connection refused")
     cli = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
     new_memories = [{
-        "content": "x", "dimension_ids": ["tech_stack"],
+        "content": "x", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     result = l3_adjudicate.resolve_conflicts(new_memories, mem_conn, cfg, client=cli)
@@ -692,9 +692,9 @@ def test_resolve_conflicts_llm_unavailable_marks_error(mem_conn, cfg):
 
 def test_resolve_conflicts_bad_json_falls_back_to_store(mem_conn, cfg):
     """L1.5 输出解析失败 → 默认 store（保守不丢数据）。"""
-    _insert_existing(mem_conn, "旧", ["tech_stack"])
+    _insert_existing(mem_conn, "旧", ["skills"])
     new_memories = [{
-        "content": "新", "dimension_ids": ["tech_stack"],
+        "content": "新", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     cli = _mock_llm_client("not json at all")
@@ -708,9 +708,9 @@ def test_resolve_conflicts_bad_json_falls_back_to_store(mem_conn, cfg):
 def test_resolve_conflicts_records_refine_run_and_prompt_version(mem_conn, cfg):
     """#33：逐批记 refine_run（version/variant/action 分布）+ prompt_version 透传落库。"""
     from sgme.data.refine_dao import RefineRunRecorder
-    _insert_existing(mem_conn, "旧", ["tech_stack"])
+    _insert_existing(mem_conn, "旧", ["skills"])
     new_memories = [{
-        "content": "新事实", "dimension_ids": ["tech_stack"],
+        "content": "新事实", "dimension_ids": ["skills"],
         "memory_type": "persona", "priority": 80, "time_velocity": "static",
     }]
     body = json.dumps([{"new_memory_index": 0, "candidate_ids": [], "action": "store"}])

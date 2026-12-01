@@ -53,7 +53,7 @@ def test_registry_list_dimensions(app, client):
     assert body["total"] == len(sgme_config.load_config()["dimensions"])
     dims = {d["id"] for d in body["dimensions"]}
     # projects/tasks 已移除（2026-08-18 三池重构），关键维度集合随之更新
-    assert {"identity", "family", "goals", "tech_stack"} <= dims
+    assert {"identity", "family", "goals", "skills"} <= dims
     # 每个维度带别名
     identity = next(d for d in body["dimensions"] if d["id"] == "identity")
     assert "身份" in identity["aliases"]
@@ -123,12 +123,12 @@ def test_registry_set_dimension_active(app, client):
 def test_registry_add_alias(app, client):
     """POST /v1/admin/registry/aliases 新增别名。"""
     resp = client.post("/v1/admin/registry/aliases", json={
-        "alias": "技术选型", "dimension_id": "tech_stack",
+        "alias": "编程能力", "dimension_id": "skills",
     }, headers=ADMIN_HEADERS)
     assert resp.status_code == 200, resp.text
     # 别名出现在维度详情
-    resp2 = client.get("/v1/admin/registry/tech_stack", headers=ADMIN_HEADERS)
-    assert "技术选型" in resp2.json()["dimension"]["aliases"]
+    resp2 = client.get("/v1/admin/registry/skills", headers=ADMIN_HEADERS)
+    assert "编程能力" in resp2.json()["dimension"]["aliases"]
 
 
 def test_registry_remove_alias(app, client):

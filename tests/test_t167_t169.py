@@ -27,7 +27,7 @@ def test_exact_dup_check_hits_active_pool(mem_conn):
     mid = memory_dao.insert_memory(
         conn, content="用户的生产 NAS 部署 SGME 于 <NAS_IP>",
         memory_type="fact", priority=70, time_velocity="static",
-        ttl_days=90, dimension_ids=["tech_stack"],
+        ttl_days=90, dimension_ids=["skills"],
     )
     assert _exact_dup_check(conn, "用户的生产 NAS 部署 SGME 于 <NAS_IP>") == mid
     assert _exact_dup_check(conn, "完全不同的内容") is None
@@ -40,7 +40,7 @@ def test_exact_dup_check_ignores_non_active(mem_conn):
     mid = memory_dao.insert_memory(
         conn, content="已被出池的旧记忆内容", memory_type="fact",
         priority=70, time_velocity="static", ttl_days=90,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     conn.execute("UPDATE memories SET status='expired' WHERE memory_id=?", (mid,))
     conn.commit()
@@ -55,7 +55,7 @@ def test_persist_short_circuits_exact_duplicate(mem_conn, monkeypatch):
     existing = memory_dao.insert_memory(
         conn, content="重复内容：用户每天通勤 45 分钟", memory_type="fact",
         priority=70, time_velocity="static", ttl_days=90,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     before = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
 
@@ -68,7 +68,7 @@ def test_persist_short_circuits_exact_duplicate(mem_conn, monkeypatch):
     result = resolve_conflicts(
         [{"content": "重复内容：用户每天通勤 45 分钟", "memory_type": "fact",
           "priority": 70, "time_velocity": "static",
-          "dimension_ids": ["tech_stack"]}],
+          "dimension_ids": ["skills"]}],
         conn, cfg, client=_httpx.Client(
             transport=_httpx.MockTransport(handler), trust_env=False),
     )

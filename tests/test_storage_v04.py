@@ -96,7 +96,7 @@ def test_upsert_and_get_vector(mem_with_registry):
     mid = memory_dao.insert_memory(
         mem_with_registry, content="测试向量", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     emb = b"\x00\x01\x02\x03\x04"
     memory_dao.upsert_vector(
@@ -117,7 +117,7 @@ def test_upsert_vector_replaces_existing(mem_with_registry):
     mid = memory_dao.insert_memory(
         mem_with_registry, content="测试", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     memory_dao.upsert_vector(mem_with_registry, mid, b"\x00", "model-a", 1)
     memory_dao.upsert_vector(mem_with_registry, mid, b"\x01\x02", "model-b", 2)
@@ -136,12 +136,12 @@ def test_list_memories_without_vector(mem_with_registry):
     mid_with_vec = memory_dao.insert_memory(
         mem_with_registry, content="有向量", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     mid_without_vec = memory_dao.insert_memory(
         mem_with_registry, content="无向量", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     memory_dao.upsert_vector(mem_with_registry, mid_with_vec, b"\x00", "m", 1)
     missing = memory_dao.list_memories_without_vector(mem_with_registry)
@@ -155,7 +155,7 @@ def test_list_memories_without_vector_with_limit(mem_with_registry):
         memory_dao.insert_memory(
             mem_with_registry, content=f"m{i}", memory_type="persona",
             priority=50, time_velocity="static", ttl_days=None,
-            dimension_ids=["tech_stack"],
+            dimension_ids=["skills"],
         )
     missing = memory_dao.list_memories_without_vector(mem_with_registry, limit=2)
     assert len(missing) == 2
@@ -166,7 +166,7 @@ def test_list_memories_without_vector_empty_when_all_indexed(mem_with_registry):
     mid = memory_dao.insert_memory(
         mem_with_registry, content="x", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     memory_dao.upsert_vector(mem_with_registry, mid, b"\x00", "m", 1)
     assert memory_dao.list_memories_without_vector(mem_with_registry) == []

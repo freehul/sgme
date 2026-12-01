@@ -58,7 +58,6 @@ const DIM_COLOR: Record<string, string> = {
   skills: 'purple',
   interests: 'purple',
   ideas: 'purple',
-  tech_stack: 'neutral',
 }
 
 function dimClass(d: string): string {

@@ -84,13 +84,13 @@ def test_extract_memories_chunked_merges_dedup(cfg, monkeypatch):
 
     # mock LLM：每块返回固定 2 条记忆（其中一条重复，验证去重）
     body1 = json.dumps([
-        {"content": "用户在用 Python 开发", "dimensions": ["tech_stack"],
+        {"content": "用户在用 Python 开发", "dimensions": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
         {"content": "用户本周忙项目", "dimensions": ["status"],
          "memory_type": "episodic", "priority": 70, "time_velocity": "dynamic"},
     ], ensure_ascii=False)
     body2 = json.dumps([
-        {"content": "用户在用 Python 开发", "dimensions": ["tech_stack"],
+        {"content": "用户在用 Python 开发", "dimensions": ["skills"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static"},
         {"content": "用户喜欢先计划后行动", "dimensions": ["style"],
          "memory_type": "persona", "priority": 75, "time_velocity": "static"},

@@ -34,7 +34,7 @@ DIMS = [
     {"id": "focus", "ttl_days": 30},
     {"id": "goals", "ttl_days": 90},
     {"id": "identity", "ttl_days": None},
-    {"id": "tech_stack", "ttl_days": None},
+    {"id": "skills", "ttl_days": None},
     {"id": "preferences", "ttl_days": None},
     {"id": "ideas", "ttl_days": None},
 ]
@@ -56,7 +56,7 @@ def test_episodic_takes_min_of_dim_and_30():
     # status+goals → min(7, 90) = 7
     assert backfill_ttl(None, ["status", "goals"], DIMS, memory_type="episodic") == 7
     # 纯静态维度（无默认）→ 30 上限
-    assert backfill_ttl(None, ["tech_stack"], DIMS, memory_type="episodic") == EPISODIC_MAX_TTL_DAYS
+    assert backfill_ttl(None, ["skills"], DIMS, memory_type="episodic") == EPISODIC_MAX_TTL_DAYS
     # focus 30 → min(30, 30) = 30
     assert backfill_ttl(None, ["focus"], DIMS, memory_type="episodic") == 30
 
@@ -67,7 +67,7 @@ def test_fact_case_a_variant():
     assert backfill_ttl(None, ["goals"], DIMS, memory_type="fact") == 90
     # 静态维 → 90d 保底
     assert backfill_ttl(None, ["identity"], DIMS, memory_type="fact") == FACT_STATIC_TTL_DAYS
-    assert backfill_ttl(None, ["tech_stack"], DIMS, memory_type="fact") == FACT_STATIC_TTL_DAYS
+    assert backfill_ttl(None, ["skills"], DIMS, memory_type="fact") == FACT_STATIC_TTL_DAYS
     # 混合（静态+动态）→ 取最小（最严约束）
     assert backfill_ttl(None, ["identity", "status"], DIMS, memory_type="fact") == 7
 
@@ -78,7 +78,7 @@ def test_persona_instruction_legacy_behavior():
     assert backfill_ttl(None, ["status"], DIMS, memory_type="instruction") == 7
     # 静态维度 NULL（永不过期，长期资产）
     assert backfill_ttl(None, ["identity"], DIMS, memory_type="persona") is None
-    assert backfill_ttl(None, ["tech_stack"], DIMS, memory_type="instruction") is None
+    assert backfill_ttl(None, ["skills"], DIMS, memory_type="instruction") is None
 
 
 def test_unknown_type_legacy_behavior():
@@ -95,7 +95,7 @@ def test_l15_store_memory_wires_memory_type(mem_conn_and_cfg):
         conn,
         {"content": "2026-09-20 部署了新版本网关", "memory_type": "episodic",
          "priority": 60, "time_velocity": "static",
-         "dimensions": ["tech_stack"]},
+         "dimensions": ["skills"]},
         cfg["dimensions"],
     )
     row = conn.execute(

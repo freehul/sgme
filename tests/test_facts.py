@@ -101,7 +101,7 @@ def test_query_facts_exact(mem_conn):
 
 
 def test_query_facts_substring(mem_conn):
-    _insert(mem_conn, "SGME 部署在群晖 NAS", ["environment"],
+    _insert(mem_conn, "SGME 部署在群晖 NAS", ["habits"],
             facts=[{"subject": "SGME", "predicate": "部署于", "object": "群晖 NAS"}])
     hits = facts_dao.query_facts(mem_conn, subject="SGME", exact=False)
     assert len(hits) == 1

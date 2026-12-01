@@ -78,11 +78,11 @@ def _mock_llm_client_sequence(bodies: list[str]) -> httpx.Client:
 # ---------- normalize 测试 ----------
 
 def test_normalize_alias_exact_match(cfg, mem_conn):
-    """别名精确匹配：中文"技术栈"→tech_stack。"""
+    """别名精确匹配：中文"能力"→skills。"""
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    dim_id, hit, score = normalize.normalize_dimension("技术栈", alias_map, registry_names)
-    assert dim_id == "tech_stack"
+    dim_id, hit, score = normalize.normalize_dimension("能力", alias_map, registry_names)
+    assert dim_id == "skills"
     assert hit == "alias"
 
 
@@ -102,7 +102,7 @@ def test_normalize_registry_id_exact_match(cfg, mem_conn):
     """
     alias_map = memory_dao.build_alias_map(mem_conn)  # 仅含中文别名（真实产物）
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    for eng_id in ["identity", "goals", "tech_stack", "status", "family", "values"]:
+    for eng_id in ["identity", "goals", "skills", "status", "family", "values"]:
         dim_id, hit, score = normalize.normalize_dimension(eng_id, alias_map, registry_names)
         assert dim_id == eng_id, f"{eng_id} 应精确命中注册表 id，实际 {dim_id}"
         assert hit == "alias"
@@ -113,8 +113,8 @@ def test_normalize_fuzzy_match(cfg, mem_conn):
     """模糊匹配：相近文本 ratio≥0.85 命中。"""
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    # "技术栈选型" 与 "技术栈" ratio 约 0.8，应该不命中；用更接近的
-    # "技能" 是别名，用"技能栈"测试 fuzzy（与"技能"/"技术栈"都比较）
+    # "能力选型" 与 "能力" ratio 约 0.8，应该不命中；用更接近的
+    # "技能" 是别名，用"技能栈"测试 fuzzy（与"技能"/"能力"都比较）
     dim_id, hit, score = normalize.normalize_dimension("技能能力", alias_map, registry_names)
     # "技能能力" 与 "能力"(display_name of skills) ratio = ?
     # SequenceMatcher("技能能力","能力") = 2*2/(4+2) = 0.667，不命中
@@ -127,10 +127,10 @@ def test_normalize_fuzzy_high_score(cfg, mem_conn):
     """高相似度 fuzzy 命中。"""
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    # "技术栈" 加一个字 → "技术栈x"，ratio 应 ≥ 0.85
-    dim_id, hit, score = normalize.normalize_dimension("技术栈x", alias_map, registry_names)
+    # "知识领域" 加一个字 → "知识领域x"，ratio 应 ≥ 0.85
+    dim_id, hit, score = normalize.normalize_dimension("知识领域x", alias_map, registry_names)
     assert hit == "fuzzy"
-    assert dim_id == "tech_stack"
+    assert dim_id == "skills"
     assert score >= 0.85
 
 
@@ -147,18 +147,18 @@ def test_normalize_pre_normalize_fullwidth(cfg, mem_conn):
     """预归一化：全角→半角。"""
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    # 全角"技术栈"应能匹配
-    dim_id, hit, _ = normalize.normalize_dimension("技术栈", alias_map, registry_names)
-    assert dim_id == "tech_stack"
+    # 全角"技能"应能匹配
+    dim_id, hit, _ = normalize.normalize_dimension("技能", alias_map, registry_names)
+    assert dim_id == "skills"
 
 
 def test_normalize_batch_stats(cfg, mem_conn):
     """批量归一化统计：alias_hits/fuzzy_hits/drops 计数。"""
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    names = ["技术栈", "身份", "随便", "状态"]
+    names = ["能力", "身份", "随便", "状态"]
     result, stats = normalize.normalize_batch(names, alias_map, registry_names)
-    assert "tech_stack" in result
+    assert "skills" in result
     assert "identity" in result
     assert "status" in result
     assert stats.total == 4
@@ -171,7 +171,7 @@ def test_normalize_drop_rate_warn(cfg, mem_conn):
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
     # 5 个标签，2 个未知 → 40% 丢弃
-    names = ["技术栈", "未知1", "未知2", "身份", "状态"]
+    names = ["能力", "未知1", "未知2", "身份", "状态"]
     _, stats = normalize.normalize_batch(names, alias_map, registry_names)
     assert stats.drop_rate == 0.4
     assert normalize.should_warn(stats) is True
@@ -181,7 +181,7 @@ def test_normalize_no_warn_low_drop_rate(cfg, mem_conn):
     """丢弃率 ≤ 20% → 不告警。"""
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    names = ["技术栈", "身份", "状态", "目标", "随便"]  # 1/5 = 20%，不 > 20%
+    names = ["能力", "身份", "状态", "目标", "随便"]  # 1/5 = 20%，不 > 20%
     _, stats = normalize.normalize_batch(names, alias_map, registry_names)
     assert stats.drop_rate == 0.2
     assert normalize.should_warn(stats) is False
@@ -191,11 +191,11 @@ def test_normalize_dedup(cfg, mem_conn):
     """同一条记忆多标签去重保序。"""
     alias_map = memory_dao.build_alias_map(mem_conn)
     registry_names = {d["id"]: d["display_name"] for d in cfg["dimensions"]}
-    # "技术栈" + "技术选型"(别名→tech_stack) 应去重为一个
+    # "能力" + "技能"(别名→skills) 应去重为一个
     result, _ = normalize.normalize_batch(
-        ["技术栈", "技术选型"], alias_map, registry_names,
+        ["能力", "技能"], alias_map, registry_names,
     )
-    assert result == ["tech_stack"]
+    assert result == ["skills"]
 
 
 # ---------- l2_extraction.render_extraction 测试 ----------
@@ -206,8 +206,8 @@ def test_render_extraction_replaces_placeholders(cfg):
     assert "{{dimensions}}" not in prompt
     assert "{{conversation}}" not in prompt
     assert "这是会话内容" in prompt
-    # 维度清单含 "tech_stack：技术栈"
-    assert "tech_stack：技术栈" in prompt
+    # 维度清单含 "skills：能力"
+    assert "skills：能力" in prompt
 
 
 def test_render_extraction_only_active_dimensions(cfg):
@@ -242,7 +242,7 @@ def test_parse_extraction_output_valid_json(cfg):
     text = json.dumps([
         {
             "content": "用户使用 Python 3.11",
-            "dimensions": ["技术栈"],
+            "dimensions": ["能力"],
             "memory_type": "persona",
             "priority": 80,
             "time_velocity": "static",
@@ -252,14 +252,14 @@ def test_parse_extraction_output_valid_json(cfg):
     result = l2_extraction.parse_extraction_output(text, cfg["dimensions"])
     assert len(result) == 1
     assert result[0]["content"] == "用户使用 Python 3.11"
-    assert result[0]["dimensions"] == ["技术栈"]
+    assert result[0]["dimensions"] == ["能力"]
     assert result[0]["priority"] == 80
 
 
 def test_parse_extraction_output_priority_clamp(cfg):
     """priority 钳制 0-100。"""
     text = json.dumps([
-        {"content": "x", "dimensions": ["技术栈"], "memory_type": "persona",
+        {"content": "x", "dimensions": ["能力"], "memory_type": "persona",
          "priority": 150, "time_velocity": "static"},
     ])
     result = l2_extraction.parse_extraction_output(text, cfg["dimensions"])
@@ -269,7 +269,7 @@ def test_parse_extraction_output_priority_clamp(cfg):
 def test_parse_extraction_output_invalid_memory_type_defaults_persona(cfg):
     """memory_type 不合法 → 默认 persona。"""
     text = json.dumps([
-        {"content": "x", "dimensions": ["技术栈"], "memory_type": "unknown",
+        {"content": "x", "dimensions": ["能力"], "memory_type": "unknown",
          "priority": 50, "time_velocity": "static"},
     ])
     result = l2_extraction.parse_extraction_output(text, cfg["dimensions"])
@@ -289,7 +289,7 @@ def test_parse_extraction_output_invalid_time_velocity_backfill(cfg):
 
 def test_parse_extraction_output_markdown_code_block(cfg):
     """LLM 输出带 ```json 包裹 → 仍能解析。"""
-    text = '```json\n[{"content":"x","dimensions":["技术栈"],"memory_type":"persona","priority":50,"time_velocity":"static"}]\n```'
+    text = '```json\n[{"content":"x","dimensions":["能力"],"memory_type":"persona","priority":50,"time_velocity":"static"}]\n```'
     result = l2_extraction.parse_extraction_output(text, cfg["dimensions"])
     assert len(result) == 1
 
@@ -316,7 +316,7 @@ def test_t201_dimension_cap_truncates(cfg):
     """维度标签超上限（4 个）→ 截断到 3 个并计数。"""
     l2_extraction.reset_violation_counts()
     text = json.dumps([
-        {"content": "x", "dimensions": ["identity", "tech_stack", "environment", "status"],
+        {"content": "x", "dimensions": ["identity", "skills", "preferences", "status"],
          "memory_type": "persona", "priority": 70, "time_velocity": "static"},
     ])
     result = l2_extraction.parse_extraction_output(text, cfg["dimensions"])
@@ -329,7 +329,7 @@ def test_t201_episodic_static_dim_degraded_to_dynamic(cfg):
     l2_extraction.reset_violation_counts()
     text = json.dumps([
         {"content": "用户今天把 D 盘目录整理了一遍",
-         "dimensions": ["tech_stack", "identity"],
+         "dimensions": ["skills", "identity"],
          "memory_type": "episodic", "priority": 60, "time_velocity": "dynamic"},
     ])
     result = l2_extraction.parse_extraction_output(text, cfg["dimensions"])
@@ -356,12 +356,12 @@ def test_t201_persona_and_fact_unrestricted(cfg):
     text = json.dumps([
         {"content": "用户是 Python 开发者", "dimensions": ["identity"],
          "memory_type": "persona", "priority": 85, "time_velocity": "static"},
-        {"content": "LM Studio 的 64K 上下文限制会截断长会话", "dimensions": ["tech_stack"],
+        {"content": "LM Studio 的 64K 上下文限制会截断长会话", "dimensions": ["skills"],
          "memory_type": "fact", "priority": 80, "time_velocity": "static"},
     ])
     result = l2_extraction.parse_extraction_output(text, cfg["dimensions"])
     assert result[0]["dimensions"] == ["identity"]
-    assert result[1]["dimensions"] == ["tech_stack"]
+    assert result[1]["dimensions"] == ["skills"]
     assert l2_extraction.violation_counts()["episodic_degraded"] == 0
 
 
@@ -374,7 +374,7 @@ def test_t201_degradation_survives_refine_file_normalization(raw_dir, mem_conn, 
     fid = _setup_raw_file(raw_dir, session_conn, file_id="t201-episodic")
     body = json.dumps([
         {"content": "用户今天把 D 盘 45 个目录整理成 33 个",
-         "dimensions": ["技术栈"],           # LLM 错标（提示词禁止但模型会犯）
+         "dimensions": ["能力"],           # LLM 错标（提示词禁止但模型会犯）
          "memory_type": "episodic", "priority": 60, "time_velocity": "dynamic",
          "source_message_ids": [1]},
     ])
@@ -382,7 +382,7 @@ def test_t201_degradation_survives_refine_file_normalization(raw_dir, mem_conn, 
     result = refine.refine_file(fid, mem_conn, session_conn, cfg, client=cli)
     assert result.status == "refined"
     assert len(result.memories) == 1
-    # 归一化后仍是动态维度（未被打回 tech_stack，也未因归一化丢弃）
+    # 归一化后仍是动态维度（未被打回 skills，也未因归一化丢弃）
     assert result.memories[0]["dimension_ids"] == ["status"]
     assert result.memories[0]["memory_type"] == "episodic"
 
@@ -427,7 +427,7 @@ def test_t201_long_conversation_empty_result_still_retries(cfg):
 def test_extract_memories_success(cfg):
     """L1 提取成功（返回 3 元组：记忆 / provider / prompt_meta）。"""
     body = json.dumps([
-        {"content": "用户用 Python", "dimensions": ["技术栈"], "memory_type": "persona",
+        {"content": "用户用 Python", "dimensions": ["能力"], "memory_type": "persona",
          "priority": 80, "time_velocity": "static", "source_message_ids": [1]},
     ])
     cli = _mock_llm_client(body)
@@ -447,7 +447,7 @@ def test_extract_memories_bad_json_retry_then_success(cfg):
     """坏 JSON → 重试 1 次成功。"""
     bodies = [
         "not json",
-        json.dumps([{"content": "ok", "dimensions": ["技术栈"], "memory_type": "persona",
+        json.dumps([{"content": "ok", "dimensions": ["能力"], "memory_type": "persona",
                      "priority": 70, "time_velocity": "static"}]),
     ]
     cli = _mock_llm_client_sequence(bodies)
@@ -469,7 +469,7 @@ def _setup_raw_file(raw_dir, session_conn, file_id="f-refine", messages=None):
     """构造 raw 文件 + raw_files 行。"""
     msgs = messages or [
         {"timestamp": "2026-08-04T10:00:00Z", "role": "user", "content": "我用 Python 3.11 写 SGME 项目"},
-        {"timestamp": "2026-08-04T10:01:00Z", "role": "assistant", "content": "了解，技术栈记下了"},
+        {"timestamp": "2026-08-04T10:01:00Z", "role": "assistant", "content": "了解，能力记下了"},
     ]
     store.write_new_file(
         file_id=file_id, session_key="sess_refine",
@@ -488,7 +488,7 @@ def test_refine_file_success(raw_dir, mem_conn, session_conn, cfg):
     """提炼成功：记忆归一化 + last_refined_seq 推进 + status=refined。"""
     fid = _setup_raw_file(raw_dir, session_conn)
     body = json.dumps([
-        {"content": "用户使用 Python 3.11", "dimensions": ["技术栈"],
+        {"content": "用户使用 Python 3.11", "dimensions": ["能力"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static",
          "source_message_ids": [1]},
         {"content": "SGME 项目进行中", "dimensions": ["目标"],
@@ -501,7 +501,7 @@ def test_refine_file_success(raw_dir, mem_conn, session_conn, cfg):
     assert result.status == "refined"
     assert len(result.memories) == 2
     # dimensions 已归一化为 id（projects 维度已移除，2026-08-18 三池重构，改用 goals）
-    assert "tech_stack" in result.memories[0]["dimension_ids"]
+    assert "skills" in result.memories[0]["dimension_ids"]
     assert "goals" in result.memories[1]["dimension_ids"]
     # last_refined_seq 推进（T-223：refine_file 只产结果；落库成功后 commit_refine 推游标）
     assert result.new_last_refined_seq == 2
@@ -515,15 +515,15 @@ def test_refine_file_unknown_tag_dropped(raw_dir, mem_conn, session_conn, cfg):
     """未知标签丢弃 + 计数，不自动注册。"""
     fid = _setup_raw_file(raw_dir, session_conn)
     body = json.dumps([
-        {"content": "x", "dimensions": ["随便", "技术栈"],
+        {"content": "x", "dimensions": ["随便", "能力"],
          "memory_type": "persona", "priority": 70, "time_velocity": "static"},
     ])
     cli = _mock_llm_client(body)
     result = refine.refine_file(fid, mem_conn, session_conn, cfg, client=cli)
     assert result.status == "refined"
     assert len(result.memories) == 1
-    # "随便" 丢弃，"技术栈" 保留
-    assert result.memories[0]["dimension_ids"] == ["tech_stack"]
+    # "随便" 丢弃，"能力" 保留
+    assert result.memories[0]["dimension_ids"] == ["skills"]
     assert result.stats.drops == 1
     assert "随便" in result.stats.dropped_names
 
@@ -546,7 +546,7 @@ def test_refine_file_high_drop_rate_warn(raw_dir, mem_conn, session_conn, cfg):
     fid = _setup_raw_file(raw_dir, session_conn)
     # 5 条记忆，每条 1 个维度，2 个未知 → drops=2/5=40%
     body = json.dumps([
-        {"content": "a", "dimensions": ["技术栈"], "memory_type": "persona", "priority": 70, "time_velocity": "static"},
+        {"content": "a", "dimensions": ["能力"], "memory_type": "persona", "priority": 70, "time_velocity": "static"},
         {"content": "b", "dimensions": ["随便"], "memory_type": "persona", "priority": 70, "time_velocity": "static"},
         {"content": "c", "dimensions": ["胡说"], "memory_type": "persona", "priority": 70, "time_velocity": "static"},
         {"content": "d", "dimensions": ["身份"], "memory_type": "persona", "priority": 70, "time_velocity": "static"},
@@ -575,7 +575,7 @@ def test_refine_file_incremental(raw_dir, mem_conn, session_conn, cfg):
     fid = _setup_raw_file(raw_dir, session_conn)
     # 首次提炼
     body1 = json.dumps([
-        {"content": "首次", "dimensions": ["技术栈"], "memory_type": "persona",
+        {"content": "首次", "dimensions": ["能力"], "memory_type": "persona",
          "priority": 70, "time_velocity": "static"},
     ])
     cli1 = _mock_llm_client(body1)
@@ -652,7 +652,7 @@ def test_refine_file_records_l1_run_and_prompt_versions(raw_dir, mem_conn, sessi
     from sgme.data.refine_dao import RefineRunRecorder
     fid = _setup_raw_file(raw_dir, session_conn)
     body = json.dumps([
-        {"content": "用户使用 Python 3.11", "dimensions": ["技术栈"],
+        {"content": "用户使用 Python 3.11", "dimensions": ["能力"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static",
          "source_message_ids": [1]},
     ])
@@ -690,14 +690,14 @@ def test_normalize_min_samples_boundary(cfg, mem_conn):
 
     # total=4, drops=2 → 50% 丢弃，但样本量不足
     _, s4 = normalize.normalize_batch(
-        ["技术栈", "身份", "未知A", "未知B"], alias_map, registry_names,
+        ["能力", "身份", "未知A", "未知B"], alias_map, registry_names,
     )
     assert s4.total == 4 and s4.drop_rate == 0.5
     assert normalize.should_warn(s4) is False
 
     # total=5, drops=3 → 60% 丢弃且达门槛
     _, s5 = normalize.normalize_batch(
-        ["技术栈", "身份", "未知A", "未知B", "未知C"], alias_map, registry_names,
+        ["能力", "身份", "未知A", "未知B", "未知C"], alias_map, registry_names,
     )
     assert s5.total == 5 and s5.drop_rate == 0.6
     assert normalize.should_warn(s5) is True

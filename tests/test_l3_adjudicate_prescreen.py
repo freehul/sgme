@@ -44,7 +44,7 @@ def _insert_existing(mem_conn, content, dim_ids, priority=60, memory_id=None,
     )
 
 
-def _new_mem(content="新记忆内容", dims=("tech_stack",)):
+def _new_mem(content="新记忆内容", dims=("skills",)):
     return {"content": content, "dimension_ids": list(dims),
             "memory_type": "persona", "priority": 80, "time_velocity": "static"}
 
@@ -79,9 +79,9 @@ def test_load_config_exposes_l15_prescreen():
 
 def test_prescreen_limits_dimension_candidates(mem_conn, cfg, monkeypatch):
     """启用预筛 + 向量检索为空 → 维度候选截断到 dimension_top_n，不再全量召回。"""
-    # 塞入 120 条共享 tech_stack 维度的旧记忆（> dimension_top_n=50）
+    # 塞入 120 条共享 skills 维度的旧记忆（> dimension_top_n=50）
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     # mock 向量检索返回空（新记忆无语义相似）
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: [0.1, 0.2, 0.3])
@@ -100,9 +100,9 @@ def test_prescreen_dimension_candidates_recency_ordered(mem_conn, cfg, monkeypat
     """T-202 B2：维度候选截断按 updated_at 降序——priority 排序会让高优先级
     老记忆永久霸榜占满 top_n，「新替旧」在候选池侧被对冲。"""
     for i in range(80):
-        _insert_existing(mem_conn, f"陈旧记忆{i}内容", ["tech_stack"],
+        _insert_existing(mem_conn, f"陈旧记忆{i}内容", ["skills"],
                          priority=99, updated_at="2026-01-01T00:00:00Z")
-    _insert_existing(mem_conn, "新近更新记忆", ["tech_stack"],
+    _insert_existing(mem_conn, "新近更新记忆", ["skills"],
                      priority=10, updated_at="2026-09-25T00:00:00Z")
 
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: [0.1, 0.2, 0.3])
@@ -123,7 +123,7 @@ def test_prescreen_dimension_candidates_recency_ordered(mem_conn, cfg, monkeypat
 
 def test_prescreen_merges_vector_candidates(mem_conn, cfg, monkeypatch):
     """向量 Top-K 补充维度外的语义候选，并集去重。"""
-    dim_id = _insert_existing(mem_conn, "同维度记忆", ["tech_stack"], priority=60)
+    dim_id = _insert_existing(mem_conn, "同维度记忆", ["skills"], priority=60)
     # 两条不同维度但语义相似的记忆（向量会召回）
     sem_a = _insert_existing(mem_conn, "语义相似记忆A", ["goals"], priority=60)
     sem_b = _insert_existing(mem_conn, "语义相似记忆B", ["goals"], priority=60)
@@ -154,7 +154,7 @@ def test_prescreen_candidate_cap(mem_conn, cfg, monkeypatch):
     """候选总数有上限：vector_top_k + dimension_top_n，防单记忆候选失控。"""
     ids = []
     for i in range(100):
-        ids.append(_insert_existing(mem_conn, f"旧{i}内容", ["tech_stack"], priority=60))
+        ids.append(_insert_existing(mem_conn, f"旧{i}内容", ["skills"], priority=60))
 
     fake_vectors = [
         {"memory_id": ids[i], "content": f"向量候选{i}内容", "priority": 60,
@@ -177,7 +177,7 @@ def test_prescreen_candidate_cap(mem_conn, cfg, monkeypatch):
 def test_prescreen_disabled_full_recall(mem_conn, cfg, monkeypatch):
     """prescreen.enabled=false → 行为与现状一致（全量召回不截断）。"""
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     # 即使 mock 了向量，关闭预筛也不应调用
     called = {"embed": False, "vs": False}
@@ -202,7 +202,7 @@ def test_prescreen_disabled_full_recall(mem_conn, cfg, monkeypatch):
 def test_prescreen_embed_failure_falls_back_full_recall(mem_conn, cfg, monkeypatch):
     """embed 不可达（返回 None）→ 回退全量召回，不截断不丢候选（宁贵勿漏）。"""
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: None)  # 端点不可达
     monkeypatch.setattr(vector_mod, "vector_search", lambda *a, **kw: pytest.fail("不应调用"))
@@ -218,7 +218,7 @@ def test_prescreen_embed_failure_falls_back_full_recall(mem_conn, cfg, monkeypat
 def test_prescreen_vector_search_exception_falls_back_full_recall(mem_conn, cfg, monkeypatch):
     """向量检索抛异常 → 回退全量召回，不崩溃。"""
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: [0.1, 0.2, 0.3])
     def boom(*a, **kw):
@@ -240,7 +240,7 @@ def test_resolve_conflicts_prescreen_limits_prompt(mem_conn, cfg, monkeypatch):
     from sgme.engine.l3_adjudicate import resolve_conflicts
 
     for i in range(150):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: [0.1, 0.2, 0.3])
     monkeypatch.setattr(vector_mod, "vector_search", lambda *a, **kw: [])
@@ -272,7 +272,7 @@ def test_resolve_conflicts_prescreen_disabled_full_recall_prompt(mem_conn, cfg, 
     from sgme.engine.l3_adjudicate import resolve_conflicts
 
     for i in range(80):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     captured: list[str] = []
     def fake_call(fallback_cfg, prompt, chain_name, client=None):
@@ -298,7 +298,7 @@ def test_resolve_conflicts_prescreen_disabled_full_recall_prompt(mem_conn, cfg, 
 def test_prescreen_embed_failure_skip_conflict_clears_candidates(mem_conn, cfg, monkeypatch):
     """embed 不可达 + fallback=skip_conflict → 候选清空（不回退全量召回）。"""
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: None)  # 端点不可达
     monkeypatch.setattr(vector_mod, "vector_search", lambda *a, **kw: pytest.fail("不应调用"))
@@ -315,7 +315,7 @@ def test_prescreen_embed_failure_skip_conflict_clears_candidates(mem_conn, cfg, 
 def test_prescreen_vector_search_exception_skip_conflict_clears_candidates(mem_conn, cfg, monkeypatch):
     """向量检索抛异常 + fallback=skip_conflict → 候选清空，不崩溃不烧钱。"""
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: [0.1, 0.2, 0.3])
     def boom(*a, **kw):
@@ -335,7 +335,7 @@ def test_resolve_conflicts_skip_conflict_short_circuit_no_llm(mem_conn, cfg, mon
     from sgme.engine.l3_adjudicate import resolve_conflicts
 
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     called = {"llm": False}
     def fake_call(*a, **kw):
@@ -371,7 +371,7 @@ def test_prescreen_skip_conflict_records_observable_marker(mem_conn, cfg, monkey
     现独立记一条 run，action_counts={'prescreen_skipped': N}，可被 A/B 观测识别。
     """
     for i in range(120):
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
 
     monkeypatch.setattr(vector_mod, "embed", lambda *a, **kw: None)  # 端点不可达
 
@@ -399,7 +399,7 @@ def test_prescreen_skip_conflict_records_observable_marker(mem_conn, cfg, monkey
 def test_prescreen_normal_path_no_skip_marker(mem_conn, cfg, monkeypatch):
     """对照组：向量可用（正常预筛）→ 不记 prescreen_skipped 标记。"""
     existing_ids = [
-        _insert_existing(mem_conn, f"旧记忆{i}内容", ["tech_stack"], priority=60)
+        _insert_existing(mem_conn, f"旧记忆{i}内容", ["skills"], priority=60)
         for i in range(120)
     ]
 

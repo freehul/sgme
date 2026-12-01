@@ -389,7 +389,7 @@ def test_e2e_search_with_vector_rrf(client, monkeypatch):
     mid = memory_dao.insert_memory(
         mem_conn, content="Python FastAPI 底座设计", memory_type="persona",
         priority=80, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     # 为已落库记忆补 embedding（用 mock embed client）
     embedding = [1.0, 0.0, 0.0, 0.0]
@@ -405,7 +405,7 @@ def test_e2e_search_with_vector_rrf(client, monkeypatch):
     resp = client.post("/v1/search", json={
         "query": "Python",
         "scopes": ["memory"],
-        "dimensions": ["tech_stack"],
+        "dimensions": ["skills"],
     }, headers=AGENT_HEADERS)
 
     # 断言：RRF 融合后该记忆应同时命中 bm25 + vector
@@ -450,7 +450,7 @@ def test_e2e_signal_flow_memory_updated(client, monkeypatch):
 
     # mock L1（场景层已退役，无 L2）
     l1_body = json.dumps([
-        {"content": "用户用 Python 写后端", "dimensions": ["技术栈"],
+        {"content": "用户用 Python 写后端", "dimensions": ["能力"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static",
          "source_message_ids": [1]},
     ])

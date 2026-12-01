@@ -119,24 +119,90 @@ def test_import_registry_idempotent(mem_conn, cfg):
 
 
 def test_import_registry_aliases_loaded(mem_with_registry, cfg):
-    """别名表导入完整（技术栈→tech_stack）。"""
+    """别名表导入完整（能力→skills）。"""
     amap = memory_dao.build_alias_map(mem_with_registry)
-    assert amap["技术栈"] == "tech_stack"
+    assert amap["能力"] == "skills"
     assert amap["身份"] == "identity"
     # 别名总数 > 15（每维度多别名）
     assert len(amap) > 15
 
 
 def test_get_dimension_returns_fields(mem_with_registry):
-    d = memory_dao.get_dimension(mem_with_registry, "tech_stack")
+    d = memory_dao.get_dimension(mem_with_registry, "skills")
     assert d is not None
-    assert d["display_name"] == "技术栈"
+    assert d["display_name"] == "能力"
     assert d["time_velocity"] == "static"
     assert d["ttl_days"] is None
 
 
 def test_get_dimension_unknown_returns_none(mem_with_registry):
     assert memory_dao.get_dimension(mem_with_registry, "nope") is None
+
+
+# ---------- D21-20：注册表删除维度的存量行停用（历史 tags 不动） ----------
+
+_RETIRED_SEED = (
+    ("tech_stack", "技术栈", "static"),
+    ("environment", "环境", "static"),
+)
+
+
+def _seed_retired_rows(conn, active: int = 1) -> None:
+    for dim_id, name, velocity in _RETIRED_SEED:
+        conn.execute(
+            "INSERT OR IGNORE INTO dimension_registry "
+            "(id, display_name, category, time_velocity, active, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (dim_id, name, "静态", velocity, active, "2026-12-02T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO dimension_alias (alias, dimension_id) VALUES (?,?)",
+            (f"{name}别名", dim_id),
+        )
+    conn.commit()
+
+
+def test_deactivate_retired_dimensions_keeps_history(mem_conn):
+    """D21-20：YAML 未声明的删除维度 → DB 行 active=0；历史 memory_tags 保留。
+
+    背景：12-01 已把带这两维标签的 active 记忆整条归档，但归档前的 tags 与
+    非 active 记忆仍可能带历史标签——停用维度不得删除/改写这些行。
+    """
+    _seed_retired_rows(mem_conn, active=1)
+    mem_conn.execute(
+        "INSERT INTO memories (memory_id, content, memory_type, priority, time_velocity,"
+        " created_at, updated_at) VALUES ('hist-1','历史技术记忆','fact',50,'static',"
+        "'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+    )
+    mem_conn.execute(
+        "INSERT INTO memory_tags (memory_id, dimension_id) VALUES ('hist-1','tech_stack')"
+    )
+    mem_conn.commit()
+
+    deactivated = memory_dao.deactivate_retired_dimensions(mem_conn, {"identity", "skills"})
+
+    assert deactivated == ["environment", "tech_stack"]  # 排序稳定
+    for dim_id in ("tech_stack", "environment"):
+        assert memory_dao.get_dimension(mem_conn, dim_id)["active"] == 0
+    # 历史标签仍在（不物理删维度行、不动 tags）
+    assert mem_conn.execute(
+        "SELECT COUNT(*) FROM memory_tags WHERE memory_id='hist-1' AND dimension_id='tech_stack'"
+    ).fetchone()[0] == 1
+    # 别名映射已清（否则「技术栈」仍会被归一化回已删维度）
+    amap = memory_dao.build_alias_map(mem_conn)
+    assert "技术栈别名" not in amap and "环境别名" not in amap
+    # 幂等：第二次无动作
+    assert memory_dao.deactivate_retired_dimensions(mem_conn, {"identity"}) == []
+
+
+def test_deactivate_retired_dimensions_skips_when_yaml_declares(mem_conn):
+    """回滚语义：YAML 重新声明 tech_stack 时不在启动期停用（留给运维整表回滚）。"""
+    _seed_retired_rows(mem_conn, active=1)
+    assert memory_dao.deactivate_retired_dimensions(mem_conn, {"tech_stack"}) == ["environment"]
+    assert memory_dao.get_dimension(mem_conn, "tech_stack")["active"] == 1
+    assert memory_dao.get_dimension(mem_conn, "environment")["active"] == 0
+    amap = memory_dao.build_alias_map(mem_conn)
+    assert "技术栈别名" in amap and "环境别名" not in amap
 
 
 # ---------- T1.2b boundaries 保留（T-11：YAML→DB 不再静默丢弃） ----------
@@ -207,7 +273,7 @@ def test_insert_memory_basic(mem_with_registry):
         priority=80,
         time_velocity="static",
         ttl_days=None,
-        dimension_ids=["tech_stack", "skills"],
+        dimension_ids=["skills"],
         sources=[("file_abc:1", "session")],
         agent_tag="agent_x",
     )
@@ -215,7 +281,7 @@ def test_insert_memory_basic(mem_with_registry):
     assert mem is not None
     assert mem["content"] == "用户使用 Python 3.11"
     assert mem["priority"] == 80
-    assert set(mem["tags"]) == {"tech_stack", "skills"}
+    assert set(mem["tags"]) == {"skills"}
     assert mem["sources"] == [{"source_ref": "file_abc:1", "source_type": "session"}]
     assert mem["agent_tag"] == "agent_x"
 
@@ -225,16 +291,16 @@ def test_insert_memory_idempotent_tags(mem_with_registry):
     mid = memory_dao.insert_memory(
         mem_with_registry, content="x", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     # 直接再插一次同标签（应被 IGNORE）
     mem_with_registry.execute(
         "INSERT OR IGNORE INTO memory_tags (memory_id, dimension_id) VALUES (?,?)",
-        (mid, "tech_stack"),
+        (mid, "skills"),
     )
     mem_with_registry.commit()
     mem = memory_dao.get_memory(mem_with_registry, mid)
-    assert mem["tags"] == ["tech_stack"]
+    assert mem["tags"] == ["skills"]
 
 
 def test_update_memory_bumps_updated_at(mem_with_registry):
@@ -242,7 +308,7 @@ def test_update_memory_bumps_updated_at(mem_with_registry):
     mid = memory_dao.insert_memory(
         mem_with_registry, content="旧", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"], created_at="2026-01-01T00:00:00Z",
+        dimension_ids=["skills"], created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-01T00:00:00Z",
     )
     ok = memory_dao.update_memory_content(
@@ -261,7 +327,7 @@ def test_archive_memory_moves_to_archive(mem_with_registry):
     old_mid = memory_dao.insert_memory(
         mem_with_registry, content="旧事实", memory_type="persona",
         priority=50, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     new_mid = "new-uuid-xxx"
     ok = memory_dao.archive_memory(mem_with_registry, old_mid, superseded_by=new_mid)
@@ -285,7 +351,7 @@ def test_list_memories_by_dimension_any(mem_with_registry):
     memory_dao.insert_memory(
         mem_with_registry, content="A", memory_type="persona",
         priority=60, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["preferences"],
     )
     memory_dao.insert_memory(
         mem_with_registry, content="B", memory_type="persona",
@@ -298,7 +364,7 @@ def test_list_memories_by_dimension_any(mem_with_registry):
         dimension_ids=["identity"],  # 不在查询范围
     )
     res = memory_dao.list_memories_by_dimension(
-        mem_with_registry, ["tech_stack", "skills"], match="any", limit=10
+        mem_with_registry, ["preferences", "skills"], match="any", limit=10
     )
     contents = {r["content"] for r in res}
     assert contents == {"A", "B"}
@@ -309,15 +375,15 @@ def test_list_memories_by_dimension_all(mem_with_registry):
     memory_dao.insert_memory(
         mem_with_registry, content="双标签", memory_type="persona",
         priority=60, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack", "skills"],
+        dimension_ids=["preferences", "skills"],
     )
     memory_dao.insert_memory(
         mem_with_registry, content="单标签", memory_type="persona",
         priority=70, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["preferences"],
     )
     res = memory_dao.list_memories_by_dimension(
-        mem_with_registry, ["tech_stack", "skills"], match="all", limit=10
+        mem_with_registry, ["preferences", "skills"], match="all", limit=10
     )
     contents = {r["content"] for r in res}
     assert contents == {"双标签"}

@@ -12,7 +12,7 @@ TEMPLATE = {
     "name": "test",
     "sections": [
         {"title": "偏好", "query": {"dimensions": ["preferences"]}},
-        {"title": "技术", "query": {"dimensions": ["tech_stack"]}},
+        {"title": "技术", "query": {"dimensions": ["skills"]}},
     ],
 }
 

@@ -286,7 +286,7 @@ def test_search_returns_rrf_when_vector_available(client, monkeypatch):
     mid = memory_dao.insert_memory(
         mem_conn, content="Python FastAPI 底座设计", memory_type="persona",
         priority=80, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
     embedding = [1.0, 0.0, 0.0, 0.0]
     cli = _mock_embed_client(embedding)
@@ -303,7 +303,7 @@ def test_search_returns_rrf_when_vector_available(client, monkeypatch):
     resp = client.post("/v1/search", json={
         "query": "Python",
         "scopes": ["memory"],
-        "dimensions": ["tech_stack"],
+        "dimensions": ["skills"],
     }, headers=AGENT_HEADERS)
 
     # Assert：RRF 融合后该记忆应同时命中 bm25 + vector
@@ -328,7 +328,7 @@ def test_search_fallback_bm25_when_vector_unavailable(client, monkeypatch):
     mid = memory_dao.insert_memory(
         mem_conn, content="Python FastAPI 底座设计", memory_type="persona",
         priority=80, time_velocity="static", ttl_days=None,
-        dimension_ids=["tech_stack"],
+        dimension_ids=["skills"],
     )
 
     # mock vector_mod.embed 返回 None（模拟 embeddings 不可达）
@@ -338,7 +338,7 @@ def test_search_fallback_bm25_when_vector_unavailable(client, monkeypatch):
     resp = client.post("/v1/search", json={
         "query": "Python",
         "scopes": ["memory"],
-        "dimensions": ["tech_stack"],
+        "dimensions": ["skills"],
     }, headers=AGENT_HEADERS)
 
     # Assert：BM25 仍命中，但 routes 不含 vector/rrf
@@ -639,7 +639,7 @@ def test_refine_trigger_publishes_memory_updated(client, monkeypatch):
 
     # mock L1（场景层已退役，无 L2）
     l1_body = json.dumps([
-        {"content": "用户用 Python 写后端", "dimensions": ["技术栈"],
+        {"content": "用户用 Python 写后端", "dimensions": ["能力"],
          "memory_type": "persona", "priority": 80, "time_velocity": "static",
          "source_message_ids": [1]},
     ])
