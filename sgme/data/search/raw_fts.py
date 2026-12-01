@@ -171,27 +171,46 @@ def search_raw_body(
     query: str,
     limit: int = 10,
     use_stoplist: bool = True,
+    agent_id: str | None = None,
 ) -> list[dict]:
     """正文 FTS 检索：返回 [{file_id, score}]（score = bm25，越小越相关）。
 
     - 查询侧与 memories_fts 同口径（segment + 停用词 + OR 连接）
     - FTS5 不可用 / 空表 → []（调用方退回元数据 LIKE，行为不变）
+    - T-460：``agent_id`` 传入时 JOIN raw_files 过滤（NULL 无主 / 'default'
+      共享 / 同 agent），在 LIMIT 前生效；None=不过滤（scope 关闭）。
     """
     stripped = (query or "").strip()
     if not stripped:
         return []
     try:
         fts_query = _build_fts_query(stripped, use_stoplist=use_stoplist)
-        cur = session_conn.execute(
-            """
-            SELECT f.file_id, bm25(raw_fts) AS score
-            FROM raw_fts f
-            WHERE raw_fts MATCH ?
-            ORDER BY score ASC
-            LIMIT ?
-            """,
-            (fts_query, int(limit)),
-        )
+        if agent_id is not None:
+            from sgme.data.search import agent_scope_sql
+
+            scope_sql = agent_scope_sql("r.agent_id")
+            cur = session_conn.execute(
+                f"""
+                SELECT f.file_id, bm25(raw_fts) AS score
+                FROM raw_fts f
+                JOIN raw_files r ON r.file_id = f.file_id
+                WHERE raw_fts MATCH ? AND {scope_sql}
+                ORDER BY score ASC
+                LIMIT ?
+                """,
+                (fts_query, agent_id, int(limit)),
+            )
+        else:
+            cur = session_conn.execute(
+                """
+                SELECT f.file_id, bm25(raw_fts) AS score
+                FROM raw_fts f
+                WHERE raw_fts MATCH ?
+                ORDER BY score ASC
+                LIMIT ?
+                """,
+                (fts_query, int(limit)),
+            )
         return [dict(r) for r in cur.fetchall()]
     except sqlite3.OperationalError as e:
         logger.warning("raw_fts 检索不可用（退回元数据 LIKE）: %s", e)

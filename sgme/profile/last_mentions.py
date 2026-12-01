@@ -39,15 +39,28 @@ def pick(
     days: int = 7,
     exclude_contents: set[str] | None = None,
     char_budget: int = DEFAULT_CHAR_BUDGET,
+    agent_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """挑出可回指的「上次提到的事」（按 D-70 六条规则）。
+
+    T-460：``agent_id`` 提供时按多 Agent scope 过滤（NULL 无主 / 'default'
+    共享 / 同 agent）；默认 None 不过滤（scope 关闭时行为不变）。
 
     Returns:
         ``[{"memory_id", "content", "dimension", "updated_at"}, ...]``，按优先级排序；
         无候选返回空列表。任何异常返回空列表（回指是加分项，不能拖垮注入）。
     """
     try:
-        placeholders = ",".join("?" * len(CANDIDATE_DIMENSIONS))
+        placeholders = ", ".join("?" * len(CANDIDATE_DIMENSIONS))
+        scope_sql = ""
+        params: list[Any] = [*CANDIDATE_DIMENSIONS, int(max(1, days))]
+        if agent_id is not None:
+            from sgme.data.search import agent_scope_sql
+
+            scope_sql = " AND " + agent_scope_sql("m.agent_tag")
+            # SQL 里 scope 谓词在 days 参数之后、LIMIT 之前
+            params.append(agent_id)
+        params.append(int(max(1, limit)) * 3)
         rows = conn.execute(
             f"""
             SELECT m.memory_id, m.content, m.updated_at,
@@ -61,13 +74,13 @@ def pick(
               AND COALESCE(m.memory_type, '') != 'forget_request'
               AND (m.subject IS NULL OR m.subject = 'unknown'
                    OR lower(m.subject) = 'self')
-              AND julianday(m.updated_at) > julianday('now') - ?
+              AND julianday(m.updated_at) > julianday('now') - ?{scope_sql}
             GROUP BY m.memory_id
             ORDER BY CASE MIN(t.dimension_id) WHEN 'focus' THEN 0 ELSE 1 END,
                      m.updated_at DESC
             LIMIT ?
             """,
-            (*CANDIDATE_DIMENSIONS, int(max(1, days)), int(max(1, limit)) * 3),
+            tuple(params),
         ).fetchall()
     except Exception as e:  # noqa: BLE001——回指失败不得影响注入主流程
         logger.warning("last_mentions 取数失败（已忽略）: %s", e)

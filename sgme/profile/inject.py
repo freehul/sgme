@@ -54,6 +54,7 @@ def query_section(
     lifecycle_active: bool = True,
     exclude_anchor: bool = True,
     exclude_valid_expired: bool = True,
+    agent_id: str | None = None,
 ) -> list[dict]:
     """执行单个 section 的查询（纯 SQL，零 LLM）。
 
@@ -62,6 +63,8 @@ def query_section(
     - time_window：updated_at > 阈值
     - priority_min：priority >= 阈值
     - 默认排序：动态维度 updated_at DESC / 静态 priority DESC
+    - agent_id（T-460）：多 Agent scope 过滤（下推 SQL，LIMIT 前）；
+      默认 None 不过滤（scope 关闭时行为不变）
     """
     q = section.get("query", {})
     dims = q.get("dimensions", [])
@@ -99,6 +102,8 @@ def query_section(
         lifecycle_active=lifecycle_active,
         exclude_anchor=exclude_anchor,
         exclude_valid_expired=exclude_valid_expired,
+        # T-460：多 Agent scope（默认 None=不过滤，SQL LIMIT 前生效）
+        agent_id=agent_id,
     )
     # 记录注入统计（best-effort：失败不打断注入主流程）
     # T-203 G1：priority_min 已下推 SQL，此处 results 即最终注入集，统计不再虚高
@@ -336,12 +341,20 @@ def apply_inject_budget(response: dict, max_tokens: int | None) -> dict:
 ANCHOR_TITLE = "长期记忆（锚点块）"
 
 
-def build_anchor_block(mem_conn: sqlite3.Connection, anchor_cfg: dict | None = None) -> dict | None:
+def build_anchor_block(
+    mem_conn: sqlite3.Connection,
+    anchor_cfg: dict | None = None,
+    *,
+    agent_id: str | None = None,
+) -> dict | None:
     """构建长期锚点块（inject_tier='anchor' 的记忆不进主块，只进这里）。
 
     设计 §3.3.1：预算 = 注入总预算 15%（默认 2000 token 下约 300 token ≈ 3–5 条摘要），
     M 降序 → last_recalled_at 降序 → 超预算截断，并**显式标注未展开条数**
     （D-47 同款：不许静默省略）。返回 None = 无锚点记忆或开关关闭。
+
+    T-460：``agent_id`` 提供时按多 Agent scope 过滤（NULL 无主 / 'default'
+    共享 / 同 agent）；默认 None 不过滤，scope 关闭时行为不变。
     """
     cfg = anchor_cfg or {}
     if not bool(cfg.get("enabled", True)):
@@ -353,6 +366,12 @@ def build_anchor_block(mem_conn: sqlite3.Connection, anchor_cfg: dict | None = N
         "AND COALESCE(m.needs_review, 0)=0 AND COALESCE(m.route, 'memory')='memory' "
         "AND (m.subject IS NULL OR m.subject='unknown' OR lower(m.subject)='self')"
     )
+    params: list = []
+    if agent_id is not None:
+        from sgme.data.search import agent_scope_sql
+
+        where += " AND " + agent_scope_sql("m.agent_tag")
+        params.append(agent_id)
     rows = mem_conn.execute(
         f"""
         SELECT m.memory_id, m.content, m.meaning_anchor, s.last_recalled_at
@@ -363,12 +382,14 @@ def build_anchor_block(mem_conn: sqlite3.Connection, anchor_cfg: dict | None = N
                  COALESCE(s.last_recalled_at, '') DESC
         LIMIT ?
         """,
-        (max_items,),
+        (*params, max_items),
     ).fetchall()
     if not rows:
         return None
     total = int(
-        mem_conn.execute(f"SELECT COUNT(*) FROM memories m WHERE {where}").fetchone()[0]
+        mem_conn.execute(
+            f"SELECT COUNT(*) FROM memories m WHERE {where}", params,
+        ).fetchone()[0]
     )
     items: list[dict] = []
     for r in rows:
@@ -396,13 +417,16 @@ def inject(
     mem_conn: sqlite3.Connection,
     template: dict,
     dimensions: list[dict],
+    *,
+    agent_id: str | None = None,
 ) -> dict:
     """完整注入：遍历模板 sections → query_section → build_inject_blocks。
 
     Tier0 已砍除（D-79，2026-11-05）；画像由 core 记忆卡承担。
+    T-460：``agent_id`` 透传给每个 section（多 Agent scope，None=不过滤）。
     """
     section_results = [
-        query_section(mem_conn, s, dimensions)
+        query_section(mem_conn, s, dimensions, agent_id=agent_id)
         for s in template.get("sections", [])
     ]
     result = build_inject_blocks(template, section_results, dimensions=dimensions)

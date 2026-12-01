@@ -94,6 +94,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sgme.data import memory_dao
+from sgme.data import search as search_data
 from sgme.data.enum_alias import route_effective
 from sgme.engine import conversation_state, i1_gen
 from sgme.operations.errors import ERR_INTERNAL, ERR_INVALID_ARGS, OperationResult
@@ -120,6 +121,17 @@ I3_BLOCK_TITLE = "按需检索（I3）"
 logger = logging.getLogger("sgme.operations.inject")
 
 
+def _scope_agent_id(cfg: dict[str, Any], agent_id: str | None,
+                    caller: str | None) -> str | None:
+    """T-460：解析 agent scope 过滤主体（scope 关闭返回 None=不过滤）。
+
+    operations 层统一把入口层反查的 ``caller``（HTTP/MCP 鉴权 key → agent_id）
+    或显式 ``agent_id`` 转为过滤主体；两者皆空且 scope 开启时按 ``'default'``
+    对待（只可见无主/共享记忆，与 T-140 ``_filter_agent_scope`` 的 None 语义一致）。
+    """
+    return search_data.agent_scope_filter_agent_id(cfg, agent_id or caller)
+
+
 def _resolve_active_role_id() -> str | None:
     """解析当前 active 角色 id（N-7）：读运行数据 active_role.json，失败按无角色。"""
     try:
@@ -137,6 +149,7 @@ def _query_i2_dimension(
     dimension_id: str,
     days: int,
     limit: int,
+    agent_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """I2 单维度窗口查询（纯 SQL 零 LLM）：updated_at（TTL 起算列对齐）≥ now-days。
 
@@ -145,13 +158,21 @@ def _query_i2_dimension(
     - 可见性谓词与画像注入同口径：active / 生命周期未归档 / 非待审 / 非锚点
     - **route 过滤（§7.3 C-4）在 Python 侧走 route_effective**——归一语义
       （含 2.0 别名排除）由 enum_alias 单点维护，不复制进 SQL
+    - **agent scope（T-460）下推 SQL（LIMIT 前）**——复用 data/search 的单点
+      谓词；默认 None 不过滤（scope 关闭时行为不变）
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+    scope_sql = ""
+    params: list[Any] = [cutoff, dimension_id]
+    if agent_id is not None:
+        scope_sql = " AND " + search_data.agent_scope_sql("m.agent_tag")
+        params.append(agent_id)
+    params.append(limit)
     try:
         rows = mem_conn.execute(
-            """
+            f"""
             SELECT m.* FROM memories m
             WHERE m.status = 'active'
               AND (m.lifecycle IS NULL OR m.lifecycle = 'active')
@@ -160,11 +181,11 @@ def _query_i2_dimension(
               AND COALESCE(COALESCE(m.ttl_renewed_at, m.updated_at), '') >= ?
               AND m.memory_id IN (
                   SELECT memory_id FROM memory_tags WHERE dimension_id = ?
-              )
+              ){scope_sql}
             ORDER BY m.updated_at DESC
             LIMIT ?
             """,
-            (cutoff, dimension_id, limit),
+            params,
         ).fetchall()
     except sqlite3.Error as e:
         logger.warning("I2 维度查询失败（dimension=%s，该段空）: %s", dimension_id, e)
@@ -318,14 +339,19 @@ def _inject_i1i2i3(
     caller: str | None,
     max_tokens: int | None,
     role_id: str | None,
+    agent_id: str | None = None,
 ) -> OperationResult:
     """``profile="i1i2i3"`` 三段拼装（方案 V2.2 §7.1-7.3，WP5a）。
 
     预算扣除顺序（G-P4）：I1（先扣、不可截尾）→ I2（剩余预算装）→
     I3（再剩余装）。I1 软上限 ``memory.inject.i1_budget_tokens`` 超出时
     如实记 ``stats.i1_over_budget`` 但不硬裁——按需检索永远不能把 I1 挤出预算。
+
+    T-460：``agent_id``/``caller`` 统一解析为 scope 主体，I1/I2/I3 查询全部
+    按该主体过滤；core 记忆卡为单用户全局画像（无 agent_tag），保持必注。
     """
     try:
+        scope_agent = _scope_agent_id(cfg, agent_id, caller)
         mi = ((cfg.get("memory") or {}).get("inject") or {})
 
         def _int_cfg(key: str, default: int) -> int:
@@ -357,6 +383,8 @@ def _inject_i1i2i3(
                 role_id=role_id,
                 max_chars_per_line=i1_max_chars,
                 roles_dir=roles_dir,
+                # T-460：I1 身份行按请求方 agent 过滤（缓存键含 agent）
+                agent_id=scope_agent,
             )
         except Exception as e:  # noqa: BLE001——I1 失败降级为空段，不拖垮注入
             logger.warning("I1 生成失败（该段空）: %s", e)
@@ -389,8 +417,12 @@ def _inject_i1i2i3(
         )
 
         # ---------- I2 信号（focus/status 双窗口；剩余预算装，装不下截尾） ----------
-        focus_rows = _query_i2_dimension(mem_conn, "focus", i2_focus_days, I2_SEGMENT_LIMIT)
-        status_rows = _query_i2_dimension(mem_conn, "status", i2_status_days, I2_SEGMENT_LIMIT)
+        focus_rows = _query_i2_dimension(
+            mem_conn, "focus", i2_focus_days, I2_SEGMENT_LIMIT, agent_id=scope_agent,
+        )
+        status_rows = _query_i2_dimension(
+            mem_conn, "status", i2_status_days, I2_SEGMENT_LIMIT, agent_id=scope_agent,
+        )
         i2_candidates = focus_rows + status_rows
         i2_items, i2_tokens = _budget_fill(i2_candidates, budget_left)
         if i2_items:
@@ -418,6 +450,8 @@ def _inject_i1i2i3(
                 mem_conn, dims, match=match, limit=limit,
                 include_expired=not rf["exclude_valid_expired"],
                 lifecycle_active=rf["lifecycle_active"],
+                # T-460：I3 按需段同样按请求方 agent 过滤
+                agent_id=scope_agent,
             )
             # §7.3 C-4：I3 同样只取「用户自己的记忆」（route_effective 归一）
             i3_rows = [
@@ -478,7 +512,7 @@ def _inject_i1i2i3(
         response: dict[str, Any] = {"blocks": blocks, "stats": stats}
         response = _attach_key_missing_note(_attach_empty_note(response), cfg)
         # D-70 记忆回指块（与旧路径同款；开关 inject.last_mentions.enabled，默认 off）
-        response = _attach_last_mentions(response, mem_conn, cfg)
+        response = _attach_last_mentions(response, mem_conn, cfg, agent_id=scope_agent)
         # D-48 性格参考块（四条件闸门；预算超限时最先整块丢弃）
         response = _attach_persona_block(response, mem_conn, cfg)
         # D-49 预算收口：persona 先整块丢、core/I1 永不裁——不与 apply_inject_budget
@@ -575,16 +609,22 @@ def _read_filters(cfg: dict[str, Any]) -> dict[str, bool]:
 
 
 def _attach_migration_blocks(
-    response: dict[str, Any], mem_conn: sqlite3.Connection, cfg: dict[str, Any]
+    response: dict[str, Any], mem_conn: sqlite3.Connection, cfg: dict[str, Any],
+    agent_id: str | None = None,
 ) -> dict[str, Any]:
-    """D-55 阶段 4：锚点块按 read_mode 服务；shadow 只算差异不服务。"""
+    """D-55 阶段 4：锚点块按 read_mode 服务；shadow 只算差异不服务。
+
+    T-460：``agent_id`` 透传给锚点块，scope 开启时按请求方 agent 过滤。
+    """
     from sgme.migration import new_read_enabled, read_mode, shadow_enabled
 
     if new_read_enabled(cfg):
-        response = _attach_anchor_block(response, mem_conn, cfg)
+        response = _attach_anchor_block(response, mem_conn, cfg, agent_id=agent_id)
     elif shadow_enabled(cfg):
         try:
-            shadow = _attach_anchor_block({"blocks": [], "stats": {}}, mem_conn, cfg)
+            shadow = _attach_anchor_block(
+                {"blocks": [], "stats": {}}, mem_conn, cfg, agent_id=agent_id,
+            )
             items = sum(len(b.get("items") or []) for b in shadow.get("blocks", []))
             logger.info("migration shadow：锚点块将新增 %d 项（未服务）", items)
         except Exception:  # noqa: BLE001 - shadow 只观察，绝不阻塞
@@ -684,12 +724,14 @@ def _attach_last_mentions(
     response: dict[str, Any],
     mem_conn: sqlite3.Connection,
     cfg: dict[str, Any],
+    agent_id: str | None = None,
 ) -> dict[str, Any]:
     """D-70 记忆回指：在 blocks 末尾追加「上次提到的事」。
 
     - 开关 ``inject.last_mentions.enabled``（**默认 off**，用户 10-30 拍板首月关闭）
     - 取数规则见 ``profile/last_mentions.py``（focus/status、最近 7 天、
       排除遗忘请求与他人事实、预算截断）
+    - T-460：``agent_id`` 传入时按多 Agent scope 过滤（None=不过滤）
     - 任何异常都跳过（回指是加分项，不能拖垮注入）
     """
     conf = ((cfg or {}).get("inject") or {}).get("last_mentions") or {}
@@ -703,6 +745,7 @@ def _attach_last_mentions(
             limit=int(conf.get("limit", 2)),
             days=int(conf.get("days", 7)),
             char_budget=int(conf.get("char_budget", 70)),
+            agent_id=agent_id,
         )
         if not items:
             return response
@@ -721,14 +764,18 @@ def _attach_last_mentions(
 
 
 def _attach_anchor_block(
-    response: dict[str, Any], mem_conn: sqlite3.Connection, cfg: dict[str, Any]
+    response: dict[str, Any], mem_conn: sqlite3.Connection, cfg: dict[str, Any],
+    agent_id: str | None = None,
 ) -> dict[str, Any]:
-    """D-52 档 2/3：追加长期锚点块（inject_tier='anchor'，独立预算，失败不阻塞）。"""
+    """D-52 档 2/3：追加长期锚点块（inject_tier='anchor'，独立预算，失败不阻塞）。
+
+    T-460：``agent_id`` 传入时按多 Agent scope 过滤（None=不过滤）。
+    """
     anchor_cfg = (cfg.get("inject") or {}).get("anchor") or {}
     try:
         from sgme.profile.inject import build_anchor_block
 
-        block = build_anchor_block(mem_conn, anchor_cfg)
+        block = build_anchor_block(mem_conn, anchor_cfg, agent_id=agent_id)
     except Exception:  # noqa: BLE001 - 锚点块是兜底可见性，失败绝不能拖垮注入
         block = None
     if block is None:
@@ -788,6 +835,7 @@ def inject(
     max_tokens: int | None = None,
     profile: str | None = None,
     role_id: str | None = None,
+    agent_id: str | None = None,
 ) -> OperationResult:
     """记忆注入：profile="i1i2i3" 三段注入（2.1 新路径）**或** 旧路径
     （mode 模板查询 / custom_filter 自定义查询 → blocks，deprecated）。
@@ -810,8 +858,11 @@ def inject(
             ``dimensions``/``memory_types``（二选一）、``match``（默认 any）、
             ``limit``（默认 10）。旧路径独立生效；``profile="i1i2i3"`` 下作为
             I3 按需段的数据源（显式传入才启用 I3）。
-        caller: 调用方标识（T-252；入口层按鉴权 key 反查 agent_id），仅供
-            记忆调用统计（source='inject'）记录使用，None → ``unknown``。
+        caller: 调用方标识（T-252；入口层按鉴权 key 反查 agent_id），用于
+            记忆调用统计（source='inject'）与 T-460 agent scope 过滤；None →
+            统计落 ``unknown``、scope 开启时按 ``'default'`` 共享口径过滤。
+        agent_id: （T-460）显式 agent scope 过滤主体，优先于 ``caller``；
+            缺省 None → 回落 ``caller``；scope 关闭时两者均不生效。
         history: D-72 会话历史（时间正序 ``{role, content}``）。传入时判冷场，
             冷场且未修补过则额外附加一条 ``kind="coldstart_repair"`` 的修复提示块。
             不传（None/空）→ 行为与接线前完全一致（仅旧路径消费）。
@@ -859,6 +910,7 @@ def inject(
             mem_conn, cfg, dimensions,
             custom_filter=custom_filter, caller=caller,
             max_tokens=max_tokens, role_id=role_id,
+            agent_id=agent_id,
         )
 
     # T-120：mode 缺省回落——两者都缺省（None，非显式空值）时回落默认模式，
@@ -867,6 +919,9 @@ def inject(
     if mode is None and custom_filter is None:
         fallback_mode = DEFAULT_INJECT_MODE
         mode = fallback_mode
+
+    # T-460：旧路径（mode 模板 / custom_filter）同样按请求方 agent 过滤
+    scope_agent = _scope_agent_id(cfg, agent_id, caller)
 
     try:
         # ---------- 分支 1：mode 模板注入（deprecated，D-31：2.1 将降级为维度白名单；
@@ -877,7 +932,10 @@ def inject(
             except template_mod.TemplateError as e:
                 return OperationResult.fail(ERR_INVALID_ARGS, f"模板加载失败: {e}")
             section_results = [
-                inject_mod.query_section(mem_conn, s, dimensions, **_read_filters(cfg))
+                inject_mod.query_section(
+                    mem_conn, s, dimensions, agent_id=scope_agent,
+                    **_read_filters(cfg),
+                )
                 for s in tmpl.get("sections", [])
             ]
             # 2026-11-05：跨 section 内容去重（此前缺失，同义记忆会被多个维度各塞一次）
@@ -915,9 +973,9 @@ def inject(
                 # 回落提示最后追加（_attach_empty_note 会整体覆盖 note，须先走既有链路）
                 response = _attach_fallback_note(response, fallback_mode)
             # D-70：记忆回指块（画像块末尾；默认 off）
-            response = _attach_last_mentions(response, mem_conn, cfg)
+            response = _attach_last_mentions(response, mem_conn, cfg, agent_id=scope_agent)
             # D-52 档 2/3 + D-55 阶段 4：锚点块按 read_mode 服务
-            response = _attach_migration_blocks(response, mem_conn, cfg)
+            response = _attach_migration_blocks(response, mem_conn, cfg, agent_id=scope_agent)
             # D-48：性格参考块（四条件闸门）
             response = _attach_persona_block(response, mem_conn, cfg)
             # D-72：冷场修复块最后追加（不参与空注入/回落 note 判断）
@@ -953,6 +1011,8 @@ def inject(
                 lifecycle_active=rf["lifecycle_active"],
                 # 2.0 D-67：技能/知识候选不进画像（与 profile/inject 口径一致）
                 routes=("memory",),
+                # T-460：custom_filter 分支按请求方 agent 过滤
+                agent_id=scope_agent,
             )
             # 2026-11-05：与 mode 分支同口径去重（自定义查询同样可能命中同义记忆）
             results, dupe_dropped = _dedupe_sections([results])
@@ -980,9 +1040,9 @@ def inject(
             response["stats"]["dedupe_dropped"] = dupe_dropped
             response = _attach_key_missing_note(_attach_empty_note(response), cfg)
             # D-70：记忆回指块（默认 off）
-            response = _attach_last_mentions(response, mem_conn, cfg)
+            response = _attach_last_mentions(response, mem_conn, cfg, agent_id=scope_agent)
             # D-52 档 2/3 + D-55 阶段 4：锚点块按 read_mode 服务
-            response = _attach_migration_blocks(response, mem_conn, cfg)
+            response = _attach_migration_blocks(response, mem_conn, cfg, agent_id=scope_agent)
             # D-48：性格参考块（四条件闸门）
             response = _attach_persona_block(response, mem_conn, cfg)
             # D-72：冷场修复块最后追加（同上）

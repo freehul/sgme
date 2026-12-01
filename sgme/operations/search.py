@@ -340,6 +340,7 @@ def _search_sessions(
     query: str,
     limit: int,
     raw_dir: str | Path | None,
+    agent_id: str | None = None,
 ) -> list[dict]:
     """L0 原始层会话检索层（ST-33，scope="sessions"）。
 
@@ -348,12 +349,16 @@ def _search_sessions(
     - 结果装饰：source="sessions"，content 为读盘正文摘要（best-effort，
       缺失/越界/读失败 → 空串）；
     - **容错隔离**（对称 wiki_pages 层）：session_conn 为 None 或检索
-      抛异常 → 返回空列表 + WARNING，不拖累 memory / wiki 层。
+      抛异常 → 返回空列表 + WARNING，不拖累 memory / wiki 层；
+    - T-460：``agent_id`` 传入时只返回该 agent 可见（NULL 无主 /
+      'default' 共享 / 同 agent）的 L0 文件；None=不过滤（scope 关闭）。
     """
     if session_conn is None or not query or not query.strip():
         return []
     try:
-        rows = session_dao.search_raw_files(session_conn, query, limit=limit)
+        rows = session_dao.search_raw_files(
+            session_conn, query, limit=limit, agent_id=agent_id,
+        )
     except Exception as e:
         logger.warning("sessions 检索失败（该层空结果）: %s", e)
         return []
@@ -598,6 +603,10 @@ def search(
     # 归一化后 FTS5/LIKE/向量三条路共用同一查询串，旧术语自动命中新名记忆。
     query = normalize_query_terms(query, cfg.get("term_aliases") or {})
 
+    # T-460：agent scope 过滤主体统一解析——HTTP 传 agent_id、MCP 只传 caller，
+    # 两条链路都在 operations 层收敛到同一个值；scope 关闭 → None（不过滤）。
+    scope_agent = search_mod.agent_scope_filter_agent_id(cfg, agent_id or caller)
+
     results: list[dict] = []
     try:
         # 层 1：memory 记忆池（BM25 + 向量 + RRF，v0.6 路由逐行等价）
@@ -611,7 +620,8 @@ def search(
                 include_sources=include_sources,
                 cfg=cfg,
                 client=client,
-                agent_id=agent_id,  # T-140：多 Agent scope（默认 None=不过滤）
+                # T-140/T-460：多 Agent scope（默认 None=不过滤）
+                agent_id=scope_agent,
                 since=since,  # T6 / D-26：occurred_at 绝对时间窗
                 until=until,
             )
@@ -649,7 +659,9 @@ def search(
         # 为 best-effort（_raw_snippet 永不抛异常）。
         if "sessions" in scopes:
             raw_dir = (cfg.get("paths") or {}).get("raw_dir")
-            results.extend(_search_sessions(session_conn, query, limit, raw_dir))
+            results.extend(_search_sessions(
+                session_conn, query, limit, raw_dir, agent_id=scope_agent,
+            ))
         # 层 5：技能（ST-36 M2 四级披露读侧，scope="skills" 新增）
         # 容错隔离（镜像 wiki_pages / sessions 层）：skills 未配置/禁用或
         # 该层失败 → 空结果 + WARNING，不拖累其他层。

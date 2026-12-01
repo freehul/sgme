@@ -714,29 +714,71 @@ def _agent_scope_enabled(cfg: dict | None) -> bool:
     return bool((cfg.get("agent_scope") or {}).get("enabled", False))
 
 
+def agent_scope_visible(agent_tag: str | None, agent_id: str | None) -> bool:
+    """T-140/T-460：agent scope 可见性判定（内存侧单点口径）。
+
+    可见规则：``agent_tag`` 为 NULL（历史无主记忆）或 ``'default'``（共享）
+    或等于请求方 ``agent_id``；其他 agent 的记忆不可见。``agent_id`` 为 None
+    时按 ``'default'`` 对待（只可见无主与共享）——与 T-140 既有语义一致。
+
+    提取为公开函数供三条读路径复用（search 召回后过滤 / inject 查询 SQL /
+    sessions 检索），避免同一可见性规则在各处各写一份产生漂移。
+    """
+    if agent_tag is None or agent_tag == "default":
+        return True
+    return agent_tag == (agent_id or "default")
+
+
+def agent_scope_sql(column: str = "agent_tag") -> str:
+    """T-460：可见性规则的 SQL 谓词（1 个占位符 = 请求方 agent_id）。
+
+    与 ``agent_scope_visible`` 同口径；``column`` 只能是内部常量或表别名前缀
+    （如 ``m.agent_tag`` / ``agent_id``），**不得**传入外部输入。
+    """
+    return f"({column} IS NULL OR {column} = 'default' OR {column} = ?)"
+
+
+def agent_scope_filter_agent_id(
+    cfg: dict | None, requester: str | None
+) -> str | None:
+    """T-460：scope 开启时返回 SQL/过滤用主体；关闭时返回 None（不过滤）。
+
+    ``requester`` 可为入口层反查的 agent_id 或调用方 caller（MCP 链路只传
+    caller）；缺省（None/空）按 ``'default'`` 对待——与 ``agent_scope_visible``
+    的 None 语义一致，不会因缺省而全通。
+    """
+    if not _agent_scope_enabled(cfg):
+        return None
+    return requester or "default"
+
+
 def _filter_agent_scope(mem_conn: sqlite3.Connection, results: list[dict],
                         agent_id: str | None) -> list[dict]:
     """T-140：召回后按请求方 agent 隔离（调用方已 gate enabled）。
 
     可见规则：agent_tag 为 NULL（历史无主记忆）或 'default'（共享）或等于
     请求方 agent_id；其他 agent 的记忆不可见。
+
+    T-460：无 ``memory_id`` 的条目（如 core_cards / persona 这类非记忆块）
+    **原样放行**——它们不是 memories 表行，没有 agent_tag 可按 memory_id 隔离；
+    统一过滤时若误删 core 记忆卡会违反 D-79「每次必注」。
     """
     if not results:
         return results
-    ids = [r["memory_id"] for r in results]
-    ph = ",".join("?" * len(ids))
+    ids = [r["memory_id"] for r in results if r.get("memory_id")]
+    if not ids:
+        return results
+    ph = ", ".join("?" * len(ids))
     rows = mem_conn.execute(
         f"SELECT memory_id, agent_tag FROM memories WHERE memory_id IN ({ph})",
         ids,
     ).fetchall()
     tag_by_id = {r["memory_id"]: r["agent_tag"] for r in rows}
-    agent = agent_id or "default"
-    kept = []
-    for r in results:
-        tag = tag_by_id.get(r["memory_id"])
-        if tag is None or tag == "default" or tag == agent:
-            kept.append(r)
-    return kept
+    return [
+        r for r in results
+        if not r.get("memory_id")
+        or agent_scope_visible(tag_by_id.get(r["memory_id"]), agent_id)
+    ]
 
 
 def _filter_expired(mem_conn: sqlite3.Connection, results: list[dict]) -> list[dict]:
