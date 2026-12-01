@@ -5,6 +5,10 @@ extract(prompt, output_schema, model_cfg) → dict：
 校验 schema（缺失键/类型错）→ 失败重试（最多 3 次）→ 仍失败抛 ExtractError。
 
 不绑定具体 prompt 或 schema：wiki 提炼和蒸馏套装均可调用（§9.4）。
+
+D-63 成本计量（T-457 ①）：每次真实 LLM 调用（含重试、含 persona_monthly 经本
+函数的间接调用）都把 usage 记入账本（stage=refinery_extract）。记账是旁路——
+``record_call_usage`` 内部吞异常，记账失败只 WARNING，不影响提炼结果。
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import re
 from typing import Any, Callable
 
 from sgme.llm import chain as llm_chain
+from sgme.llm.cost_meter import record_call_usage
 
 logger = logging.getLogger("sgme.refinery.extract")
 
@@ -157,9 +162,12 @@ def extract(
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            text, _provider, _usage = llm_chain.call_with_fallback(
+            text, provider, usage = llm_chain.call_with_fallback(
                 model_cfg, current_prompt, chain_name=chain_name, client=client
             )
+            # D-63 成本计量：先记账再解析——失败的尝试也真实烧了 token，重试逐次
+            # 入账（同桶累加 calls）。旁路：record_call_usage 内部吞异常，不阻塞提炼。
+            record_call_usage(provider, "refinery_extract", usage)
             data = parse_json_output(text)
             if not isinstance(data, dict):
                 raise json.JSONDecodeError("顶层不是 JSON 对象", text, 0)

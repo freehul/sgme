@@ -1,10 +1,11 @@
-"""tests/test_audit_cost_meter.py：D-63 成本计量补全（care/answer/evolve 接入账本）。
+"""tests/test_audit_cost_meter.py：D-63 成本计量补全（care/answer/evolve/refinery 接入账本）。
 
 背景：设计总纲 D-63 台账自注「care/answer/evolve 等 5+ 处 LLM 调用不入账」——
 这些调用点走 ``llm.chain.call_with_fallback`` 后把 usage 丢弃，成本看板因此低估。
 本用例锁住三件事：
 
-1. 三个模块的 LLM 调用成功后，``llm_usage_daily`` 必须出现对应 stage 的用量行；
+1. 各模块的 LLM 调用成功后，``llm_usage_daily`` 必须出现对应 stage 的用量行
+   （T-457 ① 补 refinery/extract.py，persona_monthly 经它的间接调用同覆盖）；
 2. 记账是旁路——DAO 写入炸掉时只 WARNING，主功能结果不受影响；
 3. usage 为空（rule 兜底 / 测试 mock）不建表、不写入。
 
@@ -13,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -28,6 +30,11 @@ from sgme.operations import care as care_mod
 from sgme.operations import evolve as evolve_mod
 
 USAGE = {"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168}
+
+# refinery.extract 只把 model_cfg 透传给降级链；测试里链已 mock，占位即可
+FAKE_LLM_CFG = {"chains": {"refinement": []}, "rules": {}}
+
+REFINERY_SCHEMA = {"title": str, "content": str, "tags": list, "category": str}
 
 
 # ---------- fixtures / helpers ----------
@@ -101,6 +108,18 @@ def _ledger_rows(conn: sqlite3.Connection) -> list[tuple]:
         "SELECT day, provider, model, stage, prompt_tokens, completion_tokens, calls "
         "FROM llm_usage_daily ORDER BY stage"
     ).fetchall()
+
+
+def _ledger_rows_at_data_dir() -> list[tuple]:
+    """读 ``config.DATA_DIR/memory.db`` 账本（无 mem_conn 的调用点自建短连接落这里）。"""
+    path = Path(sgme_config.DATA_DIR) / "memory.db"
+    if not path.exists():
+        return []  # 从未记账 → 无账本文件
+    conn = sqlite3.connect(str(path))
+    try:
+        return _ledger_rows(conn)
+    finally:
+        conn.close()
 
 
 # ---------- answer ----------
@@ -270,6 +289,110 @@ def test_evolve_writes_usage_row(tmp_path, monkeypatch):
     finally:
         db_mod.close(conn_wiki)
         db_mod.close(conn_session)
+
+
+# ---------- refinery：extract（persona_monthly 经它间接调用） ----------
+
+def _valid_refinery_json() -> str:
+    """最小合法 refinery 输出（title/content/tags/category 齐备）。"""
+    return json.dumps(
+        {
+            "title": "提炼标题",
+            "content": "提炼正文内容，" * 20,
+            "tags": ["测试"],
+            "category": "知识",
+        },
+        ensure_ascii=False,
+    )
+
+
+def test_refinery_extract_writes_usage_row(monkeypatch):
+    """refinery.extract 走降级链成功后 → 账本落一行 refinery_extract stage。"""
+    from sgme.refinery.extract import extract
+
+    _mock_chain(monkeypatch, _valid_refinery_json(), USAGE)
+    data = extract("材料文本", REFINERY_SCHEMA, FAKE_LLM_CFG)
+    assert data["title"] == "提炼标题"
+
+    # extract 无 mem_conn → 记账按 config.DATA_DIR/memory.db 自建短连接
+    rows = _ledger_rows_at_data_dir()
+    assert len(rows) == 1, f"应恰好一行台账，实际 {rows}"
+    _day, provider, model, stage, pt, ct, calls = rows[0]
+    assert provider == "magpie"
+    assert model == "magpie"
+    assert stage == "refinery_extract"
+    assert (pt, ct, calls) == (123, 45, 1)
+
+
+def test_refinery_extract_retry_records_each_call(monkeypatch):
+    """每次真实 LLM 调用都入账：首次坏 JSON 重试 → 同桶 calls=2（防漏计重试成本）。"""
+    from sgme.refinery.extract import extract
+
+    seen = {"n": 0}
+
+    def fake(cfg_llm, prompt, chain_name="refinement", client=None):
+        seen["n"] += 1
+        text = "不是JSON" if seen["n"] == 1 else _valid_refinery_json()
+        return text, "magpie", dict(USAGE)
+
+    monkeypatch.setattr(llm_chain, "call_with_fallback", fake)
+    data = extract("材料文本", REFINERY_SCHEMA, FAKE_LLM_CFG)
+    assert data["title"] == "提炼标题"
+    assert seen["n"] == 2
+
+    rows = _ledger_rows_at_data_dir()
+    assert len(rows) == 1, f"两次调用应聚合同一桶，实际 {rows}"
+    _day, _provider, _model, stage, pt, ct, calls = rows[0]
+    assert stage == "refinery_extract"
+    assert (pt, ct, calls) == (246, 90, 2)
+
+
+def test_refinery_extract_accounting_failure_still_ok(monkeypatch, caplog):
+    """记账 DAO 抛异常 → 只 WARNING，提炼结果照常返回。"""
+    from sgme.refinery.extract import extract
+
+    _mock_chain(monkeypatch, _valid_refinery_json(), USAGE)
+
+    def _boom(*a, **k):
+        raise RuntimeError("ledger down")
+
+    monkeypatch.setattr("sgme.data.llm_usage_dao.record_usage", _boom)
+    with caplog.at_level("WARNING"):
+        data = extract("材料文本", REFINERY_SCHEMA, FAKE_LLM_CFG)
+    assert data["title"] == "提炼标题"
+    assert any("记账失败" in r.getMessage() for r in caplog.records)
+
+
+def test_persona_monthly_indirect_call_writes_usage_row(tmp_path, monkeypatch):
+    """persona_monthly.run_calibration 经 refinery.extract 的间接调用同样入账。"""
+    from sgme.data import db as db_mod
+    from sgme.data import persona_dao
+    from sgme.engine import persona_monthly
+
+    conn = db_mod.connect_memory(tmp_path)
+    try:
+        # persona_monthly 内部 from sgme.config import load_llm_config
+        monkeypatch.setattr("sgme.config.load_llm_config", lambda: dict(FAKE_LLM_CFG))
+        _mock_chain(
+            monkeypatch,
+            json.dumps(
+                {"mbti": "INFJ", "traits": [], "report": "本月画像稳定。"},
+                ensure_ascii=False,
+            ),
+            USAGE,
+        )
+        result = persona_monthly.run_calibration(conn, {})
+        assert result["status"] == "done", result
+        assert persona_dao.get_mbti_history(conn)[-1]["source"] == "llm_monthly"
+
+        rows = _ledger_rows_at_data_dir()
+        assert len(rows) == 1, f"应恰好一行台账，实际 {rows}"
+        _day, provider, _model, stage, pt, ct, calls = rows[0]
+        assert provider == "magpie"
+        assert stage == "refinery_extract"
+        assert (pt, ct, calls) == (123, 45, 1)
+    finally:
+        db_mod.close(conn)
 
 
 # ---------- 便利记账函数 ----------
