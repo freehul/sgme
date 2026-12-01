@@ -498,6 +498,13 @@ ROLE_EVOLUTION_DIR = DATA_DIR / "role_evolution"
 DEFAULT_CARE_CONFIG = {
     "enabled": True,
     "persona_max_chars": 2000,   # persona 物化上限（TencentDB 方法论）
+    # T-210（2026-12-02）：care 扫描独立调度（Dream 停摆/禁用时的兜底自动触发点）。
+    # schedule = 本地时区 HH:MM，默认与 Dream 03:00 对齐；Dream 内调用保留，
+    # 两者共用「同一本地自然日只扫一次」水位守卫（care_scan_state），不会重复扫描。
+    "schedule": "03:00",
+    # T-210：heartbeat care 产出水位阈值（小时）——超期未扫描 → anomaly_warn
+    # （source=care_scan_stalled）；日更扫描允许 1 小时抖动。
+    "scan_stale_hours": 25,
     # 2026-11-04（B283）：角色基线层注入——只喂「性格六槽位」（设计 4.2：
     # 呈现层，注入只用六槽位），预算内截断，空则不出块。
     "profile_inject": {"enabled": True, "max_chars": 800},
@@ -2223,6 +2230,10 @@ def load_config(
         "agent_scope": _merge_agent_scope_config(sgme_cfg.get("agent_scope")),
         "server": sgme_cfg.get("server", dict(DEFAULT_SERVER_CONFIG)),
         "dream": sgme_cfg.get("dream", _merge_dream_config(None)),
+        # T-210：care 段此前只在 load_sgme_config 合并默认值，load_config 组装时
+        # **漏掉整段**——care.schedule / scan_stale_hours / profile_inject 等配置
+        # 全部到不了运行时（各调用点靠 .get 默认值兜底）。补齐后配置项才真正生效。
+        "care": _merge_care_config(sgme_cfg.get("care")),
         # D-52/D-50（2026-11-04）：TTL 五档与意义锚参数（梦境与注入两侧读）
         "ttl": _merge_ttl_config(sgme_cfg.get("ttl")),
         # D-53（2026-11-04）：scene_key 来源类映射

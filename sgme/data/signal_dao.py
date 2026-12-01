@@ -243,6 +243,34 @@ def purge_expired_signals(
     return counts
 
 
+# ---------- care 扫描水位（T-210：Dream / 独立调度器当日去重 + heartbeat 水位） ----------
+
+def get_care_scan_state(conn: sqlite3.Connection) -> dict | None:
+    """读取关怀信号扫描水位（单行表；无记录 → None）。"""
+    row = conn.execute("SELECT * FROM care_scan_state WHERE id=1").fetchone()
+    return dict(row) if row else None
+
+
+def set_care_scan_state(conn: sqlite3.Connection, last_scan_at: str) -> None:
+    """写入/刷新关怀信号扫描水位（单行 upsert，幂等）。"""
+    conn.execute(
+        "INSERT INTO care_scan_state (id, last_scan_at) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET last_scan_at=excluded.last_scan_at",
+        (last_scan_at,),
+    )
+    conn.commit()
+
+
+def get_last_care_signal_ts(conn: sqlite3.Connection) -> str | None:
+    """最近一条 care_* 信号事件的 ts（扫描水位缺失时的回退数据源）。"""
+    row = conn.execute(
+        "SELECT MAX(ts) AS ts FROM signal_events WHERE type LIKE 'care_%'"
+    ).fetchone()
+    if row is None:
+        return None
+    return row["ts"] if isinstance(row, sqlite3.Row) else row[0]
+
+
 # ---------- signal_subscribers ----------
 
 def upsert_subscriber(

@@ -723,6 +723,30 @@ def _start_backup_scheduler(app) -> None:
     )
 
 
+def _start_care_scheduler(app) -> None:
+    """启动关怀信号独立扫描定时器（T-210；care.enabled=true 时）。
+
+    线程模式（engine/care_scheduler.py，与 Dream/backup_scheduler 同构）而非
+    asyncio：daemon 线程 + 幂等 ensure_scheduler，开关经 /v1/admin/config 可配。
+    enabled=false 不启动（运行中改 false 则到点跳过执行；Dream 内扫描同开关）。
+
+    此前 care 扫描唯一自动触发点内嵌 Dream 03:00 流水线——Dream 停摆/禁用时
+    care_daily/care_overwork/care_todo_due 全部停发且无独立告警。现在独立线程
+    与 Dream 解耦：每日按 care.schedule（默认 03:00）扫描，Dream 内调用保留，
+    两者共用「同一本地自然日只扫一次」的持久水位守卫，不会重复扫描。
+    """
+    from sgme.engine import care_scheduler as care_sched_mod
+
+    care_cfg = app.state.cfg.get("care", {}) or {}
+    if not care_cfg.get("enabled", True):
+        logger.info("关怀信号扫描未启用（care.enabled=false）")
+        return
+    care_sched_mod.ensure_scheduler(
+        app.state.cfg,
+        data_dir=getattr(app.state, "data_dir", None),
+    )
+
+
 # ---------- 应用工厂 ----------
 
 def _start_raw_fts_background_rebuild(app) -> None:
@@ -885,6 +909,14 @@ def create_app(
     # T-128：维度注册表一致性校验（防 B81 漏停用的复发）
     # 必须在 cfg["dimensions"] 被 DB 回刷前，用原始 YAML 维度集比较
     _yaml_dim_ids = {d["id"] for d in cfg["dimensions"]}
+    # D21-20（2026-12-02）：注册表已删除 tech_stack / environment → 存量 DB 维度行停用
+    # （历史 memory_tags / 记忆行不动；回滚 = 恢复 YAML + 两行 active 置回 1）。
+    _retired_deactivated = memory_dao.deactivate_retired_dimensions(mem_conn, _yaml_dim_ids)
+    if _retired_deactivated:
+        logger.info(
+            "D21-20：注册表已删除维度已在 DB 停用（历史行保留）: %s",
+            _retired_deactivated,
+        )
     _dim_report = memory_dao.check_dimension_consistency(mem_conn, _yaml_dim_ids)
     cfg["_yaml_dimension_ids"] = _yaml_dim_ids  # 供心跳周期复核使用
     if not _dim_report["consistent"]:
@@ -1039,6 +1071,14 @@ def create_app(
                 _start_backup_scheduler(app)
             except Exception as e:
                 print(f"[SGME backup] 每日自动备份定时器启动失败（不影响启动）: {e}")
+            # T-210（2026-12-02）：care 信号扫描独立定时器接入 lifespan。
+            # 此前 care 扫描唯一自动触发点内嵌 Dream 流水线，Dream 停摆/禁用则
+            # care_* 全部哑火且无独立告警。现与其余 scheduler 同款接入；Dream 内
+            # 调用保留，两者共用当日去重水位（care_scan_state）不重复扫描。
+            try:
+                _start_care_scheduler(app)
+            except Exception as e:
+                print(f"[SGME care] 关怀信号扫描定时器启动失败（不影响启动）: {e}")
             # D-63（T-421，2026-11-18）：LLM 用量每日汇总定时器（cost.summary，
             # 默认 enabled=false——线程守候但到点跳过执行，配置热生效无需重启）。
             # 账本兜底写入方：实时记账调用点缺位时保证 llm-cost 看板有当日汇总。
@@ -1080,6 +1120,12 @@ def create_app(
         try:
             from sgme.engine import backup_scheduler as backup_sched_mod
             backup_sched_mod.stop_scheduler(timeout=2.0)
+        except Exception:
+            pass
+        # T-210：关怀信号扫描定时器线程（daemon）：置位 stop 并 join（幂等）
+        try:
+            from sgme.engine import care_scheduler as care_sched_mod
+            care_sched_mod.stop_scheduler(timeout=2.0)
         except Exception:
             pass
         if own_conns:

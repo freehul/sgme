@@ -637,7 +637,9 @@ def _run_dream_locked(
     if (cfg.get("care") or {}).get("enabled", True):
         try:
             from sgme.care import signals as care_signals_mod
-            care_stats = care_signals_mod.scan_care_signals(mem_conn, cfg)
+            # T-210：自动触发点共用「同一本地自然日只扫一次」守卫——独立
+            # care_scheduler 当日已扫描时这里跳过，反之亦然（信号本身亦幂等）。
+            care_stats = care_signals_mod.scan_care_signals_daily(mem_conn, cfg)
             care_signal_count = sum(care_stats.values())
         except Exception as e:
             logger.exception("Dream 关怀信号扫描失败（该阶段中止）: %s", e)

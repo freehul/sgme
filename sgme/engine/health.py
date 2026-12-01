@@ -499,6 +499,88 @@ def _publish_health_anomaly(
         logger.warning("anomaly_warn 发布失败（source=%s，不阻塞）: %s", source, e)
 
 
+# T-210：care 扫描产出水位阈值（小时）。默认 25h——日更扫描允许 1 小时抖动。
+CARE_SCAN_STALE_HOURS_DEFAULT = 25
+
+
+def check_care_scan(
+    mem_conn: sqlite3.Connection,
+    cfg: dict,
+    now: datetime | None = None,
+) -> dict:
+    """关怀信号扫描产出水位检查（T-210：Dream 停摆/禁用时的独立可观测性）。
+
+    - 数据源：``care_scan_state.last_scan_at``（Dream / 独立 care_scheduler 每次
+      扫描写入）；无水位行时回退 ``signal_events`` 最近一条 care_* 事件 ts
+      （老库升级后首日即生效，不依赖一次新扫描）
+    - 超阈值（``care.scan_stale_hours``，默认 25h）→ ``stale=True``，由
+      check_heartbeat 发 anomaly_warn（source=care_scan_stalled）
+    - ``care.enabled=false`` → ``state="disabled"``，不告警
+    - 从未扫描过（无水位且无 care 事件）→ ``state="never_scanned"``，不告警
+      （对齐 T-144：新库首启不误报装坏）
+    - 时间戳解析失败 → 视为停摆（对齐 check_refinement_stalled 口径）
+
+    返回字段：enabled / state（ok|stale|never_scanned|disabled）/ stale /
+    last_scan_at / age_hours / threshold_hours / watermark_source
+    （care_scan_state | signal_events | None）。
+    """
+    care_cfg = (cfg or {}).get("care") or {}
+    try:
+        threshold = int(
+            care_cfg.get("scan_stale_hours", CARE_SCAN_STALE_HOURS_DEFAULT)
+            or CARE_SCAN_STALE_HOURS_DEFAULT
+        )
+    except (TypeError, ValueError):
+        threshold = CARE_SCAN_STALE_HOURS_DEFAULT
+    info: dict[str, Any] = {
+        "enabled": bool(care_cfg.get("enabled", True)),
+        "state": "ok",
+        "stale": False,
+        "last_scan_at": None,
+        "age_hours": None,
+        "threshold_hours": threshold,
+        "watermark_source": None,
+    }
+    if not info["enabled"]:
+        info["state"] = "disabled"
+        return info
+
+    from sgme.data import signal_dao
+
+    last: str | None = None
+    source: str | None = None
+    try:
+        state = signal_dao.get_care_scan_state(mem_conn)
+        if state and state.get("last_scan_at"):
+            last, source = str(state["last_scan_at"]), "care_scan_state"
+    except Exception as e:  # noqa: BLE001——观测是增强，查询失败回退
+        logger.warning("care 扫描水位读取失败（回退信号事件）: %s", e)
+    if not last:
+        try:
+            last = signal_dao.get_last_care_signal_ts(mem_conn)
+            if last:
+                source = "signal_events"
+        except Exception as e:  # noqa: BLE001
+            logger.warning("care 最近信号查询失败（本次跳过水位判定）: %s", e)
+    if not last:
+        info["state"] = "never_scanned"
+        return info
+
+    info["last_scan_at"] = last
+    info["watermark_source"] = source
+    last_dt = _parse_iso(last)
+    if last_dt is None:
+        # 解析失败视为停摆（与 check_refinement_stalled 一致）
+        info["state"] = "stale"
+        info["stale"] = True
+        return info
+    age_hours = ((now or _now_dt()) - last_dt).total_seconds() / 3600.0
+    info["age_hours"] = round(age_hours, 2)
+    info["stale"] = age_hours > threshold
+    info["state"] = "stale" if info["stale"] else "ok"
+    return info
+
+
 def check_heartbeat(
     mem_conn: sqlite3.Connection,
     session_conn: sqlite3.Connection,
@@ -513,7 +595,9 @@ def check_heartbeat(
     - 任一异常（stalled=True 或 llm.available=False）→ 发布 anomaly_warn 信号
     - T-125：同状态且在抑制窗口内的重复告警跳过发布（仅日志），状态变化照常发布
     - anomaly_warn 发布失败仅日志，不抛异常
-    - 返回字段：llm / refinement / queue_depth / heartbeat_ok / stalled
+    - T-210：care 扫描产出水位超阈值（默认 25h）→ 额外发 source=care_scan_stalled
+      的 anomaly_warn（不翻转 heartbeat_ok）
+    - 返回字段：llm / refinement / queue_depth / heartbeat_ok / stalled / care_scan
     """
     llm_info = check_llm_available(cfg, client=client)
     # 有意停机（refine.paused）不算停摆：变更冻结窗口内不应刷 anomaly_warn
@@ -600,6 +684,20 @@ def check_heartbeat(
             },
         )
 
+    # ---- T-210：care 扫描产出水位 ----
+    # Dream 停摆/禁用时 care_* 整体哑火且此前无独立告警；独立 care_scheduler
+    # 正常运行才会持续推进水位。告警走独立 source（30min 抑制窗口自带），
+    # 不并入 heartbeat_ok——避免 care 停摆把 Docker healthcheck 判成不健康。
+    care_scan = check_care_scan(mem_conn, cfg)
+    if care_scan.get("stale"):
+        _publish_health_anomaly(
+            mem_conn, "care_scan_stalled",
+            {
+                **care_scan,
+                "note": "关怀信号扫描水位超阈值（Dream 停摆/禁用或 care 调度器未运行）",
+            },
+        )
+
     # 异常时发布 anomaly_warn（不抛异常）
     if not heartbeat_ok:
         payload: dict[str, Any] = {
@@ -649,4 +747,6 @@ def check_heartbeat(
         "refine_error_rate": refine_error_rate,
         "queue_backlog": queue_backlog,
         "queue_alert_threshold": queue_threshold,
+        # T-210 新增（附加字段）：care 扫描产出水位（ok/stale/never_scanned/disabled）
+        "care_scan": care_scan,
     }

@@ -224,6 +224,13 @@ CREATE TABLE IF NOT EXISTS signal_subscribers (
   last_signal_id TEXT,
   last_consumed_ts TEXT);
 
+-- T-210 新增：关怀信号扫描水位（单行表）。
+-- Dream 内调用与独立 care_scheduler 共用「同一本地自然日只扫一次」的守卫锚点；
+-- heartbeat 用它检查 care 产出停摆（无行时回退 signal_events 最近 care_* 事件）。
+CREATE TABLE IF NOT EXISTS care_scan_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_scan_at TEXT NOT NULL);
+
 -- v3 新增：提炼批次审计（#33 提示词版本管理，逐批记录 stage/version/variant/provider/counts/status）
 CREATE TABLE IF NOT EXISTS refine_runs (
   run_id TEXT PRIMARY KEY,

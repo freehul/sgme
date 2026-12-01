@@ -5,7 +5,10 @@ SGME 侧信号增强：从记忆池**推导**关怀信号（零 LLM 规则引擎
 signal_events（type=care_*，source='care'）。消费方（agent）拉取未消费信号，
 决定是否打扰用户——SGME 只发信号不做决策（架构铁律）。
 
-与 Dream 协同：定时扫描而非常驻轮询（首次手动触发时拉起定时器，Dream 同款）。
+与 Dream 协同（T-210 解耦）：Dream 夜间流水线与独立 care_scheduler 两个自动
+触发点共用 ``scan_care_signals_daily``——同一本地自然日只扫一次，扫描水位记
+``care_scan_state``（heartbeat 据此检查 care 产出停摆）；手动
+``POST /v1/admin/care/scan`` 走 ``scan_care_signals`` 强制扫描（信号层幂等）。
 
 信号类型（2026-08-13 定义）：
 - ``care_todo_due``：待办到期/无进展（tasks 维度，updated_at 老化 ≥ todo_due_days 天）
@@ -20,6 +23,8 @@ signal_events（type=care_*，source='care'）。消费方（agent）拉取未�
 - todo_due_days: 7        # tasks 记忆无进展多少天触发
 - overwork_threshold: 5   # 当日 focus 记忆新增多少条触发
 - mood_keywords: [...]    # status 维度情绪关键词
+- schedule: "03:00"       # T-210 独立扫描调度（本地时区；与 Dream 当日去重）
+- scan_stale_hours: 25    # T-210 heartbeat care 产出水位阈值
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -68,9 +74,35 @@ DEFAULT_RULES = {
 
 _DATE_FMT = "%Y-%m-%d"
 
+# T-210：自动扫描守卫（Dream 内调用 + 独立 care_scheduler 共用）。
+# 进程内锁保证「查水位 → 扫描 → 写水位」对两个调度线程原子；信号本身仍靠
+# uuid5 确定性 id + INSERT OR IGNORE 幂等兜底。
+_DAILY_SCAN_LOCK = threading.Lock()
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(ts: str | None) -> datetime | None:
+    """解析 ISO 时间戳为 aware datetime（无时区按 UTC）；失败 None。"""
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _local_date(ts: str | None) -> str | None:
+    """UTC ISO 时间戳 → 本地自然日 ``YYYY-MM-DD``（解析失败 → None）。"""
+    dt = _parse_iso_utc(ts)
+    if dt is None:
+        return None
+    return dt.astimezone().date().isoformat()
 
 
 def _today() -> str:
@@ -211,8 +243,50 @@ def scan_care_signals(mem_conn: sqlite3.Connection, cfg: dict[str, Any]) -> dict
     stats[CARE_MOOD] = _scan_mood(mem_conn, rules)
     stats[CARE_OVERWORK] = _scan_overwork(mem_conn, rules)
     stats[CARE_DAILY] = _scan_daily(mem_conn, rules)
+    # T-210：记录扫描水位（heartbeat 检查 care 产出停摆的数据源；也是自动
+    # 调度「同一本地自然日只扫一次」的守卫锚点）。旁路写入——失败只告警，
+    # 不影响本次扫描结果。
+    try:
+        signal_dao.set_care_scan_state(mem_conn, _now_iso())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("关怀信号扫描水位写入失败（不阻塞）: %s", e)
     logger.info("关怀信号扫描完成: %s", stats)
     return stats
+
+
+def scan_care_signals_daily(
+    mem_conn: sqlite3.Connection,
+    cfg: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """自动触发入口：同一本地自然日只扫描一次（Dream / care_scheduler 共用）。
+
+    T-210：Dream 夜间流水线与独立 care_scheduler 都调本函数——先到者扫描并写
+    ``care_scan_state`` 水位，后到者读水位发现「今日已扫描」直接跳过，避免同一
+    自然日两次全量扫描（信号本身幂等，本守卫防重复劳动与重复判定）。
+
+    与 ``scan_care_signals`` 的分工：本函数只给**自动触发点**用；手动
+    ``POST /v1/admin/care/scan`` 仍走 ``scan_care_signals`` 强制扫描（单次
+    幂等去重由信号层保证），并同样刷新水位。
+
+    ``now`` 仅测试注入；缺省当前本地时间。
+    """
+    zero = {t: 0 for t in CARE_TYPES}
+    with _DAILY_SCAN_LOCK:
+        try:
+            state = signal_dao.get_care_scan_state(mem_conn)
+        except Exception as e:  # noqa: BLE001——水位读取失败：宁扫不可漏
+            logger.warning("关怀扫描水位读取失败（本次照常扫描）: %s", e)
+            state = None
+        today = (now or datetime.now()).astimezone().date().isoformat()
+        if state is not None and _local_date(state.get("last_scan_at")) == today:
+            logger.info(
+                "关怀信号扫描跳过：今日已扫描（last_scan_at=%s）",
+                state.get("last_scan_at"),
+            )
+            return zero
+        return scan_care_signals(mem_conn, cfg)
 
 
 def list_care_signals(
