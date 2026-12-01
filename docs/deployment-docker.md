@@ -94,6 +94,8 @@ services:
     environment:
       SGME_HOME: /data
       SGME_HOST: 0.0.0.0
+      # 容器由宿主端口映射/反代终止 TLS；显式放行明文 bind（见 §6 网络边界）
+      SGME_ALLOW_PLAINTEXT: "1"
       SGME_PORT: "9910"
       TZ: Asia/Shanghai
     env_file:
@@ -131,3 +133,5 @@ ssh LEO@<NAS_IP> "cd <NAS_ROOT>/Docker/sgme && docker compose up -d"
 - `docker.env` / `config/.env` 含真实密钥，**禁止提交 git**（`.gitignore` 已含 `*.env`）。
 - `SGME_ADMIN_KEY` / `SGME_AGENT_KEY` 为空时用 dev 默认 key（仅本机回环可用，`0.0.0.0` 部署必须显式设置）。
 - 默认 key 公开后，`0.0.0.0` 监听时任何人可用 admin 权限——生产/NAS 部署**必须**在 `docker.env` 填自定义 key。
+- **网络边界（T-465）**：非回环 bind 且无 TLS 时 `python -m sgme` 拒绝启动。容器镜像/示例 compose 已显式设置 `SGME_ALLOW_PLAINTEXT=1`（明文只在容器网络 + 宿主端口映射内，TLS 由宿主反代/网关终止）。若要容器内直出 HTTPS：挂载证书并设 `SGME_TLS_CERT` / `SGME_TLS_KEY`，同时删掉 `SGME_ALLOW_PLAINTEXT`。裸露 9910 到公网/不受信网段时必须启用其中之一。
+- **CORS（T-465）**：默认不放行任何跨源来源；跨源页面须在 `server.cors_origins` 登记精确 origin。`/v1/admin/keys` 只接受同源页面，登记的跨源来源也读不到密钥。

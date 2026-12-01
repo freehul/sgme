@@ -31,6 +31,8 @@ services:
     environment:
       SGME_HOME: /data
       SGME_HOST: 0.0.0.0
+      # T-465：非回环 bind 默认要求 TLS；容器由宿主端口映射/反代终止 TLS，显式放行明文
+      SGME_ALLOW_PLAINTEXT: "1"
       SGME_PORT: "9910"
       TZ: Asia/Shanghai
     env_file:

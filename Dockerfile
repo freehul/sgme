@@ -79,8 +79,12 @@ COPY docker/entrypoint.sh /usr/local/bin/sgme-entrypoint.sh
 RUN chmod +x /usr/local/bin/sgme-entrypoint.sh
 
 # ---- 运行时 ----
+# T-465：容器内必须绑 0.0.0.0（否则宿主端口映射进不来），TLS 常规由宿主反代/端口映射终止；
+# 显式放行明文 bind（裸跑 `python -m sgme` 时该守卫仍然生效）。要容器内直出 HTTPS：
+# 挂载证书并设 SGME_TLS_CERT / SGME_TLS_KEY，同时把 SGME_ALLOW_PLAINTEXT 去掉。
 ENV SGME_HOME=/data \
     SGME_HOST=0.0.0.0 \
+    SGME_ALLOW_PLAINTEXT=1 \
     SGME_PORT=9910 \
     PYTHONUNBUFFERED=1
 

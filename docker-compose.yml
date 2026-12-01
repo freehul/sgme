@@ -21,6 +21,8 @@ services:
       SGME_HOME: /data
       # 监听 0.0.0.0（容器内访问必须，否则外部无法连接）
       SGME_HOST: 0.0.0.0
+      # T-465：非回环 bind 默认要求 TLS；容器由宿主端口映射/反代终止 TLS，显式放行明文
+      SGME_ALLOW_PLAINTEXT: "1"
       SGME_PORT: "9910"
       # 时区（日志/日报/备份定时用本地时区）
       TZ: Asia/Shanghai

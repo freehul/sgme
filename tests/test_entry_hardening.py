@@ -287,7 +287,27 @@ def test_keys_endpoint_remote_source_forbidden(default_key_app, monkeypatch):
     assert "仅限本机" in resp.json()["error"]["message"]
 
 
-# ---------- 8. CORS 收敛（F-1，2026-09-24 深度审查） ----------
+# ---------- 7b. T-465：keys 端点跨源拒绝（Origin 精确放行） ----------
+
+
+def test_keys_endpoint_cross_origin_forbidden(default_key_app):
+    """跨源页面（含 localhost 任意端口）→ 403：端点自身拒绝，不依赖 CORS 头。"""
+    client = TestClient(default_key_app)
+    resp = client.get("/v1/admin/keys", headers={"Origin": "http://localhost:8080"})
+
+    assert resp.status_code == 403
+    assert "同源" in resp.json()["error"]["message"]
+
+
+def test_keys_endpoint_same_origin_origin_allowed(default_key_app):
+    """同源页面（Origin == scheme://Host）→ 200：WebUI 自身不受影响。"""
+    client = TestClient(default_key_app, base_url="http://testserver")
+    resp = client.get("/v1/admin/keys", headers={"Origin": "http://testserver"})
+
+    assert resp.status_code == 200, resp.text
+
+
+# ---------- 8. CORS 收敛（F-1，2026-09-24 深度审查；T-465 去任意端口正则） ----------
 
 
 def _has_acao(resp) -> bool:
@@ -297,35 +317,55 @@ def _has_acao(resp) -> bool:
 def test_cors_evil_origin_gets_no_allow_header(default_key_app):
     """非白名单来源跨源请求 → 无 CORS 许可头（浏览器读不到响应体）。"""
     client = TestClient(default_key_app)
-    resp = client.get("/v1/admin/keys", headers={"Origin": "https://evil.example"})
+    resp = client.get("/v1/onboarding/docs", headers={"Origin": "https://evil.example"})
 
-    assert not _has_acao(resp)
-    # 端点对「本机来源」的行为不变（CORS 只是浏览器侧放行开关）
     assert resp.status_code == 200
+    assert not _has_acao(resp)
 
 
-def test_cors_localhost_origin_allowed(default_key_app):
-    """本机回环来源（任意端口）→ 回显许可头（本机 HTML 工具不受影响）。"""
+def test_cors_localhost_any_port_no_longer_allowed(default_key_app):
+    """T-465：localhost 任意端口不再自动放行（allow_origin_regex 已移除）。"""
+    client = TestClient(default_key_app)
+    resp = client.get("/v1/onboarding/docs", headers={"Origin": "http://localhost:8080"})
+
+    assert resp.status_code == 200
+    assert not _has_acao(resp)
+
+
+def test_cors_localhost_any_port_cannot_read_keys(default_key_app):
+    """T-465 复现用例：本机任意端口网页 fetch /v1/admin/keys → 无许可头 + 403。"""
     client = TestClient(default_key_app)
     resp = client.get("/v1/admin/keys", headers={"Origin": "http://localhost:8080"})
 
-    assert resp.status_code == 200
-    assert resp.headers.get("access-control-allow-origin") == "http://localhost:8080"
+    assert resp.status_code == 403
+    assert not _has_acao(resp)
 
 
 def test_cors_preflight_evil_origin_denied(default_key_app):
     """OPTIONS 预检带非白名单来源 → 不返回许可头。"""
     client = TestClient(default_key_app)
     resp = client.options(
-        "/v1/admin/keys",
+        "/v1/onboarding/docs",
         headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
     )
 
     assert not _has_acao(resp)
 
 
+def test_cors_preflight_localhost_any_port_denied(default_key_app):
+    """T-465：localhost 任意端口的预检不再放行。"""
+    client = TestClient(default_key_app)
+    resp = client.options(
+        "/v1/admin/keys",
+        headers={"Origin": "http://localhost:8080", "Access-Control-Request-Method": "GET"},
+    )
+
+    assert not _has_acao(resp)
+
+
 def test_cors_configured_origin_allowed(conns, cfg, tmp_path):
-    """server.cors_origins 显式登记的来源 → 放行（局域网 HTML 工具的正规入口）。"""
+    """server.cors_origins 显式登记的来源 → 放行（局域网 HTML 工具的正规入口）；
+    但 CORS 放行 ≠ 密钥授权：该来源读 /v1/admin/keys 仍 403。"""
     cfg = dict(cfg)
     cfg["server"] = {**cfg.get("server", {}), "cors_origins": ["http://10.0.0.5:8080"]}
     mem_conn, session_conn, wiki_conn = conns
@@ -339,9 +379,12 @@ def test_cors_configured_origin_allowed(conns, cfg, tmp_path):
         bearer_token="",
         agent_store_path=tmp_path / "agent_keys.json",
     )
-    resp = TestClient(app).get("/v1/admin/keys", headers={"Origin": "http://10.0.0.5:8080"})
-
+    client = TestClient(app)
+    resp = client.get("/v1/onboarding/docs", headers={"Origin": "http://10.0.0.5:8080"})
     assert resp.headers.get("access-control-allow-origin") == "http://10.0.0.5:8080"
+
+    keys = client.get("/v1/admin/keys", headers={"Origin": "http://10.0.0.5:8080"})
+    assert keys.status_code == 403
 
 
 def test_keys_endpoint_host_header_guard(default_key_app):

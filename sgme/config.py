@@ -964,8 +964,9 @@ DEFAULT_AGENT_SCOPE_CONFIG = {
 # SECURITY_STATE_MAX_ENTRIES=100000 为模块常量（T-258），不入配置面。
 DEFAULT_SERVER_CONFIG = {
     "rate_limit_per_min": 120,
-    # 浏览器跨源白名单（F-1，2026-09-24）：默认空 = 仅放行本机回环来源；
-    # 局域网/自定义来源（如其它设备上的 HTML 工具）在此显式登记，
+    # 浏览器跨源白名单（F-1，2026-09-24；T-465 收紧，2026-12-02）：
+    # 默认空 = 不放行任何跨源来源（WebUI 同源，无需 CORS）；
+    # 局域网/本机其它端口的 HTML 工具在此登记**精确**来源，
     # 例：["http://10.0.0.5:8080", "http://tools.example.com"]
     "cors_origins": [],
     # 无 key 请求按来源 IP 限流（§2.8）；0 = 关
@@ -2190,8 +2191,8 @@ def _merge_server_config(user_cfg: dict | None) -> dict:
     """合并 server 段默认值与用户配置（T-7 §6 限流阈值 + F-1 CORS 白名单）。
 
     ``rate_limit_per_min`` 必须为非负整数；非法值（负数/非整数/缺失）回退默认 120。
-    ``cors_origins``（F-1，2026-09-24）只接受非空字符串列表；非法项过滤，
-    非法类型（非 list）回退默认空表（空表 = 仅本机回环来源）。
+    ``cors_origins``（F-1，2026-09-24；T-465 收紧）只接受非空字符串列表；非法项过滤，
+    非法类型（非 list）回退默认空表（空表 = 不放行任何跨源来源；WebUI 同源无需 CORS）。
 
     T-257（ST-55）：§2.7 安全加固键全量纳入校验——
     - 数值键（*_per_min/*_sec/keep_days/max_body_bytes）：非负整数，否则回退默认；

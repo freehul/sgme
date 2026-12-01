@@ -121,6 +121,26 @@ def _is_localhost_source(request: Request) -> bool:
     return net_guard.is_loopback_source(source)
 
 
+def _is_same_origin_request(request: Request) -> bool:
+    """请求是否同源（T-465，2026-12-02）：Origin 缺省或与本次请求同源。
+
+    用途：/v1/admin/keys 的端点级门禁，独立于 CORS 中间件配置。
+    - 同源 GET（WebUI 由本服务托管，浏览器不发 Origin）→ True；
+    - 非浏览器客户端（curl/脚本）也不发 Origin → True（本机进程本就与
+      config/.env 同权，不在本威胁模型内）；
+    - 跨源 fetch（含 localhost 任意端口、server.cors_origins 登记来源）→ False。
+    Origin 由浏览器强制写入，页面 JS 无法伪造；据此拒绝跨源读取。
+    """
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    host = (request.headers.get("host") or "").strip()
+    if not host:
+        return False
+    expected = f"{request.url.scheme}://{host}"
+    return origin.rstrip("/").lower() == expected.rstrip("/").lower()
+
+
 def _resolve_trusted_proxies(request: Request) -> list:
     """trusted_proxies 配置 → 网络对象列表（复用 SecurityGate 缓存解析，D6）。"""
     from sgme.server.security import _cached_trusted_proxies
@@ -672,7 +692,12 @@ async def update_check_task(app) -> None:
         interval_hours = uc.get("interval_hours", 24)
         await asyncio.sleep(interval_hours * 3600)
         try:
-            result = update_check_mod.refresh(SGME_VERSION, app.state.cfg)
+            # T-466：refresh 内部是同步 httpx 请求（timeout=10s），直接在事件循环里
+            # 调用会把整个服务卡住至多 10s。卸载到工作线程执行——refresh 只做
+            # HTTP 请求与模块级缓存原子赋值，无跨线程共享可变状态，线程安全。
+            result = await asyncio.to_thread(
+                update_check_mod.refresh, SGME_VERSION, app.state.cfg,
+            )
             logger.info(
                 "版本检测刷新: update_available=%s latest=%s",
                 result.get("update_available"), result.get("latest_version"),
@@ -1149,16 +1174,16 @@ def create_app(
             return JSONResponse(status_code=decision["status"], content=decision["body"])
         return await call_next(request)
 
-    # CORS：浏览器侧跨源访问控制（F-1 修复，2026-09-24 深度审查）。
+    # CORS：浏览器侧跨源访问控制（F-1 修复，2026-09-24；T-465 收紧，2026-12-02）。
     # 原实现 allow_origins=["*"]（当时理由：TackMark 等 HTML 工具需跨源 fetch），
     # 但通配 CORS + /v1/admin/keys 无鉴权端点 = 任意网页可跨源读取 admin/agent key。
-    # 现收敛为：默认仅放行本机回环来源（WebUI 同源、本机 HTML 工具不受影响）；
-    # 局域网/自定义来源须在 config server.cors_origins 显式登记（默认空表）。
-    # 鉴权仍由 X-API-Key 承担，本改动只关闭「任意来源可读」的浏览器通道。
+    # 现只放行 config server.cors_origins 显式登记的**精确来源**（默认空表）；
+    # T-465 移除 allow_origin_regex（原放行 localhost 任意端口——本机任何
+    # dev server 页面都能跨源读密钥，端口不是信任边界）。本机 HTML 工具同样
+    # 需登记；WebUI 由本服务同源托管，不依赖 CORS。鉴权仍由 X-API-Key 承担。
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list((cfg.get("server", {}) or {}).get("cors_origins") or []),
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -1277,8 +1302,8 @@ def create_app(
         app.include_router(credentials_router)
 
     # ---- WebUI 自动填充密钥端点（2026-08-13 用户需求）----
-    # 仅限**本机回环来源**可用（不要求 key 鉴权——前端首次打开无 key 无法鉴权，
-    # 需先拿到 key 才能自动填入，故以来源校验代替鉴权）。
+    # 仅限**本机回环来源** + **同源页面**可用（不要求 key 鉴权——前端首次打开
+    # 无 key 无法鉴权，需先拿到 key 才能自动填入，故以来源/同源校验代替鉴权）。
     # key 本就存于本机 config/.env，本机回环可信；远程来源一律 403（防泄漏）。
     @app.get("/v1/admin/keys")
     def webui_keys_probe(request: Request):
@@ -1295,6 +1320,16 @@ def create_app(
                 "ERR_FORBIDDEN",
                 "密钥自动填充仅限本机回环访问（Host 校验失败）："
                 "请使用 127.0.0.1 / localhost 访问本机服务",
+            )
+        # T-465（2026-12-02）：跨源拦在端点自身——CORS 只约束浏览器是否把响应
+        # 交给页面，且历史上 allow_origin_regex 放行 localhost 任意端口（本机任何
+        # dev server 页面都能 fetch 到密钥）。现要求 Origin 缺省（同源 GET /
+        # 非浏览器客户端）或与本次请求严格同源；localhost 其它端口一律 403。
+        if not _is_same_origin_request(request):
+            raise api_error(
+                "ERR_FORBIDDEN",
+                "密钥自动填充仅限同源页面访问：跨源请求一律拒绝"
+                "（请直接从 127.0.0.1 / localhost 打开本机 WebUI）",
             )
         store: AgentKeyStore = request.app.state.key_store
         return {
@@ -1386,11 +1421,16 @@ def create_app(
 
     @app.exception_handler(Exception)
     async def unhandled_handler(request: Request, exc: Exception):
-        logger.exception("未处理异常: %s", exc)
+        # T-463④：500 只回传通用文案 + request_id，绝不回传 str(exc)——异常串
+        # 可能含数据库路径、SQL 片段、第三方响应体等内部信息；细节只进日志。
+        request_id = getattr(request.state, "request_id", None) or uuid.uuid4().hex[:12]
+        request.state.request_id = request_id
+        logger.exception("未处理异常 request_id=%s: %s", request_id, exc)
         return error_response(
             "ERR_INTERNAL",
-            f"内部错误: {exc}（可查看服务日志 sgme.log 获取堆栈）",
+            "内部错误，请联系管理员排查（请提供 request_id，服务日志已记录堆栈）",
             500,
+            details={"request_id": request_id},
         )
 
     # WebUI 静态托管（SGME-WebUI设计-v0.1 §1）：ui/dist 存在即挂载

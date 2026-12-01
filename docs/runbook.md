@@ -99,6 +99,11 @@ docker compose up -d
 curl -s "$SGME_HTTP_URL/v1/health" | head -c 400
 ```
 
+> **网络边界（T-465，2026-12-02）**：`SGME_HOST` 为非回环地址（如 `0.0.0.0`）且未配置
+> `SGME_TLS_CERT`/`SGME_TLS_KEY` 时，`python -m sgme` 会**拒绝启动**（stderr 给两条出路，退出码 2）；
+> 确由反代/容器网络终止 TLS 时设 `SGME_ALLOW_PLAINTEXT=1` 显式放行（启动打强告警）。
+> 回环绑定（`127.0.0.1`/`::1`/`localhost`）不受影响。
+
 ### 3.2 `GET /v1/health` 字段（2.0）
 
 | 字段 | 含义 | 判读 |
@@ -171,7 +176,9 @@ curl -s "$SGME_HTTP_URL/v1/health" | head -c 400
 | 变量 | 用途 |
 |---|---|
 | `SGME_HOME` | 数据根（容器 `/data`） |
-| `SGME_HOST` / `SGME_PORT` | 监听地址/端口（容器内必须 0.0.0.0） |
+| `SGME_HOST` / `SGME_PORT` | 监听地址/端口（容器内必须 0.0.0.0；非回环地址要求 TLS，见下） |
+| `SGME_TLS_CERT` / `SGME_TLS_KEY` | HTTPS 证书/私钥路径（成对设置即启用 TLS；只给一个或文件不存在 → 拒绝启动） |
+| `SGME_ALLOW_PLAINTEXT` | 非回环 bind 且无 TLS 时的显式放行（`1`）；仅限反代/容器网络已终止 TLS。未设置 → 拒绝启动（退出码 2） |
 | `SGME_ADMIN_KEY` / `SGME_AGENT_KEY` | 管理/Agent 主 Key（**不落盘**） |
 | `SGME_BEARER_TOKEN` | 传输层 Bearer（不设则旁路） |
 | `SGME_MCP_PORT` / `SGME_MCP_DISABLED` | MCP 端口/关闭 |
@@ -179,6 +186,10 @@ curl -s "$SGME_HTTP_URL/v1/health" | head -c 400
 | `<PROVIDER>_API_KEY` | LLM/向量 Key（示例 `AGNESAI_API_KEY` / `SILICONFLOW_API_KEY`），按 `providers.yaml` 的 `api_key_env` 引用 |
 
 **默认开发 Key 仅限本机回环**（127.0.0.1 / ::1 / localhost），远程一律 403；生产必须换自定义 Key 或签发 `agt_*`。
+
+**非回环绑定必须 TLS**（T-465）：`SGME_HOST` 非回环且无证书、也未设 `SGME_ALLOW_PLAINTEXT=1` → 启动拒绝（明文对外会泄露 X-API-Key 与记忆数据）；`SGME_ALLOW_PLAINTEXT=1` 放行时启动打强告警。
+
+> 启用 TLS 后，客户端/适配器须改用 `https://` 访问（`~/.sgme/install.json` 只记录 host/port、不带协议；适配器侧 scheme 自动发现为后续项）。
 
 ### 4.4 缺 Key 的降级语义
 
@@ -541,7 +552,7 @@ curl -s "$SGME_HTTP_URL/v1/health"
 - 默认封禁关闭（`auth_fail_threshold=0`，观察期只计数不封）；转正前必须实测来源区分度（容器桥接可能源坍缩）。
 - 重启 = 解封：SecurityState 是进程内存态。
 - 探针噪音：9910 health 走绕过；9913 无 key 403 计入失败但回环只计数不封禁。
-- 默认 dev key 与 `/v1/admin/keys` 均仅限本机回环；CORS 仅放行回环 + `server.cors_origins` 白名单。
+- 默认 dev key 与 `/v1/admin/keys` 均仅限本机回环；`/v1/admin/keys` 还要求**同源页面**（Origin 与 Host 精确一致，跨源含 localhost 其它端口一律 403）；CORS 仅放行 `server.cors_origins` 显式登记的精确来源（T-465 起不再默认放行 localhost 任意端口）。
 
 ---
 
@@ -948,9 +959,9 @@ A: 恢复前系统会自动再备份当前状态（`pre_restore_` 前缀快照�
 
 恢复的 `raw/` 语义按快照级别区分（2026-09-24 F-7）：**增量快照 → 合并复制**（只回铺快照内文件，不删快照外文件）；**full / monthly → 覆盖**（可精确回滚）。响应中 `raw_restore.mode` 标出本次模式（merge / overwrite / skipped）。
 
-### Q: 浏览器跨源调用报 CORS 错误（局域网 HTML 工具连不上）
+### Q: 浏览器跨源调用报 CORS 错误（局域网/本机 HTML 工具连不上）
 
-A: CORS 默认只放行本机回环来源（`localhost` / `127.0.0.1` / `[::1]` 任意端口）。其它设备上的页面（如局域网 HTML 工具）需在 `config/sgme.yaml` 显式登记来源：
+A: CORS 默认**不放行任何跨源来源**（T-465，2026-12-02 起；此前默认放行 `localhost` / `127.0.0.1` / `[::1]` 任意端口）。跨源页面（含本机其它端口上的 HTML 工具、局域网 HTML 工具）需在 `config/sgme.yaml` 显式登记精确来源：
 
 ```yaml
 server:
@@ -958,7 +969,9 @@ server:
     - http://10.0.0.5:8080   # 你的工具页面来源（协议+主机+端口，不带路径）
 ```
 
-（2026-09-24 F-1 安全收敛：原 `allow_origins=["*"]` 配合无鉴权的 `/v1/admin/keys` 使任意网页可跨源读取密钥，已改为「本机回环默认放行 + 白名单显式登记」。）
+登记后该来源可跨源调用业务端点，但**仍读不到 `/v1/admin/keys`**（该端点只接受同源页面，CORS 放行 ≠ 密钥授权）。
+
+（安全沿革：2026-09-24 F-1 把 `allow_origins=["*"]` 收敛为「回环正则 + 白名单」；T-465 进一步移除回环任意端口正则，并在端点自身加同源校验——端口不是信任边界。）
 
 ## A.8.1 MCP 接口（v1.0.0b1）
 
