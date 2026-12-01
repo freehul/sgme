@@ -19,6 +19,10 @@ L2 提炼会把「可复用经验」打成 ``route=skill_candidate``。``profile
 达不到的手动转入时状态为 ``pending``；存量脚本默认**不自动转入**低置信项，
 留在待消费列表等人工/LLM 二审——**3296 条绝不一次性全自动变成正式技能**。
 
+certainty 读侧统一经 ``enum_alias.certainty_effective()`` 归一后再比较
+（2.0 存量 ``tentative`` / ``discussing`` / ``probable`` → 2.1 ``inferred``）；
+写侧与列表展示不变，库里仍存原值。
+
 分层（v0.7 §7）：本模块不认识协议——不 import fastapi/mcp；SQL 只在 data 层。
 
 2.1（WP3，2026-11-25）：
@@ -41,6 +45,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sgme.data import memory_dao, skill_candidates_dao
+from sgme.data.enum_alias import certainty_effective
 from sgme.operations.errors import (
     ERR_INTERNAL,
     ERR_INVALID_ARGS,
@@ -119,15 +124,20 @@ def score_candidate(memory: dict[str, Any]) -> dict[str, Any]:
     """
     m = _now_memory(memory)
     content = m["content"]
+    # 读侧唯一口径：raw → 2.1 有序三值（tentative/discussing/probable → inferred）。
+    # 写侧与 _memory_item 投影不动，库里仍存原值。
+    certainty = certainty_effective(m["certainty"])
     score = 0.0
     reasons: list[str] = []
 
-    if m["certainty"] == "confirmed":
+    if certainty == "confirmed":
         score += 0.25
         reasons.append("certainty=confirmed")
-    elif m["certainty"] == "probable":
+    elif certainty == "inferred":
+        # 2.0 的 probable 同归 inferred；tentative/discussing 也一并拿到这一档，
+        # 只影响排序分，不放宽下面的 confirmed 硬门槛。
         score += 0.10
-        reasons.append("certainty=probable")
+        reasons.append("certainty=inferred")
 
     if m["type"] == "经验":
         score += 0.15
@@ -167,7 +177,7 @@ def score_candidate(memory: dict[str, Any]) -> dict[str, Any]:
     confidence = round(max(0.0, min(1.0, score)), 2)
     high = (
         confidence >= CONFIDENCE_THRESHOLD
-        and m["certainty"] == "confirmed"
+        and certainty == "confirmed"
         and m["type"] == "经验"
         and has_action
         and 16 <= length <= 400
@@ -288,6 +298,8 @@ def _memory_item(memory: dict[str, Any], scored: dict[str, Any]) -> dict[str, An
         "content": memory.get("content"),
         "memory_type": memory.get("memory_type"),
         "type": memory.get("type"),
+        # 展示透传：保留 raw certainty（UI 按 2.0 三值做徽标映射）；
+        # 读侧比较口径统一在 score_candidate 经 certainty_effective 归一。
         "certainty": memory.get("certainty"),
         "priority": memory.get("priority"),
         "dimensions": list(memory.get("dimensions") or []),
