@@ -71,6 +71,16 @@ operations/__init__.py 约定**不写** http_payload / mcp_payload，两端直�
   归一化正文首句/前 40 字）跨段去重，I2 先扣预算故优先级高，撞键的 I3 条目
   剔除并记 ``stats.i3_deduped``；I1 短句摘要不参与。
 
+D-79 接线（2026-11-05，审计 P1）：i1i2i3 路径与旧路径对齐附加块——
+- **core 记忆卡每次必注、排最前**（复用 ``profile.core_cards.build_core_block``，
+  与旧 mode 分支同一构建/记账口径；空卡不渲染）；core 永不裁，预算上先于 I1 扣除；
+- **D-70 记忆回指**（``_attach_last_mentions``）与 **D-48 性格参考**
+  （``_attach_persona_block``）与旧路径同款接线（回指默认 off）；
+- **D-49 预算收口**（``_finalize_i1i2i3_budget``）：persona 超限先整块丢弃，
+  core/I1 永不裁，``budget_*`` 字段与旧路径同名同义。**不直接复用**
+  ``profile.inject.apply_inject_budget``——它会把带 kind 的 i1/i2/i3 块当
+  section 裁（I1 被裁即违反 G-P4），差异见该 helper docstring。
+
 **D-31 签名兼容期**：``mode`` 模板路径与 ``custom_filter`` 旧路径本轮**原样保留
 （已标 deprecated）**——mode 移除是契约面破坏性变更，待 2.1 收尾再删；
 旧路径行为与接线前逐字段一致。
@@ -237,6 +247,68 @@ def _dedupe_i3_against_i2(
     return pool, deduped
 
 
+def _finalize_i1i2i3_budget(
+    response: dict[str, Any],
+    max_tokens: int | None,
+    *,
+    dropped_items: int,
+) -> dict[str, Any]:
+    """i1i2i3 预算收口（D-49 同口径；core / I1 永不裁）。
+
+    为什么**不直接调用** ``profile.inject.apply_inject_budget``：
+    - 该函数把「不带 kind 的模板 section 块」视为可裁块，从最后一个块往前逐条
+      丢 item；i1/i2/i3 虽带 kind，但不在其 ``NON_SECTION_KINDS`` 白名单
+      （core_cards/persona/anchor/last_mentions/coldstart_repair），会被当成
+      section 块——I1 一旦被裁即违反 G-P4「I1 先扣预算、不可截尾」；
+    - i1i2i3 的 I2/I3 已在 ``_budget_fill`` 装填时按剩余预算截尾，此处无需
+      再裁 section，只需处理 persona 追加造成的超限并补齐同名字段。
+
+    收口规则与旧路径一致：persona 块超限先**整块丢弃**；core 与 I1 不裁；
+    ``budget_max_tokens`` / ``budget_tokens_before`` / ``budget_trimmed`` /
+    ``persona_dropped`` / ``dropped_items`` / ``budget_unmet`` 与旧路径同名同义。
+    """
+    if max_tokens is None:
+        return response
+    budget = max(0, int(max_tokens))
+    stats = response.setdefault("stats", {})
+    tokens_before = int(stats.get("tokens_est") or 0)
+    stats["budget_max_tokens"] = budget
+    stats["budget_tokens_before"] = tokens_before
+
+    persona_dropped = False
+    if tokens_before > budget and stats.get("persona_present"):
+        blocks = response.setdefault("blocks", [])
+        for idx, block in enumerate(blocks):
+            if block.get("kind") == "persona":
+                blocks.pop(idx)
+                break
+        stats["persona_present"] = False
+        stats["tokens_est"] = max(
+            0, tokens_before - int(stats.get("persona_tokens") or 0)
+        )
+        persona_dropped = True
+
+    stats["budget_trimmed"] = bool(persona_dropped or dropped_items)
+    stats["persona_dropped"] = persona_dropped
+    stats["dropped_items"] = dropped_items
+    stats["budget_unmet"] = int(stats.get("tokens_est") or 0) > budget
+    # D-47 同款纪律：裁剪不许静默省略——note 写明裁了什么、去哪里取全文
+    if stats["budget_trimmed"] or stats["budget_unmet"]:
+        parts = [
+            f"注入预算裁剪：max_tokens={budget}，",
+            f"tokens {tokens_before}→{stats['tokens_est']}，",
+            f"丢弃 I2/I3 候选 {dropped_items} 条",
+        ]
+        if persona_dropped:
+            parts.append("，persona 块已整块丢弃")
+        if stats["budget_unmet"]:
+            parts.append("；core/I1 固定段超出预算未裁（budget_unmet）")
+        parts.append("；被裁内容可按需经 /v1/search 检索全文")
+        current = str(stats.get("note") or "").strip()
+        stats["note"] = (current + "\n" + "".join(parts)).strip()
+    return response
+
+
 def _inject_i1i2i3(
     mem_conn: sqlite3.Connection,
     cfg: dict[str, Any],
@@ -290,7 +362,15 @@ def _inject_i1i2i3(
             logger.warning("I1 生成失败（该段空）: %s", e)
             i1 = {"blocks": [], "cache_key": None, "tokens_est": 0}
         i1_tokens = int(i1.get("tokens_est") or 0)
+
+        # D-79（2026-11-05）：core 记忆卡**每次必注、排最前**（稳定前缀利于缓存）。
+        # 复用旧 mode 路径同一构建函数与记账口径（空卡不渲染、不占位）；core
+        # 永不裁，故预算上先于 I1 扣除（与旧路径 core > 模板 section 同优先级）。
+        core_block = core_cards_mod.build_core_block(mem_conn)
+        core_tokens = int(core_block["tokens"]) if core_block else 0
         blocks: list[dict[str, Any]] = []
+        if core_block:
+            blocks.append(core_block["block"])
         for b in i1.get("blocks") or []:
             blocks.append({
                 "title": b.get("title") or "常驻身份（I1）",
@@ -300,8 +380,12 @@ def _inject_i1i2i3(
             })
 
         total_budget = None if max_tokens is None else max(0, int(max_tokens))
+        # D-49 / D-79：core（永不裁）先扣，I1（G-P4 不可截尾）其次，I2/I3 用剩余
+        budget_after_core = (
+            None if total_budget is None else max(0, total_budget - core_tokens)
+        )
         budget_left = (
-            None if total_budget is None else max(0, total_budget - i1_tokens)
+            None if budget_after_core is None else max(0, budget_after_core - i1_tokens)
         )
 
         # ---------- I2 信号（focus/status 双窗口；剩余预算装，装不下截尾） ----------
@@ -361,15 +445,17 @@ def _inject_i1i2i3(
         except Exception:  # noqa: BLE001——统计旁路失败静默（A2 政策口径）
             pass
 
-        tokens_total = i1_tokens + i2_tokens + i3_tokens
+        tokens_total = core_tokens + i1_tokens + i2_tokens + i3_tokens
         stats: dict[str, Any] = {
             "profile": I1I2I3_PROFILE,
             "mode": None,
             "queries": 2 + (1 if custom_filter else 0),
+            # D-79：core tokens 计入总估算（与旧路径同口径）
             "tokens_est": tokens_total,
             "i1_tokens": i1_tokens,
             "i1_budget_tokens": i1_budget,
             "i1_over_budget": bool(i1_budget and i1_tokens > i1_budget),
+            # 扣除 core（若有）与 I1 后可供 I2/I3 使用的预算
             "budget_left_after_i1": budget_left,
             "i2_count": len(i2_items),
             "i3_count": len(i3_items),
@@ -379,16 +465,27 @@ def _inject_i1i2i3(
             "i1_cache_key": i1.get("cache_key"),
             "dedupe_dropped": 0,
         }
+        if core_block:
+            # 与旧路径同款记账：core_present/core_tokens 是预算重算与消费方判断口径
+            stats["core_present"] = True
+            stats["core_tokens"] = core_tokens
+        dropped_total = 0
         if total_budget is not None:
+            stats["budget_left_after_core"] = budget_after_core
             dropped_total = (len(i2_candidates) - len(i2_items)) + (
                 len(i3_pool) - len(i3_items)
             )
-            stats["budget_max_tokens"] = total_budget
-            stats["budget_trimmed"] = bool(dropped_total)
-            stats["dropped_items"] = dropped_total
-            stats["budget_unmet"] = tokens_total > total_budget
         response: dict[str, Any] = {"blocks": blocks, "stats": stats}
         response = _attach_key_missing_note(_attach_empty_note(response), cfg)
+        # D-70 记忆回指块（与旧路径同款；开关 inject.last_mentions.enabled，默认 off）
+        response = _attach_last_mentions(response, mem_conn, cfg)
+        # D-48 性格参考块（四条件闸门；预算超限时最先整块丢弃）
+        response = _attach_persona_block(response, mem_conn, cfg)
+        # D-49 预算收口：persona 先整块丢、core/I1 永不裁——不与 apply_inject_budget
+        # 合用（后者会把 i1/i2/i3 当 section 块裁，见 _finalize_i1i2i3_budget）
+        response = _finalize_i1i2i3_budget(
+            response, total_budget, dropped_items=dropped_total,
+        )
         return OperationResult.succeed(response)
     except Exception as e:
         return OperationResult.fail(ERR_INTERNAL, f"注入失败: {e}")
@@ -722,8 +819,9 @@ def inject(
             避免同一信号重复占预算（仅旧路径消费）。
         max_tokens: 注入总预算（token 口径见 profile.inject.estimate_tokens）。
             旧路径：超限按 core > 模板 section > persona_block 裁剪（D-49）。
-            ``profile="i1i2i3"``：总预算按 I1 → I2 → I3 顺序扣除，I1 不可截尾
-            （G-P4）。None（缺省）→ 不限总预算。
+            ``profile="i1i2i3"``：总预算按 core → I1 → I2 → I3 顺序扣除，
+            core 与 I1 不可截尾（D-79 / G-P4），persona 块超限先整块丢。
+            None（缺省）→ 不限总预算。
         profile: 2.1 注入路径选择（D-31）。``"i1i2i3"`` → 三段拼装（I1 常驻 /
             I2 信号 / I3 按需）；None → 旧路径（行为完全不变）；未知值 →
             ERR_INVALID_ARGS。
@@ -733,11 +831,13 @@ def inject(
     Returns:
         OperationResult(ok=True)，``data`` 为注入响应（HTTP/MCP 共用形态）：
         - blocks: 注入块列表。旧路径：core 记忆卡块排最前 + 各 section 块；
-          ``profile="i1i2i3"``：I1 → I2 → I3 三段块（各带 ``kind`` 标记）
+          ``profile="i1i2i3"``：core 记忆卡（若有）→ I1 → I2 → I3 三段块
+          （各带 ``kind`` 标记），末尾可带 persona / last_mentions 附加块
         - stats: 旧路径 {mode, queries, tokens_est, core_present, dedupe_dropped, ...}；
           ``profile="i1i2i3"``：{profile, mode=None, queries, tokens_est,
-          i1_tokens, i1_budget_tokens, i1_over_budget, budget_left_after_i1,
-          i2_count, i3_count, role_missing, i1_cache_key, dedupe_dropped, ...}
+          core_present, core_tokens, i1_tokens, i1_budget_tokens, i1_over_budget,
+          budget_left_after_i1, i2_count, i3_count, role_missing, i1_cache_key,
+          dedupe_dropped, ...}（预算给定时另含 budget_* 字段，口径同旧路径）
         - （Tier0 摘要字段已于 D-79 砍除，2026-11-05）
 
         失败态（错误码与文案照 v0.6 路由）：

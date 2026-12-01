@@ -618,7 +618,7 @@ def _patch_lenient_notifications() -> None:
 ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "agent_onboarding", "description": "连接即发现：SGME 版本/能力清单/快速上手指引（本工具）"},
     {"name": "append", "description": "L0 捕获：写入原始会话（幂等），content 需 # {ISO时间戳} {role} 格式；可选 agent_id 标注来源（溯源）"},
-    {"name": "inject", "description": "记忆注入：按模式模板查询记忆池，返回注入块（画像视图）"},
+    {"name": "inject", "description": "记忆注入：按模式模板（mode）或 2.1 分层 profile=i1i2i3（I1 常驻/I2 信号/I3 按需）查询记忆池，返回注入块（画像视图）"},
     {"name": "search", "description": "混合检索：BM25 + 向量 + RRF，带溯源（记忆池）"},
     {"name": "answer", "description": "聚合答案（T-149）：跨会话计数/列举/时序推理——检索候选+facts 证据+LLM 生成，比 search 多一步答案合成"},
     {"name": "wiki_search", "description": "检索 wiki 知识库（wiki_pages 知识文档，FTS5 BM25 + 兜底）"},
@@ -900,6 +900,10 @@ def build_mcp_server():
     @tool
     def inject(
         mode: str = "daily",
+        # 2.1 注入分层（D-31）：可选 profile——"i1i2i3" 走 I1 常驻 / I2 信号 /
+        # I3 按需三段拼装；None（缺省）= 旧 mode 路径，行为完全不变。
+        # 值域校验在 operations 层（未知值 → 扁平 error，与 HTTP 400 同源）。
+        profile: str | None = None,
         # D-49（2026-11-05）：注入预算（token 估算）。缺省 None = 不裁剪——
         # 与 HTTP /v1/inject 同语义（此前声明 800 却从未传下去，属「收而不用」缺陷）。
         # 显式传入且超限时按 core > 模板 section > persona_block 裁剪。
@@ -908,7 +912,11 @@ def build_mcp_server():
         already_repaired: bool = False,
         ctx: Context | None = None,
     ) -> str:
-        """记忆注入：按模式模板查询记忆池，返回注入块（画像视图）。
+        """记忆注入：按模式模板或 I1/I2/I3 分层查询记忆池，返回注入块（画像视图）。
+
+        2.1 注入分层（D-31）：profile="i1i2i3" 走三段拼装（I1 常驻 / I2 信号 /
+        I3 按需，core 与 I1 先扣预算、不可截尾）；缺省 None → 旧 mode 模板路径，
+        行为完全不变。未知 profile → {"error": "未知的注入 profile: ..."}（与 HTTP 同源）。
 
         D-49 注入预算：max_tokens 显式传入且 stats.tokens_est 超限时，按
         core > 模板 section > persona_block 裁剪（core 永不裁、persona 先丢、
@@ -931,6 +939,8 @@ def build_mcp_server():
         data = _op_json(
             inject_operation, mem_conn, cfg,
             mode=mode,
+            # 2.1 注入分层（D-31）：None=旧行为；值域校验在 operations 层
+            profile=profile,
             caller=_usage_caller(ctx),
             history=history,
             already_repaired=already_repaired,
