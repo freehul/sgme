@@ -87,6 +87,8 @@ def skills_cfg(tmp_path):
             "source_dirs": [str(_make_skill_dir(tmp_path))],
             "budget": 40,
             "vector_cache_policy": "lazy",
+            # T-462：服务端强制物化白名单（缺省 deny）——测试显式授权 tmp 根
+            "materialize_roots": [str(tmp_path)],
         }
     }
 
@@ -1056,7 +1058,8 @@ class TestMaterializePackageEquivalence:
 
         sample = REPO_SKILLS_DIR / "adapter-dsh"
         assert sample.is_dir(), "真实样本缺失：仓库内 skills/adapter-dsh"
-        cfg = {"skills": {"enabled": True, "source_dirs": [str(REPO_SKILLS_DIR)], "budget": 40}}
+        cfg = {"skills": {"enabled": True, "source_dirs": [str(REPO_SKILLS_DIR)],
+                          "budget": 40, "materialize_roots": [str(tmp_path)]}}
 
         dest = tmp_path / "ws_eq"
         mat = materialize(cfg, wiki_conn, name="adapter-dsh", dest_dir=str(dest))
@@ -1100,10 +1103,10 @@ class TestMaterializePackageEquivalence:
 
 
 class TestMaterializeAllowedRoots:
-    """catalog 审核整改（PR #143917）：materialize 增 allowed_roots 白名单（可选）。
+    """catalog 审核整改（PR #143917）：materialize 的 allowed_roots（调用方声明）。
 
-    Hermes 适配器已把 dest_dir 锁死到 plugin-data 根并携带白名单；服务端白名单是
-    兜底防线。不传白名单 = 兼容既有调用方（各适配器自有落盘根，行为不变）。
+    T-462 起调用方白名单只能**收窄**，服务端 ``skills.materialize_roots`` 是强制
+    白名单（缺省 deny）；本类验证「两者取交集」的调用方一侧。
     """
 
     def test_outside_allowed_root_rejected(self, skills_cfg, wiki_conn, tmp_path):
@@ -1151,7 +1154,56 @@ class TestMaterializeAllowedRoots:
                 dest_dir=str(link), allowed_roots=[str(root)],
             )
 
-    def test_no_whitelist_keeps_legacy_behavior(self, skills_cfg, wiki_conn, tmp_path):
-        """不传 allowed_roots → 兼容既有调用方（各适配器自有落盘根）。"""
+    def test_no_caller_whitelist_still_uses_server_root(self, skills_cfg, wiki_conn, tmp_path):
+        """不传 allowed_roots → 仅按服务端白名单判定（服务端已授权 tmp 根）。"""
         res = materialize(skills_cfg, wiki_conn, name="alpha", dest_dir=str(tmp_path / "legacy"))
         assert res.ok is True
+
+
+class TestMaterializeServerRoots:
+    """T-462：服务端 ``skills.materialize_roots`` 是强制白名单，缺省 deny。
+
+    对账证据：旧实现只在调用方传 allowed_roots 时才校验；恶意调用方省略该参数
+    或传 ``["/"]`` 即可任意写。本类钉死「服务端为准 + 调用方只能收窄」。
+    """
+
+    @staticmethod
+    def _cfg(skills_cfg, roots):
+        """在 skills_cfg 基础上覆盖 materialize_roots（避免污染共享 fixture）。"""
+        return {"skills": {**skills_cfg["skills"], "materialize_roots": list(roots)}}
+
+    def test_unconfigured_denies_by_default(self, skills_cfg, wiki_conn, tmp_path):
+        """服务端未配置 materialize_roots → 拒绝一切物化（即使调用方声明白名单）。"""
+        cfg = {"skills": {k: v for k, v in skills_cfg["skills"].items()
+                          if k != "materialize_roots"}}
+        dest = tmp_path / "deny_me"
+        with pytest.raises(InvalidArgs, match="materialize_roots"):
+            materialize(cfg, wiki_conn, name="alpha", dest_dir=str(dest),
+                        allowed_roots=["/"])
+        assert not dest.exists(), "缺省 deny 必须零落盘"
+
+    def test_caller_cannot_widen_server_root(self, skills_cfg, wiki_conn, tmp_path):
+        """调用方传 ["/"] 不能绕过服务端白名单。"""
+        server_root = tmp_path / "server_root"
+        cfg = self._cfg(skills_cfg, [str(server_root)])
+        outside = tmp_path / "outside"
+        with pytest.raises(InvalidArgs):
+            materialize(cfg, wiki_conn, name="alpha", dest_dir=str(outside),
+                        allowed_roots=["/"])
+        assert not outside.exists()
+
+    def test_caller_root_narrows_server_root(self, skills_cfg, wiki_conn, tmp_path):
+        """服务端根下、调用方窄根外 → 拒绝；两边都覆盖 → 通过（取交集）。"""
+        server_root = tmp_path / "server_root"
+        caller_root = server_root / "caller_root"
+        cfg = self._cfg(skills_cfg, [str(server_root)])
+        with pytest.raises(InvalidArgs):
+            materialize(cfg, wiki_conn, name="alpha",
+                        dest_dir=str(server_root / "wide"),
+                        allowed_roots=[str(caller_root)])
+
+        res = materialize(cfg, wiki_conn, name="alpha",
+                          dest_dir=str(server_root / "ws"),
+                          allowed_roots=[str(server_root)])
+        assert res.ok is True and res.data is not None
+        assert Path(res.data["path"]).parent.name == "alpha"

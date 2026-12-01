@@ -807,6 +807,34 @@ def _looks_like_windows_drive_path(s: str | None) -> bool:
     return bool(_WINDOWS_DRIVE_RE.match(s.strip()))
 
 
+def _materialize_roots_from_cfg(cfg: dict[str, Any] | None) -> list[str]:
+    """读取服务端物化白名单 ``skills.materialize_roots``（T-462）。
+
+    - 缺省 / 空列表 = **deny**：未配置时拒绝一切物化落盘（服务端强制白名单）；
+    - 配置非法（非列表 / 含非字符串 / 空串）→ InvalidArgs，不做静默降级。
+
+    与调用方 ``allowed_roots`` 的关系：服务端白名单是**必要条件**，调用方声明的
+    白名单只能进一步收窄（取交集）——调用方省略或传 ``["/"]`` 都不能放宽。
+    """
+    section = (cfg or {}).get("skills")
+    if not isinstance(section, dict):
+        return []
+    roots = section.get("materialize_roots") or []
+    if not isinstance(roots, (list, tuple)) or not all(
+        isinstance(r, str) and r.strip() for r in roots
+    ):
+        raise InvalidArgs(
+            "skills.materialize_roots 配置非法：必须为绝对路径字符串列表 "
+            "（缺省空列表 = 拒绝一切物化）"
+        )
+    return [r.strip() for r in roots]
+
+
+def _path_within(path: Path, roots: list[Path]) -> bool:
+    """``path`` 是否等于 ``roots`` 之一或位于其下（均已 resolve，防 .. / 符号链接逃逸）。"""
+    return any(path == root or root in path.parents for root in roots)
+
+
 def materialize(
     cfg: dict[str, Any],
     wiki_conn: sqlite3.Connection | None,
@@ -818,6 +846,9 @@ def materialize(
 ) -> OperationResult:
     """L3 物化：SKILL.md 原字节写盘 dest_dir/<name>/SKILL.md（不走 LLM 转写）。
 
+    - **服务端强制白名单（T-462）**：``skills.materialize_roots`` 必须配置且
+      ``dest_dir`` 落在其一之内；**缺省空列表 = deny**。调用方 ``allowed_roots``
+      只能进一步收窄（两者取交集），省略或传 ``["/"]`` 都不能绕过服务端配置；
     - ``skills_conn`` 非 None 时**记录解析库优先**（技能身份/元数据与检索同源），
       未命中/传 None 回退扫盘；
     - **B0（2.1）字节来源顺序（库优先，不再依赖文件树）**：
@@ -837,7 +868,9 @@ def materialize(
     - dest_dir 必填且非空（InvalidArgs）。
 
     Raises:
-        InvalidArgs: dest_dir 缺失 / 跨机盘符路径 / 不在 allowed_roots 白名单。
+        InvalidArgs: dest_dir 缺失 / 跨机盘符路径 / 服务端未配置
+            ``skills.materialize_roots``（缺省 deny）/ 不在服务端白名单或调用方
+            ``allowed_roots`` 内。
         返回 ``ERR_SKILL_RAW_DRIFT`` 失败：raw 指纹与派生缓存不一致（拒绝服务）。
     """
     import hashlib
@@ -852,22 +885,37 @@ def materialize(
             "跨机取完整包请用 HTTP 包通道 GET /v1/skills/{name}/package（tar.gz + MANIFEST.sha256），"
             "或 skill_get 取技能正文，在本地自行写盘。"
         )
+    # T-462：服务端强制白名单（缺省 deny）。先于任何路径解析/落盘动作，
+    # 防「调用方省略 allowed_roots 或传 ['/']」绕过。
+    server_roots = _materialize_roots_from_cfg(cfg)
+    if not server_roots:
+        raise InvalidArgs(
+            "服务端未配置 skills.materialize_roots，已拒绝物化落盘（缺省 deny）。"
+            "请在服务端配置允许落盘的根目录（绝对路径）后重试；跨机取技能请用 "
+            "GET /v1/skills/{name}/package 下载完整包，或 skill_get 取正文自行写盘。"
+        )
+    resolved_dest = Path(dest_dir.strip()).resolve()
+    server_resolved = [Path(r).expanduser().resolve() for r in server_roots]
+    if not _path_within(resolved_dest, server_resolved):
+        raise InvalidArgs(
+            "dest_dir 不在服务端允许落盘的根目录内（skills.materialize_roots；"
+            "resolve 后判前缀，防 .. 与符号链接逃逸）"
+        )
+
     if allowed_roots is not None:
-        # 白名单防线（catalog 审核整改 2026-10，PR #143917）：调用方声明允许落盘的
-        # 根集合时，dest_dir 必须落在其一之内（resolve 归一后再判前缀，防 .. 与
-        # 符号链接逃逸）。不传 = 兼容既有调用方（各适配器自有落盘根）。
+        # 调用方白名单（catalog 审核整改 2026-10，PR #143917）：只能**收窄**服务端
+        # 白名单（T-462）；服务端 materialize_roots 才是强制防线。
         if not isinstance(allowed_roots, (list, tuple)) or not allowed_roots:
-            raise InvalidArgs("allowed_roots 必须是非空路径列表（或省略以关闭白名单校验）")
-        resolved_dest = Path(dest_dir.strip()).resolve()
+            raise InvalidArgs("allowed_roots 必须是非空路径列表（或省略以仅用服务端白名单）")
         allowed_resolved = [Path(str(r)).resolve() for r in allowed_roots]
-        if not any(
-            resolved_dest == root or root in resolved_dest.parents
-            for root in allowed_resolved
-        ):
+        caller_resolved: list[Path] | None = allowed_resolved
+        if not _path_within(resolved_dest, allowed_resolved):
             raise InvalidArgs(
-                "dest_dir 不在允许落盘的白名单内（allowed_roots 由调用方声明；"
-                "Hermes 适配器固定为 $HERMES_HOME/plugin-data/sgme/skills/）"
+                "dest_dir 不在调用方声明的 allowed_roots 白名单内；"
+                "（服务端已另有 skills.materialize_roots 强制白名单）"
             )
+    else:
+        caller_resolved = None
     try:
         rec = _resolve_record(cfg, wiki_conn, name, skills_conn)
     except SkillRawDriftError as err:  # B0：指纹不一致 → 拒绝服务
@@ -879,6 +927,12 @@ def materialize(
 
     sha256 = hashlib.sha256(data_bytes).hexdigest()
     target_dir = Path(dest_dir.strip()) / rec.name
+    # T-462 纵深防御：dest_dir 与技能名拼接后再次判前缀（防技能名/符号链接逃逸）。
+    target_resolved = target_dir.resolve()
+    if not _path_within(target_resolved, server_resolved) or (
+        caller_resolved is not None and not _path_within(target_resolved, caller_resolved)
+    ):
+        raise InvalidArgs("dest_dir 与技能名拼接后逃逸出白名单，已拒绝落盘")
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / "SKILL.md"
     target.write_bytes(data_bytes)

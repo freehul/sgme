@@ -112,6 +112,8 @@ def run_all(
 
             logger.info("执行迁移 %s ...", mig.name)
             results[mig.name] = mig.up(conns)
+            # T-462：只有 up() 正常返回（0001 内部逐表对账通过）才登记 applied；
+            # 对账失败会抛 MigrationAbort，异常向上传播、这里不会执行到。
             for target in mig.targets:
                 _registry.mark_applied(conns[target], mig.version, mig.name)
             applied.append(mig.name)

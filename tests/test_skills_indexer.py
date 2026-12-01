@@ -36,12 +36,24 @@ class TestSkillsConfig:
         {"skills": {"budget": -1}},
         {"skills": {"budget": True}},
         {"skills": {"vector_cache_policy": "nope"}},
+        # T-462：物化白名单必须为字符串列表（字符串不当单元素列表用）
+        {"skills": {"materialize_roots": "/srv/skills"}},
+        {"skills": {"materialize_roots": ["/srv/skills", 3]}},
+        {"skills": {"materialize_roots": [""]}},
     ])
     def test_invalid(self, bad):
         from sgme.skills.config import parse_skills_config
 
         with pytest.raises(ValueError):
             parse_skills_config(bad)
+
+    def test_materialize_roots_default_deny_and_parse(self):
+        """T-462：缺省空列表 = 拒绝一切物化；配置值去空白后透传。"""
+        from sgme.skills.config import parse_skills_config
+
+        assert parse_skills_config({}).materialize_roots == []
+        c = parse_skills_config({"skills": {"materialize_roots": [" /srv/a ", "/srv/b"]}})
+        assert c.materialize_roots == ["/srv/a", "/srv/b"]
 
 
 # ---------- indexer ----------

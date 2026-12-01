@@ -8,9 +8,14 @@ rename 脚本清理；回滚脚本负责重建）。
 目标库同步触发器且 `content_rowid='rowid'` 会漂移——本批已无 FTS 重建需求。
 
 可重入性：所有写入均为 `INSERT OR IGNORE`，重复执行不产生重复行；
-返回值给出每张表的「源行数 / 目标行数 / 本次新增」三元数据，供调用方核对搬运完整性。
+返回值给出每张表的「源行数 / 目标行数 / 本次新增」三元数据。
 
-⚠️ 本模块**不建任何新表、不补任何列**——目标库表结构由 `sgme/storage/db.py` 的
+**逐表对账（T-462）**：`INSERT OR IGNORE` 会静默吞掉约束冲突（PK/UNIQUE/NOT NULL），
+只信 `inserted` 会把「违规行丢失」当成成功。每张表搬完后按**全列值**复核源行是否
+都在目标库中：缺任一行 → 回滚本表本次插入并抛 `MigrationAbort`，调用方不得登记
+applied（可重跑）。重复执行时源行已全部在目标库中，`missing=0`，仍满足对账。
+
+⚠️ 本模块**不建任何新表、不补任何列**——目标库表结构由 `sgme/data/db.py` 的
 `SESSION_DDL` / `MEMORY_DDL` 在 `connect_*` 时保证就绪（§2.1.1 职责边界）。
 """
 
@@ -18,6 +23,8 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+
+from migrations._errors import MigrationAbort
 
 logger = logging.getLogger("sgme.migrations.move_data")
 
@@ -52,13 +59,19 @@ def _move_table(
         columns: 完整列名列表（**不使用 `SELECT *`**，避免列顺序漂移）。
 
     Returns:
-        `{"table", "src_rows", "before", "after", "inserted", "skipped"}`。
+        `{"table", "src_rows", "before", "after", "inserted", "skipped",
+        "missing", "reconciled"}`。
         源表不存在时返回 `skipped=True`，其余计数为 0。
+
+    Raises:
+        MigrationAbort: 对账失败（源行未全部落到目标库）——本表本次插入已回滚，
+            调用方不得登记 applied。
     """
     if not _table_exists(src, table):
         logger.info("源库无 %s 表，跳过搬运", table)
         return {"table": table, "src_rows": 0, "before": _count(dst, table),
-                "after": _count(dst, table), "inserted": 0, "skipped": True}
+                "after": _count(dst, table), "inserted": 0, "skipped": True,
+                "missing": 0, "reconciled": True}
 
     col_list = ", ".join(columns)
     placeholders = ", ".join("?" for _ in columns)
@@ -68,8 +81,22 @@ def _move_table(
         f"INSERT OR IGNORE INTO {table} ({col_list}) VALUES ({placeholders})",
         [tuple(r) for r in rows],
     )
-    dst.commit()
     after = _count(dst, table)
+    # T-462：逐表对账——按全列值复核每一条源行都在目标库中。`INSERT OR IGNORE`
+    # 对 PK/UNIQUE/NOT NULL 冲突一律静默跳过，只信 inserted 会漏报「违规行丢失」。
+    dst_rows = {tuple(r) for r in dst.execute(
+        f"SELECT {col_list} FROM {table}"
+    ).fetchall()}
+    missing = [tuple(r) for r in rows if tuple(r) not in dst_rows]
+    if missing:
+        dst.rollback()
+        sample = missing[0][0] if missing and missing[0] else None
+        raise MigrationAbort(
+            f"搬运 {table} 对账失败：源 {len(rows)} 行，本次新增 {after - before} 行，"
+            f"缺失 {len(missing)} 行（示例首列值 {sample!r}）——"
+            "INSERT OR IGNORE 吞掉了约束冲突；已回滚本表本次插入，迁移不登记 applied"
+        )
+    dst.commit()
     result = {
         "table": table,
         "src_rows": len(rows),
@@ -77,9 +104,11 @@ def _move_table(
         "after": after,
         "inserted": after - before,
         "skipped": False,
+        "missing": 0,
+        "reconciled": True,
     }
     logger.info(
-        "搬运 %s：源 %d 行，目标 %d → %d（新增 %d）",
+        "搬运 %s：源 %d 行，目标 %d → %d（新增 %d，对账通过）",
         table, len(rows), before, after, after - before,
     )
     return result
@@ -155,6 +184,16 @@ def move(conn_dict: dict) -> dict:
             "INSERT OR IGNORE INTO fts_meta (key, value) VALUES (?,?)",
             [tuple(r) for r in rows],
         )
+        # T-462：按 key 对账（value 允许保留目标库现值——「场景 marker 保留不覆盖」
+        # 是既定语义，但源 key 一条都不能丢）。
+        dst_keys = {r[0] for r in mem.execute("SELECT key FROM fts_meta").fetchall()}
+        missing_keys = [tuple(r)[0] for r in rows if tuple(r)[0] not in dst_keys]
+        if missing_keys:
+            mem.rollback()
+            raise MigrationAbort(
+                f"搬运 fts_meta 对账失败：源 {len(rows)} 行，缺失 key {missing_keys[:5]!r}"
+                "——已回滚本次合并，迁移不登记 applied"
+            )
         mem.commit()
         fts_meta_merged = _count(mem, "fts_meta") - before
 

@@ -70,8 +70,9 @@ def conn(tmp_path):
 
 
 @pytest.fixture()
-def cfg():
-    return {"skills": {"enabled": True, "source_dirs": [], "budget": 40}}
+def cfg(tmp_path):
+    return {"skills": {"enabled": True, "source_dirs": [], "budget": 40,
+                       "materialize_roots": [str(tmp_path)]}}
 
 
 def _expect_mode(target_mode: int) -> int:
@@ -159,7 +160,7 @@ class TestPackageFromDb:
         assert r1.data["manifest"] == r2.data["manifest"]
         assert [m["path"] for m in r1.data["members"]] == [m["path"] for m in r2.data["members"]]
 
-    def test_package_drift_rejected(self, conn, cfg):
+    def test_package_drift_rejected(self, conn, cfg, tmp_path):
         """手改 raw_md 不更新 raw_sha256 → 拒绝服务，不返回可疑正文。"""
         row = conn.execute("SELECT raw_md FROM skills WHERE name='alpha'").fetchone()
         tampered = bytes(row["raw_md"]).replace("正文".encode(), "被篡改正文".encode())
@@ -167,12 +168,7 @@ class TestPackageFromDb:
         conn.commit()
         res = package_skill(cfg, None, name="alpha", skills_conn=conn)
         assert not res.ok and res.error_code == ERR_SKILL_RAW_DRIFT
-        mat = materialize(cfg, None, name="alpha", dest_dir=str(conn_dir := tmp_drift(conn)), skills_conn=conn)
+        mat = materialize(cfg, None, name="alpha", dest_dir=str(tmp_path / "drift"),
+                          skills_conn=conn)
         assert not mat.ok and mat.error_code == ERR_SKILL_RAW_DRIFT
-
-
-def tmp_drift(conn: sqlite3.Connection):
-    """drift 用例的落盘目录（借 conn 的临时目录不可得，用系统临时目录兜底）。"""
-    import tempfile
-    d = tempfile.mkdtemp(prefix="sgme_drift_ws_")
-    return d
+        assert not (tmp_path / "drift" / "alpha" / "SKILL.md").exists()

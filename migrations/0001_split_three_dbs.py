@@ -40,14 +40,17 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from migrations._errors import MigrationAbort
+
 logger = logging.getLogger("sgme.migrations.0001")
 
 # 迁移前快照落点（相对 data_dir）
 PRE_SNAPSHOT_SUBDIR = "backups/pre_v07"
 
-
-class MigrationAbort(RuntimeError):
-    """迁移前置条件失败（备份失败等）——立即中止，不执行任何搬运。"""
+# T-462：`MigrationAbort` 已下沉到 migrations/_errors.py（_move_data 逐表对账共用）；
+# 此处保留同名 re-export，既有 `migrations.0001_split_three_dbs.MigrationAbort`
+# 引用方式不变。
+__all__ = ["MigrationAbort", "up", "PRE_SNAPSHOT_SUBDIR"]
 
 
 def _pre_backup(data_dir: Path, conn_dict: dict) -> dict:
@@ -122,7 +125,8 @@ def up(conn_dict: dict) -> dict:
         执行摘要 `{"pre_snapshot", "baseline_broken", "moved", "post_broken", "sgme_db"}`。
 
     Raises:
-        MigrationAbort: 迁移前备份失败。
+        MigrationAbort: 迁移前备份失败，或搬运逐表对账失败（T-462：源行未全部
+            落到目标库）——中止且不登记 applied，可修复后重跑。
     """
     from sgme.backup import manager as backup_mod
     from migrations import _move_data

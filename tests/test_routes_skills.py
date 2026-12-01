@@ -326,6 +326,8 @@ def read_app(tmp_path, monkeypatch, raw_dir):
         "enabled": True,
         "source_dirs": [str(_make_skill_tree(tmp_path))],
         "budget": 40,
+        # T-462：服务端强制物化白名单（缺省 deny）
+        "materialize_roots": [str(tmp_path)],
     }
     mem_conn, session_conn, wiki_conn = db_mod.init_databases(tmp_path / "data")
     memory_dao.import_registry(mem_conn, cfg["dimensions"], cfg["aliases"])
@@ -482,6 +484,34 @@ class TestSkillsReadEndpoints:
         err = resp.json()["error"]
         assert err["code"] == "ERR_INVALID_ARGS"
         assert "服务端" in err["message"] and "skill_get" in err["message"]
+
+    def test_materialize_caller_roots_cannot_bypass_server_config(self, read_app, read_client, tmp_path):
+        """T-462：调用方 allowed_roots=["/"] 不能绕过服务端 materialize_roots。"""
+        app, _ = read_app
+        app.state.cfg["skills"]["materialize_roots"] = [str(tmp_path / "server_root")]
+        outside = tmp_path / "outside"
+        resp = read_client.post(
+            "/v1/skills/alpha/materialize",
+            json={"dest_dir": str(outside), "allowed_roots": ["/"]},
+            headers=AGENT_HEADERS,
+        )
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"]["code"] == "ERR_INVALID_ARGS"
+        assert not outside.exists()
+
+    def test_materialize_denied_when_server_roots_unset(self, read_app, read_client, tmp_path):
+        """T-462：服务端未配置 materialize_roots → 缺省 deny（400，零落盘）。"""
+        app, _ = read_app
+        app.state.cfg["skills"].pop("materialize_roots", None)
+        dest = tmp_path / "agent_ws_denied"
+        resp = read_client.post(
+            "/v1/skills/alpha/materialize",
+            json={"dest_dir": str(dest), "allowed_roots": [str(tmp_path)]},
+            headers=AGENT_HEADERS,
+        )
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"]["code"] == "ERR_INVALID_ARGS"
+        assert not dest.exists()
 
     def test_search_via_unified_endpoint(self, read_client):
         """统一搜索 scopes=["skills"] 经 HTTP 端到端可用。"""
@@ -641,7 +671,8 @@ def pkg_client(tmp_path, monkeypatch, raw_dir):
     tree = _make_skill_tree(tmp_path)
     _fill_pkg_tree(tree)
     cfg = sgme_config.load_config()
-    cfg["skills"] = {"enabled": True, "source_dirs": [str(tree)], "budget": 40}
+    cfg["skills"] = {"enabled": True, "source_dirs": [str(tree)], "budget": 40,
+                     "materialize_roots": [str(tmp_path)]}
 
     mem_conn, session_conn, wiki_conn = db_mod.init_databases(tmp_path / "data")
     memory_dao.import_registry(mem_conn, cfg["dimensions"], cfg["aliases"])

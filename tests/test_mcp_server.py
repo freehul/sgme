@@ -114,6 +114,8 @@ def mcp_skills_env(mcp, tmp_path, monkeypatch):
     cfg = _app_state["cfg"]
     monkeypatch.setitem(cfg, "skills", {
         "enabled": True, "source_dirs": [str(d)], "budget": 40,
+        # T-462：服务端强制物化白名单（缺省 deny）
+        "materialize_roots": [str(tmp_path)],
     })
     return tmp_path
 
@@ -190,6 +192,39 @@ def test_mcp_skill_materialize_crossmachine_errors(mcp, mcp_skills_env, monkeypa
     tools = asyncio.run(mcp.list_tools())
     desc = next((t.description or "") for t in tools if t.name == "skill_materialize")
     assert "服务端" in desc and "skill_get" in desc
+
+
+def test_mcp_skill_materialize_cannot_bypass_server_roots(mcp, mcp_skills_env, monkeypatch):
+    """T-462：MCP 调用方 allowed_roots 不能绕过服务端 materialize_roots。"""
+    from sgme.mcp_server import _app_state
+
+    cfg = _app_state["cfg"]
+    monkeypatch.setitem(cfg, "skills", {
+        "enabled": True, "source_dirs": cfg["skills"]["source_dirs"], "budget": 40,
+        "materialize_roots": [str(mcp_skills_env / "server_root")],
+    })
+    outside = mcp_skills_env / "outside"
+    text, _ = _call(mcp, "skill_materialize", {
+        "name": "alpha", "dest_dir": str(outside), "allowed_roots": ["/"],
+    })
+    d = json.loads(text)
+    assert "error" in d and "materialize_roots" in d["error"], d
+    assert not outside.exists()
+
+
+def test_mcp_skill_materialize_denied_when_server_roots_unset(mcp, mcp_skills_env, monkeypatch):
+    """T-462：服务端未配置 materialize_roots → 缺省 deny。"""
+    from sgme.mcp_server import _app_state
+
+    cfg = _app_state["cfg"]
+    monkeypatch.setitem(cfg, "skills", {
+        "enabled": True, "source_dirs": cfg["skills"]["source_dirs"], "budget": 40,
+    })
+    dest = mcp_skills_env / "denied"
+    text, _ = _call(mcp, "skill_materialize", {"name": "alpha", "dest_dir": str(dest)})
+    d = json.loads(text)
+    assert "error" in d and "materialize_roots" in d["error"], d
+    assert not dest.exists()
 
 
 def test_mcp_skill_disabled_module_errors(mcp, monkeypatch):

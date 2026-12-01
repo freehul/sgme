@@ -2101,8 +2101,9 @@ def build_mcp_server():
         GET /v1/skills/{name}/package（agent key）下载完整 tar.gz 包（含 scripts/、
         install.py 等随附文件）在本地解包，或 skill_get 取正文自行写盘；
         非 Windows 服务端收到盘符路径会明确报错（不再假成功）。
-        allowed_roots（可选，catalog 审核整改 2026-10）：声明落盘白名单，提供时
-        dest_dir 必须落在其一之内（防 .. 与符号链接逃逸）；缺省保持既有行为。
+        allowed_roots（可选，catalog 审核整改 2026-10；T-462 收紧）：声明落盘白名单，
+        只能**收窄**服务端 ``skills.materialize_roots``（强制白名单；服务端未配置
+        = 缺省 deny，dest_dir 不在其内直接报错）。
         """
         import json
         import sqlite3

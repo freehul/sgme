@@ -40,6 +40,10 @@ DEFAULT_SKILLS_CONFIG = {
     "hot_names": list(DEFAULT_HOT_NAMES),
     # 提名指针（skill_nominations）保留天数；0/负值非法
     "nominations_retention_days": DEFAULT_NOMINATIONS_RETENTION_DAYS,
+    # ---- T-462（2026-12-02）----
+    # L3 物化落盘服务端强制白名单（绝对路径列表）；**空 = 拒绝一切物化（缺省 deny）**。
+    # 调用方 allowed_roots 只能在此基础上收窄，不能放宽。
+    "materialize_roots": [],
 }
 
 
@@ -54,6 +58,7 @@ class SkillsConfig:
         vector_cache_policy: 向量缓存刷新策略（lazy/refresh）。
         write_enabled: 写侧总闸；False = 冻结写（WP4 消费），默认 True 保持旧行为。
         hot_names: L0 常驻热度名单（技能名）；空 = 旧行为（WP4 消费）。
+        materialize_roots: L3 物化落盘服务端白名单（T-462）；空 = 拒绝一切物化。
     """
 
     enabled: bool = DEFAULT_ENABLED
@@ -62,6 +67,7 @@ class SkillsConfig:
     vector_cache_policy: str = DEFAULT_CACHE_POLICY
     write_enabled: bool = DEFAULT_WRITE_ENABLED
     hot_names: list[str] = field(default_factory=list)
+    materialize_roots: list[str] = field(default_factory=list)
 
 
 def parse_skills_config(cfg: dict | None) -> SkillsConfig:
@@ -103,6 +109,16 @@ def parse_skills_config(cfg: dict | None) -> SkillsConfig:
     if not isinstance(hot_names, list) or not all(isinstance(n, str) for n in hot_names):
         raise ValueError(f"skills.hot_names 必须为字符串列表（当前: {hot_names!r}）")
 
+    # T-462：物化白名单。字符串不当单元素列表处理（与 hot_names 同口径）；空列表合法
+    # 且语义为 deny——配错宁可报错，不可把「拒绝」静默读成「任意写」。
+    materialize_roots = section.get("materialize_roots", [])
+    if not isinstance(materialize_roots, list) or not all(
+        isinstance(r, str) and r.strip() for r in materialize_roots
+    ):
+        raise ValueError(
+            f"skills.materialize_roots 必须为字符串列表（当前: {materialize_roots!r}）"
+        )
+
     return SkillsConfig(
         enabled=enabled,
         source_dirs=list(source_dirs),
@@ -110,5 +126,6 @@ def parse_skills_config(cfg: dict | None) -> SkillsConfig:
         vector_cache_policy=policy,
         write_enabled=write_enabled,
         hot_names=[n.strip() for n in hot_names if n.strip()],
+        materialize_roots=[r.strip() for r in materialize_roots],
     )
 

@@ -92,7 +92,8 @@ def skill_tree(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def cfg(skill_tree: Path) -> dict:
-    return {"skills": {"enabled": True, "source_dirs": [str(skill_tree)], "budget": 40}}
+    return {"skills": {"enabled": True, "source_dirs": [str(skill_tree)], "budget": 40,
+                       "materialize_roots": [str(skill_tree.parent)]}}
 
 
 @pytest.fixture

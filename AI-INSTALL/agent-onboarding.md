@@ -340,7 +340,7 @@ SGME 凭据模块把「重要 KEY」集中到 NAS 统一真源（PC 本地 .env 
 
 - 落点由调用方给：`<dest>/<name>/`，布局与包内一致；副本清单 `<dest>/<name>/.sgme-manifest.json` = `{name, version, content_hash, files:[{path,sha256}], fetched_at, catalog_version}`。
 - 本地文件被外部改动/删除 → 下次 `ensure_skill` 检出并重拉（清单即自检依据）；只有「同一 `catalog_version` 下取的副本」才允许一级短路，防下载失败后旧副本被误判为最新。
-- **不建**全局技能缓存目录、**不做**预热；落点永远由调用方给。`skill_materialize` 的 `dest_dir` 是**服务端**路径（`landing_side="server"`），跨机不要混用。
+- **不建**全局技能缓存目录、**不做**预热；落点由调用方给（`skill_materialize` 还须落在服务端 `skills.materialize_roots` 白名单内——缺省空 = 拒绝物化，调用方 `allowed_roots` 只能收窄）。`skill_materialize` 的 `dest_dir` 是**服务端**路径（`landing_side="server"`），跨机不要混用。
 - 降级：catalog/manifest 端点不可用（旧服务端 404/405、网络抖动）→ 直接拉包，行为与 1.x 一致；只有包下载/校验失败才报错。
 
 ## 6.4 技能编写：本地工作副本（2.0 §5.2，仓库内工具）

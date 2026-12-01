@@ -178,7 +178,8 @@ class TestReadPathRejectsDrift:
 
     @pytest.mark.parametrize("mode", ["raw", "content"])
     def test_all_named_ops_reject(self, conn, tmp_path, mode):
-        cfg = {"skills": {"enabled": True, "source_dirs": [], "budget": 40}}
+        cfg = {"skills": {"enabled": True, "source_dirs": [], "budget": 40,
+                          "materialize_roots": [str(tmp_path)]}}
         self._tampered(conn, mode)
 
         got = skill_get(cfg, None, name="alpha", skills_conn=conn)

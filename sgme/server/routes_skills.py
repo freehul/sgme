@@ -46,9 +46,9 @@ class MaterializeRequest(BaseModel):
     跨机调用（agent 在本地、SGME 在远端）改用 GET /v1/skills/{name}/package
     下载完整包，或 skill_get 取正文自行写盘）。
 
-    ``allowed_roots``（可选，catalog 审核整改 2026-10）：调用方声明的落盘白名单，
-    提供时 dest_dir 必须落在其一之内（resolve 后判前缀，防 .. 与符号链接逃逸）；
-    缺省保持既有行为（各适配器自有落盘根）。
+    ``allowed_roots``（可选，catalog 审核整改 2026-10；T-462 收紧）：调用方声明的
+    落盘白名单，只能**收窄**服务端 ``skills.materialize_roots``（强制白名单，
+    缺省空 = 拒绝一切物化），不能放宽。
     """
 
     dest_dir: str

@@ -171,6 +171,78 @@ def test_up_idempotent(legacy_env):
     assert before == after == (2, 2)
 
 
+# ---------- T-462：逐表对账（INSERT OR IGNORE 不得静默吞行） ----------
+
+
+def _is_version_applied(conn: sqlite3.Connection, version: int) -> bool:
+    try:
+        return conn.execute(
+            "SELECT 1 FROM schema_versions WHERE version=?", (version,)
+        ).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def test_move_table_aborts_and_rolls_back_when_row_ignored():
+    """PK 冲突使 INSERT OR IGNORE 丢行 → 对账失败、回滚本表、抛 MigrationAbort。"""
+    from migrations._move_data import _move_table
+
+    src = sqlite3.connect(":memory:")
+    dst = sqlite3.connect(":memory:")
+    src.execute("CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    src.executemany("INSERT INTO t VALUES (?,?)", [("a", "1"), ("b", "2")])
+    dst.execute("CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    dst.execute("INSERT INTO t VALUES ('a','conflict')")
+    dst.commit()
+
+    with pytest.raises(RuntimeError, match="对账失败"):
+        _move_table(src, dst, "t", ["id", "v"])
+
+    # 本表本次插入（b）已回滚；冲突行保留，源行不丢但不静默通过
+    assert _count(dst, "t") == 1
+    assert dst.execute("SELECT v FROM t WHERE id='a'").fetchone()[0] == "conflict"
+    src.close()
+    dst.close()
+
+
+def test_run_all_does_not_mark_applied_on_reconcile_failure(legacy_env):
+    """T-462：搬运对账失败 → 不登记 applied（重跑不被 applied 挡住）。"""
+    from migrations import run_all
+
+    data_dir, mem, session, w = legacy_env
+    # 目标库预置同 PK、不同内容的行 → 源 f1 被 INSERT OR IGNORE 静默跳过
+    session.execute(
+        "INSERT INTO raw_files (file_id, path, session_key) VALUES ('f1','conflict','s1')"
+    )
+    session.commit()
+
+    with pytest.raises(RuntimeError, match="对账失败"):
+        run_all(data_dir=data_dir, force=True)
+
+    assert _count(session, "raw_files") == 1, "失败表本次插入应回滚，冲突行保留"
+    assert not _is_version_applied(mem, 701)
+    assert not _is_version_applied(session, 701)
+
+
+def test_run_all_marks_applied_only_after_full_reconcile(legacy_env):
+    """正常搬运：逐表对账通过后才登记 applied（memory + session 两库）。"""
+    from migrations import run_all
+
+    data_dir, _mem, _session, _w = legacy_env
+    report = run_all(data_dir=data_dir, force=True)
+    assert report["applied"] == ["0001_split_three_dbs"]
+
+    # run_all 已关闭自己的连接，重新打开核对 applied 与行数
+    mem2 = db_mod.connect_memory(data_dir)
+    session2 = db_mod.connect_session(data_dir)
+    try:
+        assert _is_version_applied(mem2, 701)
+        assert _is_version_applied(session2, 701)
+    finally:
+        db_mod.close(mem2)
+        db_mod.close(session2)
+
+
 def test_up_aborts_on_backup_failure(legacy_env, monkeypatch):
     from sgme.backup import manager as backup_mod
     from migrations._move_data import move as real_move
