@@ -1524,6 +1524,7 @@ def _store_memory(
     write_2_0: bool = True,
     cfg: dict | None = None,
     sources_override: list[tuple[str, str]] | None = None,
+    commit: bool = True,
 ) -> str:
     """store 动作：INSERT 新记忆 + 落库成功后同步向量回填（E1）。
 
@@ -1532,6 +1533,11 @@ def _store_memory(
 
     sources_override（D-29，2026-12-02）：update/merge 的**证据并集**。非 None 时
     直接作为溯源写入（调用方已按 source_ref 去重），取代默认的单条 source_ref。
+
+    commit（T-458，2026-12-02）：False = 调用方已用 ``memory_dao.transaction``
+    开启跨 DAO 事务（update/merge 的 store+archive 原子组合），本函数不提交、
+    也不做向量回填——embed→upsert_vector 内部会 commit，进事务等于提前提交
+    半程写入；调用方须在事务提交后自行调 ``_backfill_memory_vector``。
     """
     ttl = _backfill_ttl(
         new_mem.get("ttl_days"),
@@ -1573,9 +1579,12 @@ def _store_memory(
         sunk_refs=new_mem.get("_sunk_refs"),
         # D-55 阶段 2：双写灰度开关（关闭时不落 2.0 新字段）
         write_2_0=write_2_0,
+        # T-458：commit=False 时并入调用方的跨 DAO 事务（不提交）
+        commit=commit,
     )
     # E1（2026-11-05）：落库成功后同步回填向量——同批后续记忆的 near_dup 立即可见
-    _backfill_memory_vector(mem_conn, new_id, new_mem.get("content"), cfg)
+    if commit:
+        _backfill_memory_vector(mem_conn, new_id, new_mem.get("content"), cfg)
     return new_id
 
 
@@ -1649,12 +1658,26 @@ def _update_memory(
     store_mem = dict(new_mem)
     if merged_content and isinstance(merged_content, str) and merged_content.strip():
         store_mem["content"] = merged_content
-    new_id = _store_memory(
-        mem_conn, store_mem, dimensions, source_ref,
-        prompt_version=prompt_version, write_2_0=write_2_0, cfg=cfg,
-        sources_override=evidence,
-    )
-    memory_dao.archive_memory(mem_conn, candidate_id, superseded_by=new_id)
+    # T-458（2026-12-02）：INSERT 新行 + 归档旧行必须同事务。此前两步各自
+    # BEGIN…COMMIT——archive 失败时新行已提交、旧行仍在（新旧并存），重试提炼
+    # 再插一条新行，重复越滚越多。现在任一步失败 → 整体回滚，库内不留半程态。
+    with memory_dao.transaction(mem_conn):
+        new_id = _store_memory(
+            mem_conn, store_mem, dimensions, source_ref,
+            prompt_version=prompt_version, write_2_0=write_2_0, cfg=cfg,
+            sources_override=evidence, commit=False,
+        )
+        archived = memory_dao.archive_memory(
+            mem_conn, candidate_id, superseded_by=new_id, commit=False,
+        )
+    if not archived:
+        logger.warning(
+            "L3 update 归档未命中（候选已不存在）: candidate=%s 新行=%s",
+            candidate_id, new_id,
+        )
+    # 向量回填放在事务提交后：embed→upsert_vector 内部会 commit，进事务会提前
+    # 提交半程写入（archive 失败的回滚就失效了）。
+    _backfill_memory_vector(mem_conn, new_id, store_mem.get("content"), cfg)
     return new_id
 
 
@@ -1733,14 +1756,28 @@ def _merge_memory(
         "dimension_ids": dim_ids,
         "dimensions": dim_ids,
     }
-    new_id = _store_memory(
-        mem_conn, merged_mem, dimensions, source_ref,
-        prompt_version=prompt_version, write_2_0=write_2_0, cfg=cfg,
-        sources_override=evidence,
-    )
-    # 归档所有命中候选
-    for cid in candidate_ids:
-        memory_dao.archive_memory(mem_conn, cid, superseded_by=new_id)
+    # T-458（2026-12-02）：合并行 INSERT 与候选归档必须同事务——任一候选归档
+    # 失败即整体回滚，不留「合并行已提交、旧候选仍在」的半程态。
+    with memory_dao.transaction(mem_conn):
+        new_id = _store_memory(
+            mem_conn, merged_mem, dimensions, source_ref,
+            prompt_version=prompt_version, write_2_0=write_2_0, cfg=cfg,
+            sources_override=evidence, commit=False,
+        )
+        # 归档所有命中候选
+        archived_n = 0
+        for cid in candidate_ids:
+            if memory_dao.archive_memory(
+                mem_conn, cid, superseded_by=new_id, commit=False,
+            ):
+                archived_n += 1
+    if archived_n != len(candidate_ids):
+        logger.warning(
+            "L3 merge 归档未全部命中: 候选 %d 实际归档 %d（新行 %s）",
+            len(candidate_ids), archived_n, new_id,
+        )
+    # 向量回填在事务提交后（embed→upsert_vector 内部会 commit）
+    _backfill_memory_vector(mem_conn, new_id, merged_mem.get("content"), cfg)
     return new_id
 
 

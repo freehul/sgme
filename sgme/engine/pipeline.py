@@ -14,6 +14,7 @@ conn 参数模式与 refine.refine_file 一致（不持有连接生命周期）�
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -681,6 +682,32 @@ def async_refine_worker(
                     pass
 
 
+def _is_duplicate_segment(existing: dict, started_at: str) -> bool:
+    """T-459：本次 append 是否命中已落盘段（首段或任一追加段）。
+
+    幂等锚点 = (session_key, started_at)：
+    - 首段起时刻存在 ``raw_files.started_at``（历史语义，保留）
+    - 追加段起时刻逐个记在 ``raw_files.segment_starts``（JSON 字符串数组）
+
+    列值缺失/坏 JSON → 按「没有已登记追加段」处理（不阻塞主流程；
+    session_dao.append_segment_start 会在下次追加时重建）。
+    """
+    if existing.get("started_at") == started_at:
+        return True
+    raw = existing.get("segment_starts")
+    if not raw:
+        return False
+    try:
+        starts = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "raw_files.segment_starts 非法 JSON（file_id=%s），按空列表处理",
+            existing.get("file_id"),
+        )
+        return False
+    return isinstance(starts, list) and started_at in starts
+
+
 def append_l0(
     session_key: str,
     started_at: str,
@@ -699,7 +726,9 @@ def append_l0(
     模块化重构 B30：原实现住在 routes_memory.append_session，MCP 侧另写一套
     简化版——重复实现、行为漂移（缺 hash/ended_at/联动提炼）。现收编为本函数。
 
-    幂等：同 session_key + 同 started_at → 不重复生成文件段，返回既有 file_id。
+    幂等：同 session_key + 同 started_at → 不重复写，返回既有 file_id。
+    T-459：追加段起时刻逐个记入 raw_files.segment_starts，重试同一追加段
+    （同 started_at）整段跳过——不写盘、不重置 status、不重跑 FTS。
     同 session_key + 不同 started_at → 追加到既有文件（status 重置为 new）。
     refine_on_append 开启时后台触发该文件提炼（不阻塞 append）。
 
@@ -732,8 +761,15 @@ def append_l0(
     with _APPEND_L0_LOCK:
         existing = session_dao.get_raw_file_by_session(session_conn, session_key)
 
-        if existing and existing.get("started_at") == started_at:
-            # 幂等：同 session_key + 同 started_at → 不重复写
+        if existing and _is_duplicate_segment(existing, started_at):
+            # 幂等：同 session_key + 同 started_at → 不重复写。
+            # T-459：追加段同样适用——segment_starts 逐个记录已落盘追加段的起时刻，
+            # 重试同一段（同 t2）不再重复追加消息块，也不重置 status / 不重跑 FTS。
+            if existing.get("started_at") != started_at:
+                logger.info(
+                    "append_l0 分段幂等命中：session=%s started_at=%s file=%s 已落盘，跳过追加",
+                    session_key, started_at, existing["file_id"],
+                )
             return {
                 "file_id": existing["file_id"],
                 "path": existing["path"],
@@ -796,6 +832,10 @@ def append_l0(
             )
             session_dao.update_content_hash(session_conn, file_id, new_hash)
             _index_raw_fts_best_effort(session_conn, file_id, st)
+            # T-459：本段全部副作用（写盘/status/哈希/FTS）完成后才登记段起时刻——
+            # 「已登记」= 本段确已完整处理；崩溃窗口内重试最多重复一次追加（可见、
+            # 可清理），不会出现「已登记但 status 未刷新」的静默漏提炼。
+            session_dao.append_segment_start(session_conn, file_id, started_at)
             _maybe_refine_on_append(cfg, mem_conn, session_conn, file_id,
                                     new_messages=len(msg_dicts))
             return {
@@ -942,6 +982,19 @@ def _maybe_refine_on_append(
     data_dir = db_mod.resolve_data_dir(session_conn) or db_mod.resolve_data_dir(mem_conn)
 
     def _run() -> None:
+        # T-458（2026-12-02）：append 联动与 batch_scan / dream 共用同一把提炼锁。
+        # L3 store 是「全池 SELECT 查重 → INSERT」两步，不持锁与批扫并发时，两边
+        # 都查不到对方即将写入的行、各插一条同内容 → 并发查重失效。锁被占用即
+        # 跳过本轮（文件保持 status='new'，batch_scan 兜底重扫，不丢数据）；非阻塞
+        # 取锁，绝不排队拖住 append 调用线程。
+        from sgme.engine import dream as dream_mod
+
+        if not dream_mod.RUN_LOCK.acquire(blocking=False):
+            logger.info(
+                "append 联动提炼跳过：提炼锁被占用（batch_scan/dream 执行中，file=%s）",
+                file_id,
+            )
+            return
         t_mem: sqlite3.Connection | None = None
         t_session: sqlite3.Connection | None = None
         try:
@@ -961,6 +1014,8 @@ def _maybe_refine_on_append(
         except Exception as e:
             logger.warning("append 联动提炼异常: %s", e)
         finally:
+            # T-458：先放提炼锁，再关线程内自建连接
+            dream_mod.RUN_LOCK.release()
             for conn in (t_mem, t_session):
                 if conn is not None:
                     try:

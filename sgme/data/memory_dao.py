@@ -16,8 +16,9 @@ import logging
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from sgme.segment import segment
 from sgme.data import db as db_mod
@@ -334,6 +335,35 @@ def _extra_values(extra: dict | None) -> tuple:
 
 # ---------- memories CRUD ----------
 
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """跨多个 DAO 调用的统一事务（T-458，2026-12-02）。
+
+    用于「要么全成、要么全不做」的复合写（如 L3 update/merge 的
+    INSERT 新行 + 归档旧行）。事务内调用的 ``insert_memory`` /
+    ``archive_memory`` 必须传 ``commit=False``——它们不再各自 BEGIN/COMMIT，
+    否则会把半程写入提前提交，原子性失效。
+
+    全程持 ``_TXN_LOCK``（与单 DAO 事务同一把锁，RLock 可重入），异常整体
+    rollback 并原样抛出。
+
+    用法::
+
+        with memory_dao.transaction(conn):
+            new_id = memory_dao.insert_memory(conn, ..., commit=False)
+            memory_dao.archive_memory(conn, old_id, superseded_by=new_id, commit=False)
+    """
+    with _TXN_LOCK:
+        conn.execute("BEGIN")
+        try:
+            yield conn
+        except BaseException:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+
+
 def insert_memory(
     conn: sqlite3.Connection,
     content: str,
@@ -355,6 +385,7 @@ def insert_memory(
     extra: dict | None = None,
     sunk_refs: Iterable[dict] | None = None,
     write_2_0: bool = True,
+    commit: bool = True,
 ) -> str:
     """插入一条记忆 + 标签 + 溯源。
 
@@ -378,6 +409,9 @@ def insert_memory(
       derivation/modality/route/feeling/trait/scene_key/needs_review/l2_facts_json。
       1.x 解析层已算出这些字段但此前**落库时全部丢弃**，2.0 要按它们做注入过滤
       与统计，故在此持久化；缺省 None 时按列默认值写入（向后兼容）
+    - commit（T-458，2026-12-02）：False = 调用方已用 ``memory_dao.transaction``
+      开启跨 DAO 事务，本函数只写不 BEGIN/COMMIT/ROLLBACK（由外层统一收尾）。
+      默认 True 保持旧行为。
     - 返回 memory_id
     """
     mid = memory_id or _uuid()
@@ -414,7 +448,8 @@ def insert_memory(
     _placeholders = ",".join("?" * (15 + len(_EXTRA_COLUMNS)))
     with _TXN_LOCK:  # T-222：BEGIN…COMMIT/ROLLBACK 全程互斥（含 rollback，防连带回滚他人事务）
         try:
-            conn.execute("BEGIN")
+            if commit:  # T-458：commit=False 时由外层 memory_dao.transaction 统一收尾
+                conn.execute("BEGIN")
             conn.execute(
                 f"""
                 INSERT INTO memories
@@ -438,14 +473,16 @@ def insert_memory(
                         "INSERT OR IGNORE INTO memory_sources (memory_id, source_ref, source_type) VALUES (?,?,?)",
                         (mid, src_ref, src_type),
                     )
-            conn.commit()
+            if commit:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if commit:
+                conn.rollback()
             raise
     # 记忆 → 知识页/技能 关联（2026-10-31）：技术细节在技能库/知识库，记忆只留索引。
     # 放在事务外：关联写失败不该回滚已落库的记忆（索引可后补，记忆丢了补不回来）。
     if sunk_refs:
-        link_memory_pages(conn, mid, sunk_refs)
+        link_memory_pages(conn, mid, sunk_refs, commit=commit)
     return mid
 
 
@@ -734,6 +771,7 @@ def archive_memory(
     conn: sqlite3.Connection,
     memory_id: str,
     superseded_by: str,
+    commit: bool = True,
 ) -> bool:
     """归档记忆：原行复制到 memory_archive + 从 memories 删除（事务）。
 
@@ -742,13 +780,19 @@ def archive_memory(
     T-222：BEGIN…COMMIT/ROLLBACK 全程持 _TXN_LOCK（与 insert_memory 同一把锁），
     防跨线程同连接显式事务交错——后者 BEGIN 冲突后的 rollback 会连带回滚前者的
     半程写入（深度审查 P0-1 实测复现）。
+
+    commit（T-458，2026-12-02）：False = 调用方已用 ``memory_dao.transaction``
+    开启跨 DAO 事务（L3 update/merge 的 INSERT 新行 + 归档旧行同事务），本函数
+    只写不 BEGIN/COMMIT/ROLLBACK。默认 True 保持旧行为。
     """
     with _TXN_LOCK:
         try:
-            conn.execute("BEGIN")
+            if commit:
+                conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM memories WHERE memory_id=?", (memory_id,)).fetchone()
             if not row:
-                conn.rollback()
+                if commit:
+                    conn.rollback()
                 return False
             # 2.0（2026-10-31）：归档同样要保留 2.0 元数据——归档链是对账与回溯的
             # 唯一依据，缺字段等于「归档后无法还原这条记忆是什么」。
@@ -791,10 +835,12 @@ def archive_memory(
                     (memory_id, memory_id),
                 )
             conn.execute("DELETE FROM memories WHERE memory_id=?", (memory_id,))
-            conn.commit()
+            if commit:
+                conn.commit()
             return True
         except Exception:
-            conn.rollback()
+            if commit:
+                conn.rollback()
             raise
 
 
@@ -837,6 +883,7 @@ def list_memories_by_dimension(
     lifecycle_active: bool = False,
     exclude_anchor: bool = False,
     exclude_valid_expired: bool = False,
+    agent_id: str | None = None,
 ) -> list[dict]:
     """按维度过滤记忆（模板查询用，纯 SQL 零 LLM）。
 
@@ -864,6 +911,9 @@ def list_memories_by_dimension(
       长期记忆不进主块（进锚点块），避免过时状态霸占主注入槽。
     - exclude_valid_expired（2.0 D-52 闸门 A）：注入侧传 True——modality 为
       planned/wished 且 valid_to 已过的断言退出注入（保留检索与回溯）。
+    - agent_id（T-460）：多 Agent scope 过滤（NULL 无主 / 'default' 共享 /
+      同 agent 可见）；下推到 SQL（**LIMIT 之前**），避免先截断后过滤导致
+      section 缩水。默认 None 不过滤（scope 关闭时行为不变）。
     """
     dims = list(dimension_ids)
     if not dims:
@@ -924,6 +974,13 @@ def list_memories_by_dimension(
             f" OR lower(m.subject) IN ({','.join('?' * len(sf))}))"
         )
         params.extend(sf)
+    if agent_id is not None:
+        # T-460：多 Agent scope 过滤下推（LIMIT 前）——复用 data/search
+        # 的单点 SQL 谓词（NULL 无主 / 'default' 共享 / 同 agent）。
+        from sgme.data.search import agent_scope_sql
+
+        sql += " AND " + agent_scope_sql("m.agent_tag")
+        params.append(agent_id)
     if match == "all":
         sql += " GROUP BY m.memory_id HAVING COUNT(DISTINCT t.dimension_id)=?"
         params.append(len(dims))
@@ -1299,12 +1356,15 @@ def link_memory_pages(
     memory_id: str,
     refs: Iterable[dict],
     relation: str = "details",
+    commit: bool = True,
 ) -> int:
     """把「这条记忆的详情在哪」写进 memory_pages（幂等：主键去重）。
 
     Args:
         refs: 形如 ``[{"kind": "wiki", "ref_id": "page-1", "title": "..."}]``
             （title 仅用于调试，不落库）
+        commit: T-458——False = 调用方已开启外层事务（insert_memory 的
+            ``commit=False`` 原子组合），本函数不提交，随外层一起提交/回滚。
 
     Returns:
         新写入条数（重复调用不重复计）。
@@ -1322,7 +1382,7 @@ def link_memory_pages(
             (memory_id, kind, ref_id, relation, now),
         )
         n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-    if n:
+    if n and commit:
         conn.commit()
     return n
 
