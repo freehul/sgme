@@ -23,6 +23,7 @@ from typing import Any, Callable
 from sgme.data.search import search_memories
 from sgme.llm import chain as llm_chain
 from sgme.llm import provider as llm_provider
+from sgme.llm.cost_meter import record_call_usage
 from sgme.operations.errors import ERR_LLM_UNAVAILABLE, InvalidArgs, OperationResult
 from sgme.operations.search import normalize_query_terms
 from sgme.prompts.manager import PromptStore
@@ -188,6 +189,9 @@ def answer(
                 error_code=ERR_LLM_UNAVAILABLE,
                 message=f"LLM 全链不可用: {e}",
             )
+        # D-63 成本计量：单次调用 usage 入账（按题型分 stage）。旁路——记账失败
+        # 只 WARNING，回答照常返回（record_call_usage 内部吞异常）。
+        record_call_usage(provider, _stage_for(qtype), usage, conn=mem_conn)
 
     answer_text = (text or "").strip()
     data = {

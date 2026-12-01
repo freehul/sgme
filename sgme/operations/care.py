@@ -24,6 +24,7 @@ from sgme import config as sgme_config
 from sgme.care import roles as roles_mod
 from sgme.data import memory_dao
 from sgme.llm import provider as llm_provider
+from sgme.llm.cost_meter import record_call_usage
 from sgme.operations import privacy_guard
 from sgme.operations.errors import ERR_CONFLICT, ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_ARGS, ERR_NOT_FOUND, InvalidArgs, OperationResult
 
@@ -217,9 +218,11 @@ def generate_persona(
         profile = _build_profile(mem_conn)
         max_chars = (cfg.get("care") or {}).get("persona_max_chars", 2000)
         prompt = roles_mod.render_persona_prompt(role_name, profile, max_chars)
-        text, provider_name, _usage = llm_chain.call_with_fallback(
+        text, provider_name, usage = llm_chain.call_with_fallback(
             cfg["llm"], prompt, chain_name="refinement", client=client,
         )
+        # D-63 成本计量：persona 生成入账（旁路，记账失败只 WARNING）
+        record_call_usage(provider_name, "care_persona", usage, conn=mem_conn)
         if not text or not text.strip():
             raise ValueError("LLM 返回空 persona")
         text = text.strip()
@@ -455,9 +458,11 @@ def persona_fill(
             entries=_book_entries_text(card),
             question=question.strip(),
         )
-        text, provider_name, _usage = llm_chain.call_with_fallback(
+        text, provider_name, usage = llm_chain.call_with_fallback(
             cfg["llm"], prompt, chain_name="refinement", client=client,
         )
+        # D-63 成本计量：懒补全入账（旁路；本入口无连接 → 按 DATA_DIR 自建短连接）
+        record_call_usage(provider_name, "care_persona_fill", usage)
         answer, keys = _parse_fill_output(text or "", question)
         if answer is None:
             # 冲突/补不了 → 不写回，宁可说「没提过」
@@ -604,9 +609,11 @@ def guard_reply(
             kinds="、".join(VIOLATION_KINDS[k] for k in kinds),
             reply=text,
         )
-        out, provider_name, _usage = llm_chain.call_with_fallback(
+        out, provider_name, usage = llm_chain.call_with_fallback(
             cfg["llm"], prompt, chain_name="refinement", client=client,
         )
+        # D-63 成本计量：越界改写入账（旁路；mem_conn 由入口层传入，可为 None）
+        record_call_usage(provider_name, "care_guard_reply", usage, conn=mem_conn)
         rewritten = (out or "").strip().strip('"「」\'')
         if not rewritten:
             raise ValueError("LLM 改写返回空")

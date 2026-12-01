@@ -23,6 +23,7 @@ from sgme.data import evolve_dao
 from sgme.data import wiki_dao
 from sgme.engine import local_tier
 from sgme.llm import chain as llm_chain
+from sgme.llm.cost_meter import record_call_usage
 from sgme.operations.errors import OperationResult
 from sgme.operations.wiki import create_page as create_page_operation
 from sgme.operations.wiki import update_page as update_page_operation
@@ -46,8 +47,12 @@ def _llm_call(llm_cfg: dict, prompt: str) -> str:
 
     llm_cfg 为 llm 段（含顶层 chains/rules，即 load_config()["llm"]），
     与 scene_aggregate/care 各管线传 cfg["llm"] 的约定一致（Tier0 已于 D-79 砍除）。
+
+    D-63 成本计量：usage 入账（stage=evolve_extraction）。旁路——记账失败只
+    WARNING，不影响自进化主链路（record_call_usage 内部吞异常）。
     """
-    text, _provider, _usage = llm_chain.call_with_fallback(llm_cfg, prompt, chain_name="refinement")
+    text, provider, usage = llm_chain.call_with_fallback(llm_cfg, prompt, chain_name="refinement")
+    record_call_usage(provider, "evolve_extraction", usage)
     return text
 
 
