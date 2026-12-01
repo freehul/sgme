@@ -8,9 +8,11 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from sgme import config
+from sgme.engine import local_tier
 from sgme.llm import chain as llm_chain
 from sgme.llm import provider as llm_provider
 from sgme.prompts import BucketCtx, PromptStore
@@ -950,16 +953,144 @@ def llm_fingerprint(llm_cfg: dict) -> str:
     """
     chain = (((llm_cfg or {}).get("chains") or {}).get("refinement") or [])
     head = (chain[0] if chain else {}) or {}
-    raw = json.dumps(
-        {
-            "provider": head.get("provider"),
-            "model": head.get("model"),
-            "max_tokens": (llm_cfg or {}).get("max_tokens"),
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
+    fp_fields = {
+        "provider": head.get("provider"),
+        "model": head.get("model"),
+        "max_tokens": (llm_cfg or {}).get("max_tokens"),
+    }
+    # T-447②：思考预算策略属于模型行为，换策略必须换缓存指纹；云端节点没有
+    # 该键时不写入，保持历史指纹稳定（不让已有块缓存整体失效）。
+    if head.get("thinking_budget") is not None:
+        fp_fields["thinking_budget"] = head.get("thinking_budget")
+    raw = json.dumps(fp_fields, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+#: 提示词 token 估算口径（T-447①）：v026 空模板 15,587 字符 → 实测 prompt_tokens
+#: ≈10,404（2026-11-24 探针 JSON），即 ≈1.5 字符/token。用固定 1.5 比按字符数/4
+#: 保守，宁可多分几块也不让 16K ctx 再 panic。
+DEFAULT_CHARS_PER_TOKEN = 1.5
+
+
+def estimate_tokens(text: str, chars_per_token: float = DEFAULT_CHARS_PER_TOKEN) -> int:
+    """按字符数保守估算 token（向上取整；1.5 字符/token 为 v026 实测口径）。"""
+    ratio = float(chars_per_token) if chars_per_token else DEFAULT_CHARS_PER_TOKEN
+    return max(1, math.ceil(len(text or "") / ratio))
+
+
+def fit_chunk_size_for_context(
+    chunk_size: int,
+    context_window: int | None,
+    output_tokens: int | None = None,
+    prompt_tokens: int | None = None,
+    *,
+    safety_tokens: int = 1024,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+    min_chunk_size: int = 3000,
+) -> int:
+    """纯函数：按上下文窗口把块长压到放得下的尺寸（只降不升）。
+
+    公式：``(ctx - prompt - output - safety) × chars_per_token``；结果钳到
+    ``[min_chunk_size, chunk_size]``。ctx 缺失/非法 → 原样返回（零行为变化）。
+    """
+    base = int(chunk_size)
+    if not isinstance(context_window, int) or isinstance(context_window, bool) or context_window <= 0:
+        return base
+    floor = max(1, min(int(min_chunk_size), base))
+    available = (
+        int(context_window)
+        - int(output_tokens or 0)
+        - int(prompt_tokens or 0)
+        - int(safety_tokens or 0)
+    )
+    if available <= 0:
+        return floor
+    ratio = float(chars_per_token) if chars_per_token else DEFAULT_CHARS_PER_TOKEN
+    max_chars = int(available * ratio)
+    return max(floor, min(base, max_chars))
+
+
+def _head_llm_node(llm_cfg: dict) -> dict:
+    """取 refinement 链头节点（缺链/空链 → 空 dict）。"""
+    chain = (((llm_cfg or {}).get("chains") or {}).get("refinement") or [])
+    return (chain[0] if chain else {}) or {}
+
+
+def fit_chunk_size_to_context(
+    chunk_size: int,
+    llm_cfg: dict,
+    dimensions: list[dict] | None = None,
+    bucket_ctx: BucketCtx | None = None,
+    fit_cfg: dict | None = None,
+) -> int:
+    """按链首 provider 的 context_window + 实际提示词体积配平块长（T-447①）。
+
+    - ``fit_cfg`` 来自 ``l2_extraction.context_fit``；enabled=false → 原样返回；
+    - 提示词体积用**当前实际钉版模板**渲染空会话估算（不拍常量，换版自动跟）；
+    - 渲染失败 → 退回原块长（宁可保持现状，也不用 0 估算放行超大块）。
+    """
+    base = int(chunk_size)
+    cfg = fit_cfg if isinstance(fit_cfg, dict) else {}
+    if cfg.get("enabled") is False:
+        return base
+    head = _head_llm_node(llm_cfg)
+    ctx = head.get("context_window")
+    if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0:
+        return base
+    output_tokens = head.get("max_tokens")
+    if not isinstance(output_tokens, int) or isinstance(output_tokens, bool):
+        rules_ctx = ((llm_cfg or {}).get("rules") or {}).get("context") or {}
+        output_tokens = int(rules_ctx.get("reserved_output") or 4096)
+    prompt_tokens = 0
+    if dimensions:
+        try:
+            pv = PromptStore().get("l1_extraction", bucket_ctx)
+            probe = _render_extraction_text(pv.text, "", dimensions, "", chunk_time="2000-01-01T00:00:00Z")
+            prompt_tokens = estimate_tokens(probe, cfg.get("chars_per_token") or DEFAULT_CHARS_PER_TOKEN)
+        except Exception as e:  # noqa: BLE001 - 估算失败不应阻塞提炼
+            logger.warning("L1 上下文配平估算失败（保持原块长）: %s", e)
+            return base
+    safety = cfg.get("safety_tokens")
+    if not isinstance(safety, int) or isinstance(safety, bool) or safety < 0:
+        safety = 1024
+    floor = cfg.get("min_chunk_size")
+    if not isinstance(floor, int) or isinstance(floor, bool) or floor < 1:
+        floor = 3000
+    fitted = fit_chunk_size_for_context(
+        base,
+        context_window=ctx,
+        output_tokens=output_tokens,
+        prompt_tokens=prompt_tokens,
+        safety_tokens=safety,
+        chars_per_token=cfg.get("chars_per_token") or DEFAULT_CHARS_PER_TOKEN,
+        min_chunk_size=floor,
+    )
+    if fitted != base:
+        logger.info(
+            "L1 分块按上下文配平: %d → %d 字符（ctx=%d, prompt≈%d tok, output=%d tok）",
+            base, fitted, ctx, prompt_tokens, output_tokens,
+        )
+    return fitted
+
+
+def _llm_cfg_with_thinking_budget(llm_cfg: dict, chunk: str) -> tuple[dict, int | None]:
+    """按块长算思考预算并写进链头节点的请求参数（T-447②）。
+
+    只有链头带 ``thinking_budget`` 策略（本地档 build_local_llm_cfg 挂的）才注入；
+    云端链没有该键 → 原样返回，请求体零变化。返回 (llm_cfg, budget)。
+    """
+    head = _head_llm_node(llm_cfg)
+    policy = head.get("thinking_budget")
+    if not isinstance(policy, dict):
+        return llm_cfg, None
+    budget = local_tier.thinking_budget_for_chars(
+        len(chunk or ""), policy, head.get("max_tokens"),
+    )
+    if budget is None:
+        return llm_cfg, None
+    out = copy.deepcopy(llm_cfg)
+    _head_llm_node(out)["thinking_budget"] = budget
+    return out, budget
 
 
 def _extract_chunk_with_retry(
@@ -1661,6 +1792,10 @@ def _extract_memories_chunk(
         )
     _run_done = False
 
+    # T-447②：思考预算按块长动态给（只对带 thinking_budget 策略的本地节点生效；
+    # 云端节点无该键 → call_llm_cfg is llm_cfg，请求体零变化）。
+    call_llm_cfg, thinking_budget = _llm_cfg_with_thinking_budget(llm_cfg, conversation)
+
     def _finish_run(
         status: str, memories: int, counts: dict, error: str | None = None
     ) -> None:
@@ -1681,7 +1816,7 @@ def _extract_memories_chunk(
                 attempt_log.append(attempt)  # 回退事件记账：本块本地实际调用轮数
             try:
                 text, provider_name, usage = llm_chain.call_with_fallback(
-                    llm_cfg, prompt, chain_name="refinement", client=client,
+                    call_llm_cfg, prompt, chain_name="refinement", client=client,
                 )
                 # E5：任一尝试的响应被截断即标记本块（重试后成功也算——
                 # 衡量的是「输出被切过」的发生率，不是最终解析成败）。
@@ -1755,6 +1890,8 @@ def _extract_memories_chunk(
             _finish_run("ok", len(memories), {
                 "extracted": len(memories),
                 "empty": 1 if not memories else 0,
+                # T-447②：本块实际请求的思考预算（0 = 未注入/云端档），供回算
+                "thinking_budget": thinking_budget or 0,
                 "violation_dim_overflow_cum": vc.get("dim_overflow", 0),
                 "violation_episodic_degraded_cum": vc.get("episodic_degraded", 0),
                 # E5（2026-11-05）：本块输出被截断计数（0 也显式记录，便于按批回算比例）

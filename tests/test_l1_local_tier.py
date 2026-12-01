@@ -287,3 +287,27 @@ def test_local_tier_fingerprint_differs_from_cloud(cfg):
     assert l2_extraction.llm_fingerprint(
         local_tier.build_local_llm_cfg(cloud_llm, lm_other)
     ) != local_fp
+
+
+# ---------------- 6. T-447①：16K ctx 自动压块（端到端接线） ----------------
+
+def test_local_tier_16k_context_fits_chunk_before_extract(
+    raw_dir, mem_conn, session_conn, cfg, monkeypatch,
+):
+    """provider ctx=16K + 长提示词（v026）+ 8K 块 → refine 必须降块后再调 LLM。"""
+    cfg = _enable_local(cfg)
+    cfg["llm"]["providers"]["local-extract"]["context_window"] = 16384
+    cfg["refine"]["local_model"]["chunk_size"] = 8000
+    cfg["refine"]["local_model"]["prompt_version"] = "v026"
+    cfg["refine"]["local_model"]["max_tokens"] = 2500
+    fid = _setup(raw_dir, session_conn, file_id="f-local-16k")
+    captured: dict = {}
+    _patch_extract(monkeypatch, captured)
+
+    res = refine_mod.refine_file(fid, mem_conn, session_conn, cfg)
+
+    assert res.status == "refined" and not res.deferred
+    fitted = captured["kwargs"]["chunk_size"]
+    # v026 空模板 ≈10.4k token；16K ctx 下 8K 块必须压到 4K 量级（不低于下限）
+    assert 3000 <= fitted < 8000
+    assert fitted <= 4500

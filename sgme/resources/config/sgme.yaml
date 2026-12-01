@@ -4,6 +4,14 @@ l2_extraction:
   # 抬到 6000 后拆分降至 6%、重复降至 1.26%、调用数 −15%，提取量差异在噪声内。
   chunk_size: 6000
   overlap: 1000
+  # T-447①（2026-12-02）：按链首 provider 的 context_window 自动压块长（只降不升）。
+  # 16K ctx + v026（≈10.4k token）下 8K 块会 panic；开启后自动降到 4K 量级。
+  # 默认即开启；以下为可覆盖项（注释样例，未知键不会生效）：
+  # context_fit:
+  #   enabled: true
+  #   min_chunk_size: 3000
+  #   safety_tokens: 1024
+  #   chars_per_token: 1.5
 answer:
   enabled: true   # T-149：聚合答案/时序推理开关（/v1/answer 与 MCP answer 共用）
 l3_adjudicate:
@@ -43,6 +51,15 @@ refine:
     prompt_version: v029
     chunk_size: 3000
     max_tokens: 3400
+    # T-447②（2026-12-02）：思考预算按块长动态给（不是固定 512/2048/6144）。
+    # budget ≈ 块字符数 / chars_per_token，钳到 [min, max]，并 ≤ max_tokens - reserve。
+    # 默认即开启；enabled=false 可回退到「请求体不传 thinking_budget」：
+    # thinking_budget:
+    #   enabled: true
+    #   min: 512
+    #   max: 8192
+    #   chars_per_token: 1.5
+    #   max_tokens_reserve: 512
     # —— 可选开关（2026-11-30 补齐注释样例）：以下样例全部是注释，不参与加载；
     #    默认值 = 代码默认（sgme/config.py 的 refine.local_model 段）。要启用先取消注释。
     # 本地档单块「空结果」最多问几次（有效 1..3，默认 3 = 与 l2_extraction 重试上限一致）：
@@ -273,3 +290,8 @@ server:
 # 非法/与库内密文不匹配时**写路径拒绝**（绝不自动生成、绝不明文兜底）。
 credentials:
   enabled: false
+
+# D-16/D-19（2026-12-02）：L0 捕获过滤（纯规则零 LLM）。
+# think 块默认丢弃；自用调试需要回看推理过程时置 true（保留原样进 raw/）。
+raw:
+  keep_think: false

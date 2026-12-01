@@ -428,6 +428,24 @@ DEFAULT_SEARCH_CONFIG = {
     "default_sources": ["memory", "wiki", "skills"],
 }
 
+# ---------- D-16 / D-19（2026-12-02）：L0 捕获过滤 ----------
+# raw 段：捕获侧纯规则过滤（think 块 / 心跳 / 空消息 / 报错回灌）。
+DEFAULT_RAW_CONFIG = {
+    # think 块默认丢弃（D-16）；自用调试置 true 保留原样进 L0。
+    "keep_think": False,
+}
+
+
+def _merge_raw_config(user_cfg: dict | None) -> dict:
+    """合并 raw 段默认值与用户配置（只认布尔值，防字符串 "false" 被当 truthy）。"""
+    base = dict(DEFAULT_RAW_CONFIG)
+    if isinstance(user_cfg, dict):
+        keep = user_cfg.get("keep_think")
+        if isinstance(keep, bool):
+            base["keep_think"] = keep
+    return base
+
+
 # ---------- 2.1 新增配置段（方案 V2.2 §6.0 / §7.1，WP1 2026-11-25） ----------
 # prune 段：L1 剪枝的两处新行为（§6.0「新方案必须改两处」）。
 # 默认值 = 现行实现口径（tool 保留 300 字符、逐条记账开启），保证不配也零回归。
@@ -628,9 +646,22 @@ def resolve_backup_dir(cfg: dict | None) -> Path:
 #   与 refine.py 代码内默认、包内资源默认 sgme.yaml 三方对齐。
 # overlap：相邻块重叠字符——⚠️ 仅字符串路径 chunk_conversation 生效，
 #   回合路径 chunk_messages_by_turn 不读此值（B162 记录的死配置，待清理）。
+# context_fit（T-447①，2026-12-02）：按链首 provider 的 context_window 自动压块长。
+#   背景：v026 空模板实测 ≈10.4k token（15.6k 字符 / 1.5），16K ctx 下 8K 字符块
+#   + 2.5K 输出即超 16384，Strata 直接 panic（不是报错返回）。
+#   口径：块长只降不升；chars_per_token=1.5 是**提示词侧实测口径**
+#   （v026 空模板 15,587 字符 → 实测 prompt_tokens ≈10,404），对会话正文偏保守；
+#   safety_tokens 留 tokenizer/模板漂移余量；min_chunk_size 不低于本地档训练/评测
+#   口径 3000（再小会改变块语义与产出质量）。
 DEFAULT_L2_EXTRACTION_CONFIG = {
     "chunk_size": 6000,
     "overlap": 1500,
+    "context_fit": {
+        "enabled": True,
+        "min_chunk_size": 3000,
+        "safety_tokens": 1024,
+        "chars_per_token": 1.5,
+    },
 }
 
 # L1.5 候选池向量预筛默认兜底（2026-08-12 T-25 成本治理）
@@ -777,6 +808,20 @@ DEFAULT_REFINE_CONFIG = {
         "prompt_version": "",      # 钉版提示词（如 v029）；空 = 跟随 manifest active
         "chunk_size": 3000,        # 与训练/评测口径一致（云端档 6000）
         "max_tokens": 3400,        # 8K 上下文下的输出预算
+        # 思考预算（T-447②，2026-12-02）：固定档（512/2048/6144）在真实块上
+        # 全部被吃满、正文近空；改为按块字符数动态给：budget ≈ 块字符数 /
+        # chars_per_token，短块少给、长块多给，再钳到 [min, max]。
+        # max_tokens_reserve：预算不得 ≥ max_tokens，至少给正文留这么多 token
+        # （实测「思考吃满→content 空」的直接原因就是预算占满输出）。
+        # 只注入本地档请求（provider 节点带 thinking_budget 才发），云端链零变化。
+        # enabled=false 可一键回退到「不传该字段」。
+        "thinking_budget": {
+            "enabled": True,
+            "min": 512,
+            "max": 8192,
+            "chars_per_token": 1.5,
+            "max_tokens_reserve": 512,
+        },
         # 本地档单块「空结果」最多问几次（缺口三，2026-11-30）。默认 3 = 现行
         # l2_extraction 的 max_attempts（零行为变化）；4B 对部分块连返 [] 时每次
         # 都加提示重问，单块耗时 ×3，本地档可配 1 → 只问一次。仅本地档生效。
@@ -1488,7 +1533,7 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
             "scene_aggregate": dict(DEFAULT_SCENE_AGGREGATE_CONFIG),
             "search": _merge_search_config(None),
             "backup": dict(DEFAULT_BACKUP_CONFIG),
-            "l2_extraction": dict(DEFAULT_L2_EXTRACTION_CONFIG),
+            "l2_extraction": copy.deepcopy(DEFAULT_L2_EXTRACTION_CONFIG),
             "l3_adjudicate": dict(DEFAULT_L3_ADJUDICATE_CONFIG),
             "refine": _merge_refine_config(None),
             "server": dict(DEFAULT_SERVER_CONFIG),
@@ -1501,6 +1546,8 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
             # 2.1（WP1）：剪枝参数与注入分层预算（缺省 = 现行口径，零回归）
             "prune": _merge_prune_config(None),
             "memory": _merge_memory_config(None),
+            # D-16/D-19：捕获过滤（think 块开关）
+            "raw": _merge_raw_config(None),
         }
     raw = _read_yaml(cfg_path)
     if not isinstance(raw, dict):
@@ -1541,6 +1588,8 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
     # 2.1（WP1，2026-11-25）：prune 段（剪枝两处新行为）与 memory 段（注入分层预算）
     raw["prune"] = _merge_prune_config(raw.get("prune"))
     raw["memory"] = _merge_memory_config(raw.get("memory"))
+    # D-16/D-19（2026-12-02）：raw 段（捕获过滤开关）
+    raw["raw"] = _merge_raw_config(raw.get("raw"))
     return raw
 
 
@@ -1667,13 +1716,26 @@ def _load_embedding_config(provider: str = "volc-plan") -> dict:
 
 
 def _merge_l2_extraction_config(user_cfg: dict | None) -> dict:
-    """合并 l2_extraction 段默认值与用户配置（分块参数）。"""
-    base = dict(DEFAULT_L2_EXTRACTION_CONFIG)
+    """合并 l2_extraction 段默认值与用户配置（分块参数 + 上下文配平）。"""
+    base = copy.deepcopy(DEFAULT_L2_EXTRACTION_CONFIG)
     if not isinstance(user_cfg, dict):
         return base
     for k in ("chunk_size", "overlap"):
         if k in user_cfg and isinstance(user_cfg[k], int) and user_cfg[k] > 0:
             base[k] = user_cfg[k]
+    # T-447①：context_fit 逐键校验（非法值退回默认，不静默放行错配置）
+    cf = user_cfg.get("context_fit")
+    if isinstance(cf, dict):
+        dst = base["context_fit"]
+        if isinstance(cf.get("enabled"), bool):
+            dst["enabled"] = cf["enabled"]
+        for key, minimum in (("min_chunk_size", 200), ("safety_tokens", 0)):
+            val = cf.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
+                dst[key] = val
+        ratio = cf.get("chars_per_token")
+        if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio > 0:
+            dst["chars_per_token"] = float(ratio)
     return base
 
 
@@ -1898,6 +1960,27 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
             val = lm.get(key)
             if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
                 dst[key] = val
+        # T-447②（2026-12-02）：思考预算动态策略。新嵌套段不在合并白名单 →
+        # sgme.yaml 里写了也会被静默丢弃（B121 系列同款缺陷），逐键显式透传。
+        # 约束：min ≤ max；max_tokens_reserve ≥ 0 且 < max_tokens（否则正文零预算）。
+        tb = lm.get("thinking_budget")
+        if isinstance(tb, dict):
+            dst_tb = dict(dst["thinking_budget"])
+            if isinstance(tb.get("enabled"), bool):
+                dst_tb["enabled"] = tb["enabled"]
+            for key, minimum in (("min", 0), ("max", 1), ("max_tokens_reserve", 0)):
+                val = tb.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
+                    dst_tb[key] = val
+            ratio = tb.get("chars_per_token")
+            if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio > 0:
+                dst_tb["chars_per_token"] = float(ratio)
+            if dst_tb["min"] > dst_tb["max"]:
+                dst_tb["min"] = dst["thinking_budget"]["min"]
+                dst_tb["max"] = dst["thinking_budget"]["max"]
+            if dst_tb["max_tokens_reserve"] >= dst["max_tokens"]:
+                dst_tb["max_tokens_reserve"] = dst["thinking_budget"]["max_tokens_reserve"]
+            dst["thinking_budget"] = dst_tb
         # 缺口三（2026-11-30）：本地档空结果最多问几次。有效范围 1..3（>3 无意义：
         # 解析重试循环上限就是 3）；非法/越界 → 保持默认 3（零行为变化）。
         lr = lm.get("l1_max_retries")
@@ -2223,7 +2306,7 @@ def load_config(
         "l3": _merge_l3_config(sgme_cfg.get("l3")),
         "search": sgme_cfg.get("search", _merge_search_config(None)),
         "backup": sgme_cfg.get("backup", dict(DEFAULT_BACKUP_CONFIG)),
-        "l2_extraction": sgme_cfg.get("l2_extraction", dict(DEFAULT_L2_EXTRACTION_CONFIG)),
+        "l2_extraction": sgme_cfg.get("l2_extraction", copy.deepcopy(DEFAULT_L2_EXTRACTION_CONFIG)),
         "l3_adjudicate": sgme_cfg.get("l3_adjudicate", dict(DEFAULT_L3_ADJUDICATE_CONFIG)),
         "refine": sgme_cfg.get("refine", _merge_refine_config(None)),
         "guardrail": _merge_guardrail_config(sgme_cfg.get("guardrail")),
@@ -2265,6 +2348,8 @@ def load_config(
         # 且新键默认值 = 现行口径（不配即零行为变化）。
         "prune": _merge_prune_config(sgme_cfg.get("prune")),
         "memory": _merge_memory_config(sgme_cfg.get("memory")),
+        # D-16/D-19（2026-12-02）：捕获过滤开关（append_l0 消费）
+        "raw": _merge_raw_config(sgme_cfg.get("raw")),
         "logging": sgme_cfg.get("logging", dict(DEFAULT_LOGGING_CONFIG)),
         "paths": {
             "project_root": str(PROJECT_ROOT),
@@ -2297,7 +2382,7 @@ CONFIG_SECTIONS = {"l2_extraction", "l3_adjudicate", "l3", "scene_aggregate", "r
 
 # 各段可写字段（防未知键注入；缺省 = 整段白名单）
 SECTION_KEYS: dict[str, set[str]] = {
-    "l2_extraction": {"chunk_size", "overlap"},
+    "l2_extraction": {"chunk_size", "overlap", "context_fit"},
     "l3_adjudicate": {"prescreen", "candidate_recall", "semantic_edges", "near_dup", "candidate_fields", "candidate_dedup"},
     "l3": {"rules", "update_use_merged_content"},
     "scene_aggregate": {"enabled", "max_scenes", "warn_thresholds"},

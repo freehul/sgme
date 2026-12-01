@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,18 @@ _CONN_KEYS = (
 
 DEFAULT_MAX_TOKENS = 3400
 DEFAULT_CHUNK_SIZE = 3000
+
+#: 思考预算动态策略默认值（T-447②）。config.DEFAULT_REFINE_CONFIG["local_model"]
+#: 里的同名段必须与本常量一致（tests/test_l1_thinking_budget.py 锁死，防两处漂移）。
+#: - 预算 ≈ 块字符数 / chars_per_token（1.5 = 提示词侧实测量级，偏保守）；
+#: - 钳到 [min, max]；再保证 ≤ max_tokens - max_tokens_reserve，给正文留空间。
+DEFAULT_THINKING_BUDGET = {
+    "enabled": True,
+    "min": 512,
+    "max": 8192,
+    "chars_per_token": 1.5,
+    "max_tokens_reserve": 512,
+}
 
 
 class LocalTierError(Exception):
@@ -139,6 +152,57 @@ def local_chunk_size(lm: dict, fallback: int) -> int:
     return fallback
 
 
+def normalize_thinking_budget_policy(policy: dict | None) -> dict:
+    """把配置里的思考预算策略规整成完整 dict；缺字段/非法值回落默认。
+
+    不在配置缺失时抛错：思考预算属于「锦上添花」的采样参数，配置写错不该让
+    整份提炼延后。非法 ``enabled``（如字符串 "yes"）按默认 True 处理。
+    """
+    out = dict(DEFAULT_THINKING_BUDGET)
+    if not isinstance(policy, dict):
+        return out
+    if isinstance(policy.get("enabled"), bool):
+        out["enabled"] = policy["enabled"]
+    for key in ("min", "max", "max_tokens_reserve"):
+        val = policy.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    ratio = policy.get("chars_per_token")
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio > 0:
+        out["chars_per_token"] = float(ratio)
+    if out["min"] > out["max"]:
+        out["min"] = DEFAULT_THINKING_BUDGET["min"]
+        out["max"] = DEFAULT_THINKING_BUDGET["max"]
+    return out
+
+
+def thinking_budget_for_chars(
+    chunk_chars: int,
+    policy: dict | None,
+    max_tokens: int | None = None,
+) -> int | None:
+    """按块字符数算思考预算（T-447②）。
+
+    公式：``ceil(chars / chars_per_token)``，钳到 ``[min, max]``；
+    若给了 ``max_tokens``，再保证 ``budget ≤ max_tokens - max_tokens_reserve``，
+    避免思考把输出预算吃光（实测正文近空的直接原因）。
+
+    返回 None = 本节点不启用思考预算（请求体不注入该字段）。
+    """
+    p = normalize_thinking_budget_policy(policy)
+    if not p["enabled"]:
+        return None
+    chars = max(0, int(chunk_chars or 0))
+    desired = math.ceil(chars / p["chars_per_token"])
+    budget = max(p["min"], min(p["max"], desired))
+    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+        cap = max_tokens - p["max_tokens_reserve"]
+        if cap <= 0:
+            return None
+        budget = min(budget, cap)
+    return int(budget)
+
+
 def build_local_llm_cfg(llm_cfg: dict, lm: dict) -> dict:
     """构造**只含本地单节点**的 llm 配置副本（不改入参）。
 
@@ -180,5 +244,8 @@ def build_local_llm_cfg(llm_cfg: dict, lm: dict) -> dict:
         if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens >= 256
         else DEFAULT_MAX_TOKENS
     )
+    # T-447②：把思考预算策略挂在本地节点上；l2_extraction 逐块按块长算实际
+    # budget 并写入请求体。云端/其它链节点没有这个键 → 请求体零变化。
+    node["thinking_budget"] = normalize_thinking_budget_policy(lm.get("thinking_budget"))
     chains["refinement"] = [node]
     return out

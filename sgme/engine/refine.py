@@ -644,7 +644,7 @@ def refine_file(
             )
             return result
         logger.info(
-            "提炼档位: tier=local provider=%s model=%s chunk_size=%s "
+            "提炼档位: tier=local provider=%s model=%s chunk_size上限=%s "
             "prompt_version=%s (file=%s)",
             local_lm.get("provider"), local_lm.get("model"),
             local_tier.local_chunk_size(
@@ -771,11 +771,27 @@ def refine_file(
 
     # 回合感知分块：剪枝后消息按「user+回答」语义单元贪心填充分块，
     # 不拆散问答对（固定字符切块会切碎上下文导致提取无效）
+    dimensions = cfg["dimensions"]
     l1_cfg = cfg.get("l2_extraction", {}) or {}
     chunk_size = l1_cfg.get("chunk_size", 6000)
     # 本地档块长（默认 3000，与训练/评测口径对齐）；云端档保持既有值
     if local_lm is not None:
         chunk_size = local_tier.local_chunk_size(local_lm, chunk_size)
+    # 本地档钉版提示词（refine.local_model.prompt_version，如 v029）；云端档不钉版
+    prompt_overrides = (
+        local_tier.local_prompt_overrides(local_lm) if local_lm is not None else {}
+    )
+    bucket_ctx = BucketCtx(bucket_key=file_id, overrides=prompt_overrides)
+    # T-447①（2026-12-02）：按链首 provider context_window + 当前钉版提示词体积
+    # 配平块长（只降不升）。16K ctx + v026（≈10.4k token）下 8K 块会 panic；
+    # 这里自动压到 4K 量级。云端 / ctx 缺失 / 关开关 → 原块长不变。
+    chunk_size = l2_extraction.fit_chunk_size_to_context(
+        chunk_size,
+        cfg.get("llm") or {},
+        dimensions,
+        bucket_ctx,
+        l1_cfg.get("context_fit") or {},
+    )
     msg_chunks = l2_extraction.chunk_messages_by_turn(incremental, chunk_size=chunk_size)
     conversations = [
         _format_conversation(chunk_msgs, file_id) for chunk_msgs in msg_chunks
@@ -787,15 +803,8 @@ def refine_file(
         for chunk_msgs in msg_chunks
     ]
 
-    dimensions = cfg["dimensions"]
-
     # L1 提取（多块逐块提炼 + 按 content 去重合并）
     # #33：bucket_ctx 携带 file_id（A/B 确定性分流）；mem_conn 记录 refine_run
-    # 本地档钉版提示词（refine.local_model.prompt_version，如 v029）；云端档不钉版
-    prompt_overrides = (
-        local_tier.local_prompt_overrides(local_lm) if local_lm is not None else {}
-    )
-    bucket_ctx = BucketCtx(bucket_key=file_id, overrides=prompt_overrides)
     # 缺口三（2026-11-30）：本地档空结果最多问几次；云端档传 None（不动）。
     empty_retry_max_attempts = (
         _local_empty_retry_attempts(local_tier.local_model_cfg(cfg))

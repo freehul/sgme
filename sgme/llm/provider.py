@@ -204,6 +204,12 @@ def call_openai_compatible(
         extra = provider_cfg.get("extra_body") or {}
         if extra:
             payload.update(extra)
+        # T-447②：思考预算（动态值由上层的 local_tier.thinking_budget_for_chars 算好，
+        # 挂在链节点上）。只认正整数；没有该键的云端节点请求体完全不变。
+        thinking_budget = provider_cfg.get("thinking_budget")
+        if (isinstance(thinking_budget, int) and not isinstance(thinking_budget, bool)
+                and thinking_budget > 0):
+            payload["thinking_budget"] = thinking_budget
         headers = {"Authorization": f"Bearer {api_key}"}
         # 调用层节流（ST-23⑥）：批量提炼时平滑请求速率，防连环撞限流
         wait = _acquire_throttle(rules)
