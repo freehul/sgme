@@ -781,6 +781,19 @@ DEFAULT_REFINE_CONFIG = {
     # 确认候选池不被灌爆再开。开关放 refine 段而非新开 routing 段，是因为它本就是
     # 提炼落库的一环，config_update(section="refine") 即可热切。
     "routing_enabled": False,
+    # 调研类会话二次提取（T-439，2026-12-02）：本轮 0 记忆 + 剪枝后 ≥min_chars +
+    # 块失败 0 时，用独立提示词 l1_research 再提取一次，产出落 wiki_pages 草稿
+    # （category=research / status=draft），**不进记忆池**（不放宽 memory 口径）。
+    # 灰度默认关：先少量文件验证，确认草稿质量后再开。
+    "research_pass": {
+        "enabled": False,
+        # 触发门槛：剪枝后正文字符数（不含被丢的工具输出）
+        "min_chars": 3000,
+        # 单文件最多产出页数（超出丢弃）
+        "max_pages": 3,
+        # 页级置信度门槛（低于此值整页丢弃）
+        "confidence_threshold": 0.5,
+    },
     "refine_on_append": False,
     "batch_scan": {
         "enabled": True,
@@ -1942,6 +1955,23 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
     q_thr = user_cfg.get("queue_alert_threshold")
     if isinstance(q_thr, int) and not isinstance(q_thr, bool) and q_thr >= 1:
         base["queue_alert_threshold"] = q_thr
+    # T-439（2026-12-02）：调研类会话二次提取灰度段。新嵌套段不在合并白名单 →
+    # sgme.yaml 里写了也会被静默丢弃（B121 系列同款缺陷）。逐键透传 + 范围校验；
+    # base 是浅拷贝，嵌套 dict 先 deepcopy 再改，避免污染模块级默认值。
+    rp = user_cfg.get("research_pass")
+    if isinstance(rp, dict):
+        dst_rp = copy.deepcopy(base["research_pass"])
+        if isinstance(rp.get("enabled"), bool):
+            dst_rp["enabled"] = rp["enabled"]
+        for key, minimum in (("min_chars", 1), ("max_pages", 1)):
+            val = rp.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= minimum:
+                dst_rp[key] = val
+        conf = rp.get("confidence_threshold")
+        if (isinstance(conf, (int, float)) and not isinstance(conf, bool)
+                and 0.0 <= float(conf) <= 1.0):
+            dst_rp["confidence_threshold"] = float(conf)
+        base["research_pass"] = dst_rp
     # 本地提炼档（2026-11-29，P1 内容零出本机）：新段不在合并白名单 → sgme.yaml 里
     # 写了也会被静默丢弃（B121 系列同款缺陷）。逐键显式透传 + 类型校验。
     # ⚠️ base 是 `dict(DEFAULT_REFINE_CONFIG)` 浅拷贝——嵌套字典与模块级默认值共享，
@@ -2407,6 +2437,8 @@ SECTION_KEYS: dict[str, set[str]] = {
         "queue_alert_threshold",
         # 2026-11-29：本地提炼档（L1 抽提 + L3 裁决 + 写动作前置）
         "local_model",
+        # T-439（2026-12-02）：调研类会话二次提取（默认关，灰度开关）
+        "research_pass",
     },
     "search": {"vector", "rrf", "graph", "routing"},
     "backup": {"dir", "schedule", "raw_cold_days", "remote_dir"},

@@ -33,13 +33,16 @@ class PromptManifestError(Exception):
     """manifest 配置非法 / 版本操作失败。"""
 
 
-# 全部受管 stage（渲染点：l2_extraction.py / l3_adjudicate.py）
+# 全部受管 stage（渲染点：l2_extraction.py / l3_adjudicate.py / research_pass.py）
 # 2026-11-05：tier0_summary 已随 D-79 砍除（整模块退役，不是关闭）
-STAGES = ("l1_extraction", "l1_conflict", "l2_scene")
+# 2026-12-02：T-439 新增 l1_research（零记忆二次提取，research pass）
+STAGES = ("l1_extraction", "l1_research", "l1_conflict", "l2_scene")
 
 # 各 stage 必备占位符（publish 时校验，防发布残缺模板）
 STAGE_PLACEHOLDERS = {
     "l1_extraction": ["{{conversation}}", "{{dimensions}}"],
+    # T-439：调研结论提取（{{max_pages}} 限制单块最多产出的页数）
+    "l1_research": ["{{conversation}}", "{{max_pages}}"],
     "l1_conflict": ["{{new_memories}}", "{{candidates}}"],
     "l2_scene": ["{{new_memories}}", "{{existing_scenes}}", "{{max_scenes}}"],
     # T-149②：聚合答案三模板（answer 操作）

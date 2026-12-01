@@ -15,6 +15,10 @@ stages:
     active: v029
     ab:
       enabled: false
+  l1_research:
+    active: v001
+    ab:
+      enabled: false
   l1_conflict:
     active: v004
     ab:
@@ -178,6 +182,13 @@ versions:
     sha256: 7d5849486c326abc191e0171d086b907bcccb88ec4a18ed8ca6a13d4a48f6fa5
     created_at: '2026-11-29T00:00:00Z'
     note: 本地提炼档配套提示词（2026-11-29 转正，T-452）：以训练同款 teacher v0.4 为底，补三处——① 软遗忘 forget 条款（训练集未见，A/B 实测遗忘判定 2/5→5/5）；② {{dimensions}} 替换原 10 维硬编码（注册表当时 13 维，2026-12-02 D21-20 后为 11 维）；③ {{sunk_refs}} 已入池清单；并去掉生产渲染器不支持的 {{active_role}}。真实链路验证：6 份生产会话副本在测试环境重放，type_axis/scope 非空 100%、零云端调用（见 docs/plans/验收-本地提炼档-20261129.md）；本地档用 refine.local_model.prompt_version 钉死本版。
+    status: approved
+  l1_research:
+  - version: v001
+    file: versions/l1_research/v001.txt
+    sha256: 1bbe3f17bd0576b27da88d54a264979b0568bf28b1dc959e3923ed866e081907
+    created_at: '2026-12-02T03:30:00Z'
+    note: T-439 调研类会话二次提取（research pass）：零记忆的调研会话补抽知识页，输出 title/summary/claims/tags/confidence；claims 必须带原文证据句，无证据即丢弃。默认关闭，由 refine.research_pass.enabled 灰度开启。
     status: approved
   l1_conflict:
   - version: v001

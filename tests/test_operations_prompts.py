@@ -204,10 +204,13 @@ def test_prompts_metrics_returns_operation_result_ok(app):
 # ---------- 2. HTTP 形态字段完整 ----------
 
 def test_list_data_shape_default_working(ops_env):
-    """默认 @working：4 stage，每段字段齐全，active=@working，versions 空。"""
+    """默认 @working：4 stage（T-439 增 l1_research），每段字段齐全，active=@working，versions 空。"""
     data = prompts_list().data
     assert list(data.keys()) == LIST_TOP_KEYS
-    assert len(data["stages"]) == 3
+    assert len(data["stages"]) == 4
+    assert {s["stage"] for s in data["stages"]} == {
+        "l1_extraction", "l1_research", "l1_conflict", "l2_scene",
+    }
     for stage in data["stages"]:
         assert list(stage.keys()) == LIST_STAGE_KEYS
     l2_extraction = next(s for s in data["stages"] if s["stage"] == "l1_extraction")
@@ -304,7 +307,7 @@ def test_http_list_contract_unchanged(client):
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert list(body.keys()) == LIST_TOP_KEYS
-    assert len(body["stages"]) == 3
+    assert len(body["stages"]) == 4
     l2_extraction = next(s for s in body["stages"] if s["stage"] == "l1_extraction")
     assert list(l2_extraction.keys()) == LIST_STAGE_KEYS
     assert l2_extraction["active"] == "v001"

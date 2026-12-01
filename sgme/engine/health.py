@@ -581,6 +581,59 @@ def check_care_scan(
     return info
 
 
+def check_research_pass(
+    mem_conn: sqlite3.Connection,
+    window_hours: int = 24,
+) -> dict:
+    """research pass 近 N 小时产出计数（T-439 §三.5 观测）。
+
+    设计稿要求 health 增计数：从 ``refine_runs``（stage='l1_research'）的
+    ``action_counts.research_pass`` 聚合 candidates/pages/merged/dropped。
+    只读、带 try/except——refine_runs 缺失或单行 JSON 损坏不阻塞心跳。
+    """
+    try:
+        hours = max(1, int(window_hours))
+    except (TypeError, ValueError):
+        hours = 24
+    since = (
+        datetime.now(timezone.utc) - timedelta(hours=hours)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = {
+        "window_hours": hours,
+        "runs": 0,
+        "candidates": 0,
+        "pages": 0,
+        "merged": 0,
+        "dropped": 0,
+        "error": None,
+    }
+    try:
+        rows = mem_conn.execute(
+            "SELECT action_counts FROM refine_runs"
+            " WHERE stage='l1_research' AND started_at >= ?",
+            (since,),
+        ).fetchall()
+    except sqlite3.Error as e:
+        out["error"] = str(e)
+        return out
+    for row in rows:
+        try:
+            data = json.loads(row[0] or "{}")
+        except (TypeError, ValueError):
+            continue
+        rp = data.get("research_pass") if isinstance(data, dict) else None
+        if not isinstance(rp, dict):
+            continue
+        try:
+            out["runs"] += 1
+            for key in ("candidates", "pages", "merged", "dropped"):
+                out[key] += int(rp.get(key) or 0)
+        except (TypeError, ValueError):
+            # 单行脏数据只跳过该行的数值累加，不影响心跳
+            continue
+    return out
+
+
 def check_heartbeat(
     mem_conn: sqlite3.Connection,
     session_conn: sqlite3.Connection,
@@ -597,7 +650,8 @@ def check_heartbeat(
     - anomaly_warn 发布失败仅日志，不抛异常
     - T-210：care 扫描产出水位超阈值（默认 25h）→ 额外发 source=care_scan_stalled
       的 anomaly_warn（不翻转 heartbeat_ok）
-    - 返回字段：llm / refinement / queue_depth / heartbeat_ok / stalled / care_scan
+    - T-439：research_pass 附加字段 = 近 24h 二次提取产出计数（只观测，不翻转 heartbeat_ok）
+    - 返回字段：llm / refinement / queue_depth / heartbeat_ok / stalled / care_scan / research_pass
     """
     llm_info = check_llm_available(cfg, client=client)
     # 有意停机（refine.paused）不算停摆：变更冻结窗口内不应刷 anomaly_warn
@@ -698,6 +752,9 @@ def check_heartbeat(
             },
         )
 
+    # ---- T-439：research pass 产出计数（只观测，不翻转 heartbeat_ok） ----
+    research_pass = check_research_pass(mem_conn)
+
     # 异常时发布 anomaly_warn（不抛异常）
     if not heartbeat_ok:
         payload: dict[str, Any] = {
@@ -749,4 +806,6 @@ def check_heartbeat(
         "queue_alert_threshold": queue_threshold,
         # T-210 新增（附加字段）：care 扫描产出水位（ok/stale/never_scanned/disabled）
         "care_scan": care_scan,
+        # T-439 新增（附加字段）：research pass 近 24h 产出计数
+        "research_pass": research_pass,
     }

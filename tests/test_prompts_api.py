@@ -79,11 +79,11 @@ def client(app):
 # ---------- list ----------
 
 def test_prompts_list_default_working(client):
-    """默认 @working：列出 3 stage，active=@working，versions 空。"""
+    """默认 @working：列出 4 stage（T-439 增 l1_research），active=@working，versions 空。"""
     resp = client.get("/v1/admin/prompts", headers=ADMIN_HEADERS)
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert len(body["stages"]) == 3
+    assert len(body["stages"]) == 4
     l2_extraction = next(s for s in body["stages"] if s["stage"] == "l1_extraction")
     assert l2_extraction["active"] == "@working"
     assert l2_extraction["ab"]["enabled"] is False

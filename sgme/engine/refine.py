@@ -225,6 +225,9 @@ class RefineResult:
     # 仅 background_automation；playground 只打标、照常提炼（该常量已废弃）。
     # None = 正常提炼。跳过时游标照常推进（原件保留、不重复扫），但**不进记忆池**。
     skipped_reason: str | None = None
+    # T-439（2026-12-02）：零记忆二次提取（research pass）统计；未触发为空 dict。
+    # 键：enabled/skipped_reason/candidates/pages/merged/dropped/errors/chunks。
+    research_pass: dict = field(default_factory=dict)
 
 
 #: 自注入画像块（dsh/hermes 把 Tier0 画像当 user 消息写进原件时的标记）
@@ -769,6 +772,10 @@ def refine_file(
         except Exception:  # noqa: BLE001
             pass
 
+    # T-439（2026-12-02）：剪枝后正文长度——research pass 的「内容够不够」门槛。
+    # 工具输出/系统注入已剔除，这里的字符数代表真正可供二次提取的会话正文。
+    pruned_chars = sum(len(getattr(_m, "content", "") or "") for _m in incremental)
+
     # 回合感知分块：剪枝后消息按「user+回答」语义单元贪心填充分块，
     # 不拆散问答对（固定字符切块会切碎上下文导致提取无效）
     dimensions = cfg["dimensions"]
@@ -905,6 +912,37 @@ def refine_file(
         raw_memories, dimensions, mem_conn,
         file_id=file_id, seq_ts=seq_ts, sunk_refs=sunk_refs,
     )
+    # T-439（2026-12-02）：零记忆二次提取（research pass）。
+    # 触发条件全部满足才跑：开关开 + 本轮 0 记忆 + 剪枝后正文 ≥ min_chars +
+    # 块失败 0。产出落 wiki_pages 草稿（category=research/status=draft），
+    # **不进记忆池**——不放宽 memory 口径。旁路：任何异常只告警，不影响提炼结果。
+    try:
+        from sgme.engine import research_pass as research_pass_mod
+
+        rp_stats = research_pass_mod.maybe_run(
+            file_id=file_id,
+            memories_count=len(normalized_memories),
+            pruned_chars=pruned_chars,
+            failed_chunks=result.failed_chunks,
+            conversations=conversations,
+            mem_conn=mem_conn,
+            cfg=cfg,
+            agent_tag=rf.get("agent_id"),
+            client=client,
+        )
+        result.research_pass = rp_stats
+        if rp_stats.get("prompt_version"):
+            result.prompt_versions["l1_research"] = {
+                "stage": "l1_research", "version": rp_stats["prompt_version"],
+            }
+        if rp_stats.get("pages") or rp_stats.get("merged"):
+            logger.info(
+                "research pass file=%s：新建 %s 页 / 合并 %s 页 / 丢弃 %s（不进记忆池）",
+                file_id, rp_stats.get("pages"), rp_stats.get("merged"),
+                rp_stats.get("dropped"),
+            )
+    except Exception as e:  # noqa: BLE001 ——旁路，不阻塞提炼主链
+        logger.warning("research pass 调用失败（不影响提炼）file=%s: %s", file_id, e)
     # 2.1（2026-11-25）：occurred_at 已不再兜底写回——「时间不明」= NULL +
     # occurred_at_source='fallback' 是**合法状态**，不再是需要告警的异常。
     # 该计数只留 DEBUG 级供排查（原 WARNING 对正常 fallback 每批必发，误导排障）。

@@ -62,7 +62,7 @@ MEMORY_SORT_VALUES: tuple[str, ...] = ("updated_at", "occurred_at", "priority")
 DEFAULT_MEMORY_SORT: str = "updated_at"
 
 REFINE_STAGE_VALUES: tuple[str, ...] = (
-    "l1_extraction", "l1_conflict", "l2_scene",
+    "l1_extraction", "l1_research", "l1_conflict", "l2_scene",
     # D-79（2026-11-05）：tier0_summary 写侧已砍，生产库里仍有 2 万+ 条历史行；
     # 保留该过滤值**仅供历史数据查询**（删掉会让历史行无法按 stage 过滤）。
     "tier0_summary",
