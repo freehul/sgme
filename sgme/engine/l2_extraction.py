@@ -1135,6 +1135,22 @@ def extract_memories(
             fallback_llm_cfg=fallback_llm_cfg,
             fallback_max_attempts=fallback_max_attempts,
         )
+        # 本地档长块静默空产出（2026-12-01，关闭云端回退的前置条件）：重试耗尽
+        # 仍空 + 块长超「有意空」门槛 → 计块级失败，交上层闸门/补跑队列，不再静默
+        # refined（此前空结果当合法产出，该块内容永久丢失；实测 12.6% 块静默空）。
+        if (not memories and empty_retry_max_attempts is not None
+                and len(chunks[0]) >= EMPTY_RETRY_MIN_CONV_CHARS):
+            meta = dict(meta)
+            meta["chunk_failures"] = 1
+            meta["chunk_total"] = 1
+            meta["chunk_failure_details"] = [{
+                "index": 0,
+                "chunk_sha": chunk_sha(chunks[0]),
+                "text": chunks[0],
+                "error": "empty_output（本地档长块静默空产出，重试已耗尽）",
+            }]
+            logger.warning("L1 单块空产出（本地档，%d 字符）：计块级失败，交补跑队列",
+                           len(chunks[0]))
         _tag_chunk_ts(memories, chunk_ts[0] if chunk_ts else None)
         return memories, provider, meta
 
@@ -1183,6 +1199,20 @@ def extract_memories(
                 seen_contents.add(key)
                 _tag_chunk_ts([m], chunk_ts[idx] if chunk_ts and idx < len(chunk_ts) else None)
                 all_memories.append(m)
+        # 本地档长块静默空产出（2026-12-01）：重试耗尽仍空 + 块长超「有意空」
+        # 门槛 → 计失败块（error 前缀 empty_output），与解析失败同口径入补跑队列。
+        # 云端档（empty_retry_max_attempts=None）保持 T-433 语义：空是合法产出。
+        if (not memories and empty_retry_max_attempts is not None
+                and len(chunk) >= EMPTY_RETRY_MIN_CONV_CHARS):
+            failed_details.append({
+                "index": idx,
+                "chunk_sha": chunk_sha(chunk),
+                "text": chunk,
+                "error": "empty_output（本地档长块静默空产出，重试已耗尽）",
+            })
+            failed_chunks += 1
+            logger.warning("L1 块 %d/%d 空产出（本地档，%d 字符）：计失败块入补跑队列",
+                           idx + 1, len(chunks), len(chunk))
     logger.info("L1 分块合并: 原始 %d 块 → 去重后 %d 条记忆（失败块 %d）",
                 len(chunks), len(all_memories), failed_chunks)
     # T-435（2026-11-22）：只有「确有块失败」才允许判死。
@@ -1190,7 +1220,15 @@ def extract_memories(
     # 也当成「全部分块失败」→ RefineError → record_refine_failure(terminal=True)
     # → 文件永久 status='error'，重跑命中同结果永远复现（生产实测 22 个真实会话卡死）。
     # 空结果本身是合法产出（单块路径一直如此），交给 commit_refine 收敛为 refined。
-    if not all_memories and failed_chunks:
+    # 2026-12-01 扩展：失败**全为**「本地长块静默空产出」时不判死——本地模型异常
+    # 时每轮复现同样空结果，判死只会白耗 terminal 失败额度；改由闸门按
+    # chunk_failures 拦截（不推进游标）+ 补跑队列接管。存在非空失败（解析/网络）
+    # 且零记忆时仍判死（T-433 反向语义不变）。
+    empty_failures = sum(
+        1 for d in failed_details
+        if str(d.get("error") or "").startswith("empty_output")
+    )
+    if not all_memories and failed_chunks > empty_failures:
         raise RefineError(
             f"L1 分块失败（{failed_chunks}/{len(chunks)} 块）且未提取到任何记忆"
         )

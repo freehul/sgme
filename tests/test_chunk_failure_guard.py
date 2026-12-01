@@ -101,6 +101,95 @@ def test_extract_memories_partial_failure_all_empty_still_raises(monkeypatch):
         l2_extraction.extract_memories(["块一", "块二"], DIMS, LLM_CFG, chunk_retry_times=0)
 
 
+# ---------- 本地档长块静默空产出（2026-12-01，关闭云端回退的前置条件） ----------
+
+LONG_TEXT = "用户说今天天气很好，还聊了显存调优。" * 30  # >200 字符，非「有意空」
+
+
+def test_local_long_empty_chunk_counts_failure_single(monkeypatch):
+    """本地档 + 长块 + 重试耗尽仍空 → 计块级失败（单块路径），交上层闸门/补跑队列。
+
+    背景：本地模型实测 12.6% 块静默空产出；此前空结果被当合法产出，文件照常
+    标 refined → 该块内容永久静默丢失。云端回退一旦关闭，本地空块必须可追踪。
+    """
+    def fake_chunk(chunk, dimensions, llm_cfg, **kwargs):
+        return [], "lmstudio", {"stage": "l1_extraction", "version": "v029", "variant": None}
+
+    monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
+    memories, _provider, meta = l2_extraction.extract_memories(
+        [LONG_TEXT], DIMS, LLM_CFG, chunk_retry_times=0,
+        empty_retry_max_attempts=1,  # 本地档标志（refine 只给本地档传）
+    )
+    assert memories == []
+    assert meta["chunk_failures"] == 1
+    assert meta["chunk_total"] == 1
+    assert meta["chunk_failure_details"][0]["error"].startswith("empty_output")
+
+
+def test_local_long_empty_chunk_counts_failure_multi(monkeypatch):
+    """多块路径：一块空（本地长块）+ 一块有记忆 → 记忆保留、失败计数、不抛错。"""
+    calls = {"n": 0}
+
+    def fake_chunk(chunk, dimensions, llm_cfg, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [], "lmstudio", {"stage": "l1_extraction", "version": "v029", "variant": None}
+        return [GOOD_MEM], "lmstudio", {"stage": "l1_extraction", "version": "v029", "variant": None}
+
+    monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
+    memories, _provider, meta = l2_extraction.extract_memories(
+        [LONG_TEXT, "块二"], DIMS, LLM_CFG, chunk_retry_times=0,
+        empty_retry_max_attempts=1,
+    )
+    assert len(memories) == 1  # 成功块的记忆保留
+    assert meta["chunk_failures"] == 1
+    assert meta["chunk_total"] == 2
+
+
+def test_local_all_empty_long_chunks_no_raise(monkeypatch):
+    """本地档全块静默空 → 不判死（不抛 RefineError），计失败交闸门拦截。
+
+    与 T-433 的云端档语义区分：云端「零记忆」是合法产出；本地长会话全空是
+    模型/提示词异常，必须拦下重跑——但不能用 terminal 判死（会白耗失败额度）。
+    """
+    def fake_chunk(chunk, dimensions, llm_cfg, **kwargs):
+        return [], "lmstudio", {"stage": "l1_extraction", "version": "v029", "variant": None}
+
+    monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
+    memories, _provider, meta = l2_extraction.extract_memories(
+        [LONG_TEXT, LONG_TEXT], DIMS, LLM_CFG, chunk_retry_times=0,
+        empty_retry_max_attempts=1,
+    )
+    assert memories == []
+    assert meta["chunk_failures"] == 2
+
+
+def test_local_short_empty_chunk_stays_success(monkeypatch):
+    """本地档短块（<200 字符，寒暄/有意空）→ 不重复计数，保持合法空语义。"""
+    def fake_chunk(chunk, dimensions, llm_cfg, **kwargs):
+        return [], "lmstudio", {"stage": "l1_extraction", "version": "v029", "variant": None}
+
+    monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
+    _memories, _provider, meta = l2_extraction.extract_memories(
+        ["块一"], DIMS, LLM_CFG, chunk_retry_times=0,
+        empty_retry_max_attempts=1,
+    )
+    assert meta.get("chunk_failures", 0) == 0
+    assert meta.get("chunk_total", 1) == 1
+
+
+def test_cloud_empty_long_chunk_unchanged(monkeypatch):
+    """云端档（不传 empty_retry_max_attempts）行为零变化：长块空仍是合法产出。"""
+    def fake_chunk(chunk, dimensions, llm_cfg, **kwargs):
+        return [], "agnes", {"stage": "l1_extraction", "version": "v019", "variant": None}
+
+    monkeypatch.setattr(l2_extraction, "_extract_memories_chunk", fake_chunk)
+    _memories, _provider, meta = l2_extraction.extract_memories(
+        [LONG_TEXT], DIMS, LLM_CFG, chunk_retry_times=0,
+    )
+    assert meta.get("chunk_failures", 0) == 0
+
+
 # ---------- 提交闸 ----------
 
 def test_should_commit_blocks_on_failed_chunks():

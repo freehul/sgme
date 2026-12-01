@@ -230,7 +230,9 @@ def test_default_off_keeps_local_only_and_never_calls_cloud(
 
     assert res.status == "refined"
     assert res.memories == []
-    assert res.failed_chunks == 0
+    # 2026-12-01：本地长块空产出不再静默成功——计块级失败（上游闸门据此入
+    # 补跑队列/保持待重跑），这正是「关闭云端回退」的前置条件。
+    assert res.failed_chunks == 1
     # 现行空结果重试 3 次，全部本地；没有任何云端调用
     local_calls = [c for c in calls if c["provider"] == LOCAL_PROVIDER]
     assert len(local_calls) == 3
@@ -436,7 +438,7 @@ def test_fallback_max_attempts_one_calls_cloud_exactly_once(
     res = refine_mod.refine_file(fid, mem_conn, session_conn, cfg)
 
     assert res.status == "refined"
-    assert res.failed_chunks == 0
+    assert res.failed_chunks == 1, "本地长块空 + 云端预算耗尽 → 计块级失败（进补跑队列）"
     assert res.memories == []
     cloud_calls = [c for c in calls if c["provider"] != LOCAL_PROVIDER]
     assert len(cloud_calls) == 1, "fallback_max_attempts=1 → 只调一次云端"
@@ -458,7 +460,7 @@ def test_fallback_all_cloud_attempts_empty_keeps_local_result(
     res = refine_mod.refine_file(fid, mem_conn, session_conn, cfg)
 
     assert res.status == "refined", "云端耗尽不得把文件判错"
-    assert res.failed_chunks == 0
+    assert res.failed_chunks == 1, "本地长块空 + 云端全空 → 计块级失败（进补跑队列）"
     assert res.memories == [], "保持本地空结果（与开关关闭同口径）"
     cloud_calls = [c for c in calls if c["provider"] != LOCAL_PROVIDER]
     assert len(cloud_calls) == 3, "默认预算 3 次，试满即止"
