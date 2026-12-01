@@ -13,6 +13,7 @@ raw_files 是原始层索引：file_id → path/session/agent/时间/提炼游�
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
@@ -260,6 +261,54 @@ def update_content_hash(conn: sqlite3.Connection, file_id: str, content_hash: st
     return cur.rowcount > 0
 
 
+def _parse_segment_starts(raw: str | None, file_id: str) -> list[str]:
+    """解析 segment_starts 列（JSON 字符串数组）；空值/坏值 → 空列表（不炸主流程）。"""
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning(
+            "raw_files.segment_starts 非法 JSON（file_id=%s），按空列表处理", file_id
+        )
+        return []
+    if not isinstance(parsed, list):
+        logging.getLogger(__name__).warning(
+            "raw_files.segment_starts 非数组（file_id=%s），按空列表处理", file_id
+        )
+        return []
+    return [s for s in parsed if isinstance(s, str)]
+
+
+def append_segment_start(
+    conn: sqlite3.Connection, file_id: str, started_at: str
+) -> bool:
+    """登记一个已落盘追加段的起时刻（T-459 append 分段幂等）。
+
+    追加段不像首段那样新增 raw_files 行，起时刻只能落在 ``segment_starts``
+    （JSON 字符串数组）：append_l0 写盘前查本列，同段重试即整段跳过。
+    - 幂等：已登记则不改写（重复调用安全）。
+    - 存量行（迁移值 '[]'）与坏 JSON → 以本次为起点重建，不阻塞落盘。
+    - 返回 False 表示 file_id 行不存在（调用方 append 主流程已先确认，不应发生）。
+    """
+    cur = conn.execute(
+        "SELECT segment_starts FROM raw_files WHERE file_id=?", (file_id,)
+    )
+    row = cur.fetchone()
+    if row is None:
+        return False
+    starts = _parse_segment_starts(row[0], file_id)
+    if started_at in starts:
+        return True
+    starts.append(started_at)
+    conn.execute(
+        "UPDATE raw_files SET segment_starts=? WHERE file_id=?",
+        (json.dumps(starts, ensure_ascii=False), file_id),
+    )
+    conn.commit()
+    return True
+
+
 def list_by_status(conn: sqlite3.Connection, status: str = "new", limit: int = 100) -> list[dict]:
     """按状态列出文件（提炼 batch 扫描用）。"""
     cur = conn.execute(
@@ -364,6 +413,7 @@ def search_raw_files(
     conn: sqlite3.Connection,
     query: str,
     limit: int = 10,
+    agent_id: str | None = None,
 ) -> list[dict]:
     """L0 会话原文索引检索（ST-33 scope="sessions"；T-207 ① 扩展正文 FTS）。
 
@@ -383,6 +433,9 @@ def search_raw_files(
         conn: session.db 连接（v0.7 拆分后 raw_files 在 session.db，勿查 wiki.db）。
         query: 检索词（子串匹配；``%`` / ``_`` 按字面处理，防通配符注入）。
         limit: 返回条数上限。
+        agent_id: T-460 多 Agent scope 过滤主体（NULL 无主 / 'default' 共享 /
+            同 agent）；None=不过滤（scope 关闭时行为不变）。元数据与正文
+            两条路都在 SQL 内过滤，保证 LIMIT 前生效。
 
     Returns:
         list[dict]：file_id / session_key / agent_id / started_at / ended_at /
@@ -392,18 +445,26 @@ def search_raw_files(
     if not stripped:
         return []
     like = _like_contains(stripped)
+    scope_sql = ""
+    meta_params: list = [like, like, like, like]
+    if agent_id is not None:
+        from sgme.data.search import agent_scope_sql
+
+        scope_sql = " AND " + agent_scope_sql("agent_id")
+        meta_params.append(agent_id)
+    meta_params.append(int(limit))
     rows = conn.execute(
-        """
+        f"""
         SELECT file_id, session_key, agent_id, started_at, ended_at, status, path
         FROM raw_files
-        WHERE file_id LIKE ? ESCAPE '\\'
+        WHERE (file_id LIKE ? ESCAPE '\\'
            OR session_key LIKE ? ESCAPE '\\'
            OR agent_id LIKE ? ESCAPE '\\'
-           OR path LIKE ? ESCAPE '\\'
+           OR path LIKE ? ESCAPE '\\'){scope_sql}
         ORDER BY COALESCE(ended_at, started_at) DESC, file_id DESC
         LIMIT ?
         """,
-        (like, like, like, like, int(limit)),
+        meta_params,
     ).fetchall()
     results = [dict(r) for r in rows]
     # T-207 ①：正文 FTS 命中并入（raw_fts 命中的文件优先级更高——正文才是
@@ -414,18 +475,27 @@ def search_raw_files(
     try:
         from sgme.data.search import raw_fts as raw_fts_mod
 
-        body_hits = raw_fts_mod.search_raw_body(conn, stripped, limit=limit)
+        body_hits = raw_fts_mod.search_raw_body(
+            conn, stripped, limit=limit, agent_id=agent_id,
+        )
         if body_hits:
             meta_ids = {r["file_id"] for r in results}
             hit_ids = [h["file_id"] for h in body_hits]
-            ph = ",".join("?" * len(hit_ids))
+            ph = ", ".join("?" * len(hit_ids))
             score_by_id = {h["file_id"]: h["score"] for h in body_hits}
+            extra_params: list = list(hit_ids)
+            extra_scope = ""
+            if agent_id is not None:
+                from sgme.data.search import agent_scope_sql
+
+                extra_scope = " AND " + agent_scope_sql("agent_id")
+                extra_params.append(agent_id)
             extra = [
                 {**dict(r), "matched_in": "body", "score": score_by_id.get(r["file_id"])}
                 for r in conn.execute(
                     f"SELECT file_id, session_key, agent_id, started_at, ended_at, "
-                    f"status, path FROM raw_files WHERE file_id IN ({ph})",
-                    hit_ids,
+                    f"status, path FROM raw_files WHERE file_id IN ({ph}){extra_scope}",
+                    extra_params,
                 ).fetchall()
                 if r["file_id"] not in meta_ids
             ]

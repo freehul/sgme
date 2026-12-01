@@ -22,6 +22,7 @@
 
 幂等语义（继承 engine，调用方按返回的 data 理解）：
 - 同 session_key + 同 started_at → 不重复写，返回既有 file_id，``idempotent=True``
+  （T-459：首段与追加段同口径；追加段起时刻记入 raw_files.segment_starts）
 - 同 session_key + 不同 started_at → 追加到既有文件，status 重置为 "new"，
   ``appended=True``
 - 全新 session_key → 新建文件，status="new"

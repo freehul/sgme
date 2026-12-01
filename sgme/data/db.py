@@ -444,6 +444,9 @@ CREATE TABLE IF NOT EXISTS raw_files (
   agent_id TEXT, agent_model TEXT, started_at TEXT, ended_at TEXT, refined_at TEXT,
   last_refined_seq INTEGER, status TEXT NOT NULL DEFAULT 'new', size INTEGER,
   content_hash TEXT,
+  -- T-459（2026-12-02）：已落盘**追加段**的 started_at 列表（JSON 数组，不含首段——
+  -- 首段锚点仍是上面 started_at 列）。同段重试据此整段跳过，防 L0 重复追加。
+  segment_starts TEXT NOT NULL DEFAULT '[]',
   -- E3 失败熔断（2026-11-05）：连续提炼失败次数（成功路径清零）+ 最近失败原因。
   -- 达 refine.max_file_attempts → status='error' 终止 batch_scan 重扫；
   -- 体积闸（E4）写 last_error='file_too_large'。不新增 status 取值。
@@ -942,6 +945,8 @@ def connect_session(data_dir: str | Path | None = None) -> sqlite3.Connection:
     _migrate_raw_files_session_uniq(conn)
     # E3（2026-11-05）：失败熔断两列（fail_count / last_error），老库幂等补列
     _migrate_raw_files_fail_columns(conn)
+    # T-459（2026-12-02）：追加段起时刻（segment_starts，JSON 数组），老库幂等补列
+    _migrate_raw_files_segment_starts(conn)
     return conn
 
 
@@ -1534,6 +1539,27 @@ def _migrate_raw_files_fail_columns(conn: sqlite3.Connection) -> None:
     if "last_error" not in cols:
         conn.execute("ALTER TABLE raw_files ADD COLUMN last_error TEXT")
     conn.commit()
+
+
+def _migrate_raw_files_segment_starts(conn: sqlite3.Connection) -> None:
+    """老库迁移：raw_files 补 segment_starts 列（T-459 append 分段幂等，2026-12-02）。
+
+    背景：首段同参重试已幂等（started_at 比对 + (session_key, started_at) 唯一索引），
+    但「同 session_key、新 started_at」的追加段此前无条件写盘——重试同一段会重复
+    追加消息块。新列存**追加段**起时刻的 JSON 数组（首段仍由 started_at 列承载），
+    append_l0 写前查命中即整段跳过。
+
+    幂等：PRAGMA table_info 检查后 ALTER；列已存在则跳过。存量行回填 '[]'——
+    历史追加段的起时刻无法从文件还原，不做追溯（首段幂等不受影响）。
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(raw_files)").fetchall()]
+    if not cols:  # 表不存在 → 交给 SESSION_DDL 建表负责（防御，正常链路不会发生）
+        return
+    if "segment_starts" not in cols:
+        conn.execute(
+            "ALTER TABLE raw_files ADD COLUMN segment_starts TEXT NOT NULL DEFAULT '[]'"
+        )
+        conn.commit()
 
 
 def _migrate_raw_files_session_uniq(conn: sqlite3.Connection) -> None:
