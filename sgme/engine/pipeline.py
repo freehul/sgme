@@ -325,6 +325,9 @@ def _fallback_direct_store(
             dimension_ids=m.get("dimension_ids", m.get("dimensions", [])),
             sources=[(src_ref, "session")],
             prompt_version=prompt_version,
+            # 2.1（2026-12-01）：降级直存同样要落 occurred_at——此前缺失，库里留下
+            # 「extracted 来源 + NULL 时间」的矛盾行（test_time_fields_ingest 锁）。
+            occurred_at=m.get("occurred_at"),
             # D-43 闸门 A：planned/wished 的断言有效期（此前全仓无写入点）
             valid_to=m.get("valid_to"),
             extra={k: m[k] for k in ("type", "subject", "certainty", "derivation",

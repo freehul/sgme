@@ -45,6 +45,27 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _norm_utc_z(ts: str | None) -> str | None:
+    """occurred_at 落库兜底归一（§10.5 V3，缺陷 2，2026-12-01）。
+
+    与 `sgme.engine.l2_extraction._to_utc_z` 同逻辑的双实现——data 层禁 import
+    engine 层（模块边界），故在此内嵌；两处改动需保持同步（已有测试双锁）。
+    - 带偏移（+08:00/-05:00/Z）→ 转 UTC 输出 ``...Z``；
+    - 无偏移（naive）→ 视作已是 UTC（不猜本地时区）；
+    - 解析失败 → 原样返回（归一层不做数据守门，strip 后非空才用）。
+    """
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return s
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _uuid() -> str:
     return str(uuid.uuid4())
 
@@ -318,7 +339,7 @@ def insert_memory(
     mid = memory_id or _uuid()
     c_at = created_at or _now_iso()
     u_at = updated_at or c_at
-    o_at = occurred_at  # 2.1：不再 `or c_at` 兜底写回（docstring 口径）
+    o_at = _norm_utc_z(occurred_at)  # 2.1：不再 `or c_at` 兜底写回；§10.5 V3 统一 UTC
     # 维度标签可能是生成器：先固化，下面 scene_key 计算与标签写入都要用
     dimension_ids = list(dimension_ids)
     # D-53（2026-11-04）：scene_key = 主维度 : 来源类，在**落库同一事务前**算好写入。

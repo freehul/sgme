@@ -1601,6 +1601,11 @@ def _merge_memory(
     max_updated = new_mem.get("updated_at")
     # v0.5：occurred_at 同样取并集最大值（会话真实发生时刻）
     max_occurred = new_mem.get("occurred_at")
+    # V4（§10.5，2026-12-01）：时间取自候选行时，来源与精度必须**同行**跟候选——
+    # 不许出现「有时间 + fallback」的矛盾行（merge 之前只搬时间、两列留新记忆的
+    # fallback/unknown，库里留下 5,539+ 条 extract 时间挂 fallback 来源的历史脏数据）。
+    occ_source = new_mem.get("occurred_at_source")
+    occ_precision = new_mem.get("occurred_precision")
     for cid in candidate_ids:
         cand = memory_dao.get_memory(mem_conn, cid)
         if cand and cand.get("updated_at"):
@@ -1609,12 +1614,16 @@ def _merge_memory(
         if cand and cand.get("occurred_at"):
             if not max_occurred or cand["occurred_at"] > max_occurred:
                 max_occurred = cand["occurred_at"]
+                occ_source = cand.get("occurred_at_source")
+                occ_precision = cand.get("occurred_precision")
 
     merged_mem = {
         **new_mem,
         "content": merged_content,
         "updated_at": max_updated,
         "occurred_at": max_occurred,
+        "occurred_at_source": occ_source,
+        "occurred_precision": occ_precision,
     }
     new_id = _store_memory(
         mem_conn, merged_mem, dimensions, source_ref,

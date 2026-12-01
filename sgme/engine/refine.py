@@ -34,6 +34,10 @@ _drop_batch_alert_last_at: float = 0.0
 #: = l2_extraction 现行 max_attempts（3）→ 不配置时行为与改造前完全一致。
 DEFAULT_LOCAL_L1_MAX_RETRIES = 3
 
+#: V3 形态守门（§10.5，2026-12-01）：occurred_at 归一后必须为 UTC ...Z 形态；
+#: 脏串（"昨天下午"等）过 _to_utc_z 原样返回，此正则拦住 → 按时间不明处理。
+_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
 
 def _local_empty_retry_attempts(lm: dict | None) -> int:
     """读 ``refine.local_model.l1_max_retries``：本地档空结果最多问几次。
@@ -433,7 +437,13 @@ def normalize_memories(
         if src_ids:
             ts_list = [seq_ts[s] for s in src_ids if s in seq_ts]
             if ts_list:
-                occ_raw = max(ts_list)
+                # §10.5 V3（缺陷 2，2026-12-01）：入库前统一 UTC——L0 消息时间
+                # 可能带 +08:00 偏移（历史导入/异构适配器），字符串排序会错序；
+                # 归一化层转 Z 尾，stated_at 同源一并归一（chunk_t 提取侧已归一）。
+                occ_raw = l2_extraction._to_utc_z(max(ts_list))
+                # V3 形态守门：脏串（"昨天下午"）过 _to_utc_z 原样返回 → 时间不明
+                if occ_raw and not _UTC_Z_RE.match(occ_raw):
+                    occ_raw = None
         chunk_t = (rm.get("_chunk_ts") or "").strip() or None
         stated_at = occ_raw or chunk_t  # 消息级 → 块级，均为「陈述时刻」语义
         occ = occ_raw  # 2.1：occurred_at 只写「事件时间」，不再兜底写块时间
@@ -441,7 +451,7 @@ def normalize_memories(
         # 污染成看似精确的假时间），改由 stated_at 承载，读时排序/展示兜底。
         occ_source = "extracted" if occ else "fallback"
         seq_no = len(normalized_memories) + 1  # 同会话内事件序（refine 生成，单调）
-        normalized_memories.append({
+        mem = {
             "content": rm["content"],
             "memory_type": rm["memory_type"],
             "priority": rm["priority"],
@@ -450,7 +460,7 @@ def normalize_memories(
             "source_message_ids": src_ids,
             "stated_at": stated_at,
             "seq": seq_no,
-            "_occurred_at_source": occ_source,
+            "occurred_at_source": occ_source,
             "file_id": file_id,
             "occurred_at": occ,
             "supersedes": rm.get("supersedes", []),
@@ -480,7 +490,13 @@ def normalize_memories(
                 {"kind": r.kind, "ref_id": r.ref_id}
                 for r in sinking_mod.link_targets(rm.get("content") or "", sunk_refs)
             ],
-        })
+        }
+        # V4（§10.5，2026-12-01）：occurred_at 空 = 时间不明 → precision 只能是
+        # approx（模型给了约略区间则保留）或 unknown——day/exact 等精度不许留在
+        # 空时间上（透传白名单会把模型原值带进来，这里统一收口）。
+        if not occ and mem.get("occurred_precision") != "approx":
+            mem["occurred_precision"] = "unknown"
+        normalized_memories.append(mem)
     return normalized_memories, batch_stats
 
 

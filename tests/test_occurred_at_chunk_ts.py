@@ -105,7 +105,7 @@ def test_normalize_falls_back_to_chunk_ts(cfg, mem_conn):
     # 块时间改由 stated_at 承载（消息级 → 块级），读时排序/展示兜底。
     assert normalized[0]["occurred_at"] is None
     assert normalized[0]["stated_at"] == "2026-10-01T10:00:00Z"
-    assert normalized[0]["_occurred_at_source"] == "fallback"
+    assert normalized[0]["occurred_at_source"] == "fallback"
     assert normalized[0]["seq"] == 1, "seq 由 refine 生成（同会话单调）"
 
 
@@ -118,7 +118,7 @@ def test_source_message_ids_win_over_chunk_ts(cfg, mem_conn):
     # 精确消息时间 = 事件时间（extracted），块时间退居 stated_at
     assert normalized[0]["occurred_at"] == "2026-09-01T08:00:00Z"
     assert normalized[0]["stated_at"] == "2026-09-01T08:00:00Z"
-    assert normalized[0]["_occurred_at_source"] == "extracted"
+    assert normalized[0]["occurred_at_source"] == "extracted"
 
 
 def test_no_chunk_ts_leaves_none(cfg, mem_conn):
@@ -129,7 +129,7 @@ def test_no_chunk_ts_leaves_none(cfg, mem_conn):
     )
     assert normalized[0]["occurred_at"] is None
     assert normalized[0]["stated_at"] is None
-    assert normalized[0]["_occurred_at_source"] == "fallback"
+    assert normalized[0]["occurred_at_source"] == "fallback"
 
 
 def test_seq_monotonic_within_session(cfg, mem_conn):
@@ -181,3 +181,56 @@ def test_refine_file_uses_message_time_not_wall_clock(
     # 2.1：无 source_message_ids → occurred_at 保持 None；消息时间进 stated_at
     assert result.memories[0]["occurred_at"] is None
     assert result.memories[0]["stated_at"] == "2026-11-05T10:01:00Z"
+
+
+# ---------------------------------------------------------------- UTC 归一（§10.5 V3 硬规则）
+
+def test_normalize_converts_offset_to_utc(cfg, mem_conn):
+    """§10.5 V3：occurred_at 非空时不得含 +08:00 偏移，归一化层转 Z 尾。
+
+    stated_at 与 occurred_at 同源（消息级时刻），一并归一。
+    """
+    raw = [_mem(src_ids=[5], chunk_ts="2026-10-01T10:00:00+08:00")]
+    normalized, _ = refine_mod.normalize_memories(
+        raw, cfg["dimensions"], mem_conn, file_id="f1",
+        seq_ts={5: "2026-09-01T08:00:00+08:00"}, sunk_refs=[],
+    )
+    assert normalized[0]["occurred_at"] == "2026-09-01T00:00:00Z"
+    assert normalized[0]["stated_at"] == "2026-09-01T00:00:00Z"
+    assert "+08:00" not in normalized[0]["occurred_at"]
+
+
+def test_store_memory_normalizes_offset_utc(mem_conn):
+    """memory_dao 兜底（缺陷 2）：任何路径传带偏移时间落库，读回必须是 Z 尾。
+
+    设计文档 §10.5「occurred_at 写入即归一 UTC」——落库出口唯一
+    （insert_memory），兜底归一防非 refine 路径（补导入等）带偏移混写。
+    """
+    mid = memory_dao.insert_memory(
+        mem_conn,
+        content="时间归一兜底",
+        memory_type="fact", priority=50, time_velocity="static", ttl_days=90,
+        dimension_ids=[], sources=[("test", "session")],
+        prompt_version="v-test",
+        occurred_at="2026-09-01T08:00:00+08:00",
+    )
+    row = mem_conn.execute(
+        "SELECT occurred_at FROM memories WHERE memory_id=?", (mid,),
+    ).fetchone()
+    assert row["occurred_at"] == "2026-09-01T00:00:00Z"
+
+
+def test_store_memory_keeps_naive_as_utc(mem_conn):
+    """naive 时间戳（无偏移）视作已是 UTC（不猜本地时区），补 Z 尾。"""
+    mid = memory_dao.insert_memory(
+        mem_conn,
+        content="naive 时间视作 UTC",
+        memory_type="fact", priority=50, time_velocity="static", ttl_days=90,
+        dimension_ids=[], sources=[("test", "session")],
+        prompt_version="v-test",
+        occurred_at="2026-09-01T08:00:00",
+    )
+    row = mem_conn.execute(
+        "SELECT occurred_at FROM memories WHERE memory_id=?", (mid,),
+    ).fetchone()
+    assert row["occurred_at"] == "2026-09-01T08:00:00Z"

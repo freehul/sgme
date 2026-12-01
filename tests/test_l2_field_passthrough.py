@@ -171,3 +171,47 @@ def test_store_memory_passes_extra(conns, monkeypatch):
     extra = captured.get("extra") or {}
     for key in ("type", "subject", "route", "feeling", "trait", "scene_key", "needs_review"):
         assert extra.get(key) == CASE_FIELDS[key], f"落库丢了 {key}"
+
+
+# ---------- 缺陷 1（2026-12-01）：occurred_at_source 键名透传锁 ----------
+# refine 归一化曾输出 `_occurred_at_source`（下划线前缀），落库白名单只认 `occurred_at_source`，
+# 生产库该列恒为 NULL。本用例**不向原始记忆注入该键**：注入会把生产链路上缺失的那一环掩盖掉
+# （test_2_1_whitelist_four_chain 正是因为注入而一直绿）。
+@pytest.mark.parametrize(
+    ("src_ids", "expect_source"),
+    [([], "fallback"), ([1], "extracted")],
+    ids=["无消息时间即时间不明", "有消息时间即 extracted"],
+)
+def test_refine_and_store_derives_occurred_at_source(conns, monkeypatch, src_ids, expect_source):
+    """归一化须以非下划线键派生 occurred_at_source，且 INSERT 读回非空。"""
+    cfg, mem, sess = conns
+    _seed(sess, file_id="f-t319-occsrc")
+    raw_memory = {
+        "content": "用户要求删除操作一律走回收站",
+        "dimensions": ["preferences"],
+        "memory_type": "persona",
+        "priority": 80,
+        "time_velocity": "static",
+        "source_message_ids": list(src_ids),
+        "occurred_at": None,
+        "supersedes": [],
+        "facts": [],
+        **CASE_FIELDS,
+    }
+    monkeypatch.setattr(
+        l2_extraction, "extract_memories",
+        lambda *a, **kw: ([raw_memory], "fake-provider",
+                          {"stage": "l1_extraction", "version": "v013", "variant": None}),
+    )
+    result = refine.refine_file("f-t319-occsrc", mem, sess, cfg)
+    assert result.status == "refined", result.error
+    m = result.memories[0]
+    assert "_occurred_at_source" not in m, "归一化不得再输出下划线前缀键（缺陷 1）"
+    assert m.get("occurred_at_source") == expect_source
+    mid = l3_adjudicate._store_memory(
+        mem, m, cfg["dimensions"], source_ref=None, prompt_version="v-test",
+    )
+    row = mem.execute(
+        "SELECT occurred_at_source FROM memories WHERE memory_id=?", (mid,),
+    ).fetchone()
+    assert row["occurred_at_source"] == expect_source, "落库列必须读回非空（缺陷 1：生产曾恒为 NULL）"
