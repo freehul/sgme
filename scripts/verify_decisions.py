@@ -62,11 +62,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 S = ROOT / "sgme"
 
-# 决策全集条数（D-1～D-96：D-38～D-42 与 D-81～D-84 保留未用；
+# 决策全集条数（D-1～D-97：D-38～D-42 与 D-81～D-84 保留未用；
 # D-85～D-93 = 三平面 9 项补编（G-3，2026-11-16）；D-86/88/89/90/92 已补断言（T-400 第四批），
 # 余 D-85/87/91/93 仍为人工验——见台账 §二 三档分类；
-# D-94～D-96 = 本地提炼档三项机制补编（T-452，2026-11-29），均已补断言）
-TOTAL_DECISIONS = 87
+# D-94～D-96 = 本地提炼档三项机制补编（T-452，2026-11-29），均已补断言；
+# D-97 = 技能真源切库（2026-12-02 用户定案），已补断言）
+TOTAL_DECISIONS = 88
 
 # 常用文件（断言按需取用；文件不存在 → 该断言判失败，并给出预期路径）
 FILES = {
@@ -522,7 +523,7 @@ def _(self):
     ]
 
 
-@check("D-53", "场景层取消（scene_key 替代聚合）", "done")
+@check("D-53", "场景层取消（scene_key 替代聚合）", "partial")
 def _(self):
     # 2026-11-04：scene_key 规则（data/scene_key.py）+ 落库钩子（memory_dao.insert_memory）
     # + 存量回填脚本 + 优先级列全部落地；2026-11-20 T-427 完成场景层退役
@@ -948,7 +949,7 @@ def _(self):
     ]
 
 
-@check("D-63", "LLM 成本计量", "done")
+@check("D-63", "LLM 成本计量", "partial")
 def _(self):
     # 已落地 = llm_usage_daily + 三阶段记账 + llm-cost 端点 + 告警线（cost_alert，只告警不停服）
     # + 三缺口收口（T-421，2026-11-18）：①backfill 入口（scripts/backfill_llm_usage.py，
@@ -1103,7 +1104,7 @@ def _(self):
     ]
 
 
-@check("D-89", "三平面 D5：自动写入落草稿态，检索默认不返回草稿", "done")
+@check("D-89", "三平面 D5：自动写入落草稿态，检索默认不返回草稿（skills 草稿态未落地）", "partial")
 def _(self):
     # 可判核心：routing 自动写 wiki 落 status='draft'（T2）→ wiki_dao.promote_page
     # 草稿转正（S4）→ 检索默认 WHERE status='active' 不返草稿。
