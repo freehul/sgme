@@ -127,3 +127,24 @@ rebuild-*/
 
 # 构建产物（2026-11-02 清理：历史误入库 218 个文件）
 build/
+
+# 2026-12-01 数据卫生：本地资源与未入库样本
+/models/
+/.cache/
+/eval/cases/multi_eval_v0.1.yaml
+/eval/cases/multi_syn_eval_v0.1.yaml
+/eval/cases/persona_synth_v0.1.yaml
+/eval/cases/real_holdout_v0.1.yaml
+/eval/cases/teacher_win_eval_v0.1.yaml
+/eval/cases/tech_eval_v0.1.yaml
+/eval/cases/p0_criteria_v0.2.yaml
+/eval/cases/persona_boundary_v0.1.yaml
+/eval/cases/persona_multiturn_v0.1.yaml
+/eval/cases/persona_role_v0.1.yaml
+/eval/cases/persona_role_v3.yaml
+/eval/prompts/
+/scripts/p0_*.py
+/scripts/eval_hf_chat.py
+/scripts/eval_qlora.py
+/scripts/train_qlora*.py
+/scripts/train_stage2.py
