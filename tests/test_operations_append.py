@@ -338,3 +338,32 @@ def test_redact_secrets_covers_bare_token_forms():
     digits = "1" * 64
     assert redact_secrets(f"id {digits}") == f"id {digits}"
     assert redact_secrets("token 只有说明文字") == "token 只有说明文字"
+
+
+# ---------- T-464：metadata 全链路脱敏（operations → pipeline → raw frontmatter） ----------
+
+def test_append_metadata_redacted_end_to_end(conns, cfg):
+    """T-464：HTTP/MCP 共用的 operations.append_l0 路径，metadata 敏感值不落 L0 盘。
+
+    raw/store.py 的 ``_format_frontmatter`` 是唯一 choke point（write_new_file 与
+    MCP 精简入口都汇到这里），本用例沿真实调用链断言盘上原文与解析结果。
+    """
+    res = _append(
+        conns, cfg, session_key="sess_md_redact",
+        metadata={
+            "app": "hermes",
+            "api_key": "test-placeholder-value",
+            "nested": {"note": "access_token abcdefghijklmnopqrstuvwxyz012345"},
+        },
+    )
+    assert res.ok, res.message
+
+    text = _raw_file_of(res).read_text(encoding="utf-8")
+    assert "test-placeholder-value" not in text
+    assert "abcdefghijklmnopqrstuvwxyz012345" not in text
+
+    parsed = raw_store.parse_file(res.data["file_id"])
+    meta = parsed.frontmatter["metadata"]
+    assert meta["app"] == "hermes"
+    assert meta["api_key"] == "<REDACTED>"
+    assert "<REDACTED>" in meta["nested"]["note"]

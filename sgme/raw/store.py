@@ -21,6 +21,10 @@ import yaml
 
 from sgme import config
 
+# T-464：脱敏模式表唯一真源已迁 sgme/sanitize.py；此处保留 redact_secrets 再导出，
+# 既有调用方（engine/pipeline.py、测试）零改动。
+from sgme.sanitize import redact_metadata, redact_secrets  # noqa: F401
+
 FORMAT_VERSION = 1
 
 # 消息块标题正则：行首 # 或 ##，后跟 ISO 时间 + role
@@ -32,79 +36,6 @@ _VALID_ROLES = {"user", "assistant", "tool", "system"}
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-# 明文密钥值模式：常见 API key 前缀 + 12+ 位字母数字/连字符/下划线
-# B196/F-6（2026-09-24）：补 agt_（register_agent 签发的注册 key）与 sgme_ 通用前缀——
-# 原白名单漏 agt_* 形态，注册 Agent Key 可原样写进原始层（已实测复现）。
-# T-275（EP-11 §八，2026-10-15）：与常见凭据前缀对齐——GitHub（ghp_/gho_/ghs_/ghu_/
-# github_pat_）、GitLab（glpat-）、Slack（xoxb-/xoxp-/xoxa-/xoxr-/xoxs-）、
-# AWS（AKIA/ASIA）、Google（AIza）、PyPI（pypi-）——此前实测这些形态不进擦除表。
-_SECRET_PATTERN = re.compile(
-    r"(?:sk-|ark-|agt_|sgme_admin_|sgme_agent_|sgme_"
-    r"|ghp_|gho_|ghs_|ghu_|github_pat_|glpat-|xoxb-|xoxp-|xoxa-|xoxr-|xoxs-"
-    r"|AKIA|ASIA|AIza|pypi-)[A-Za-z0-9_-]{12,}"
-)
-
-# 通用兜底（B196/F-6，2026-09-24 用户拍板带上）：keyword[:=]value 形态的密钥。
-# 阈值从严（值 ≥16 位、仅字母数字与 _-、两侧引号可选）——只擦值不擦变量名/正文描述，
-# 覆盖未来新增格式（新前缀 key、自定义 token 变量名等）。
-_GENERIC_SECRET_PATTERN = re.compile(
-    r"(?i)(\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password)\b\s*[:=]\s*[\"']?)"
-    r"([A-Za-z0-9_\-]{16,})"
-    r"([\"']?)"
-)
-
-
-def _redact_generic(m: "re.Match[str]") -> str:
-    """通用兜底替换：保留 keyword/分隔符与收尾引号，只擦值。"""
-    return f"{m.group(1)}<REDACTED>{m.group(3)}"
-
-
-# R3（2026-11-13）：裸 token 形态补漏——
-# ①「关键字 + 空白 + 高熵值」：原通用兜底只认 [:＝] 分隔，"token XXX" 空格形态漏擦。
-#    值阈值 20 位（高于通用兜底的 16，降低把「token 说明文字」误擦的概率）。
-_KEYWORD_SPACE_SECRET_PATTERN = re.compile(
-    r"(?i)(\b(?:access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer|token|secret)\b[ \t]+)"
-    r"([A-Za-z0-9_\-.]{20,})"
-)
-
-# ② 裸高熵十六进制串（≥48 位，且数字与 a-f 字母同时出现）——64/128 位十六进制
-#    key 的常见形态；阈值取 48 避开 git 40 位 commit hash 与 32 位 md5，
-#    降低误擦正常正文（提交号/摘要值）的风险。
-_HEX_SECRET_PATTERN = re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{48,}(?![0-9A-Za-z_])")
-
-
-def _redact_keyword_space(m: "re.Match[str]") -> str:
-    """关键字 + 空白形态替换：保留关键字与空白，只擦值。"""
-    return f"{m.group(1)}<REDACTED>"
-
-
-def _redact_hex(m: "re.Match[str]") -> str:
-    """裸十六进制替换：仅当同时含数字与 a-f 字母（真高熵）才擦。
-
-    纯数字长串（时间戳/ID）与纯字母串（全 a-f 的说明词）不处理，避免误伤。
-    """
-    value = m.group(0)
-    if re.search(r"\d", value) and re.search(r"[a-fA-F]", value):
-        return "<REDACTED>"
-    return value
-
-
-def redact_secrets(text: str) -> str:
-    """擦除文本中的明文密钥值，防工具输出带 key 进 L0。
-
-    覆盖四类形态：
-    - 前缀式 key（sk-/ark-/agt_/ghp_ 等，见 ``_SECRET_PATTERN``）；
-    - ``keyword[:=]value`` 通用兜底（B196/F-6）；
-    - ``关键字 + 空白 + 高熵值``（R3：``token XXX`` 空格形态）；
-    - 裸高熵十六进制串（R3：≥48 位且数字/字母混合）。
-    只擦值本身，不误伤变量名（DEEPSEEK_API_KEY / VOLC_API_KEY 等）与占位符说明。
-    """
-    text = _SECRET_PATTERN.sub("<REDACTED>", text)
-    text = _GENERIC_SECRET_PATTERN.sub(_redact_generic, text)
-    text = _KEYWORD_SPACE_SECRET_PATTERN.sub(_redact_keyword_space, text)
-    return _HEX_SECRET_PATTERN.sub(_redact_hex, text)
 
 
 # ---------- 数据结构 ----------
@@ -159,7 +90,9 @@ def _format_frontmatter(meta: dict) -> str:
         "started_at": meta["started_at"],
     }
     if meta.get("metadata"):
-        fm["metadata"] = meta["metadata"]
+        # T-464：metadata 与正文同口径——写盘前递归脱敏。原实现只在 pipeline 里
+        # 脱敏 content，metadata 里的 api_key/token/密码等原样进 frontmatter。
+        fm["metadata"] = redact_metadata(meta["metadata"])
     # yaml.safe_dump 保留中文（allow_unicode=True），禁用流式风格
     body = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False, default_flow_style=False)
     return f"---\n{body}---\n"

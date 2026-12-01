@@ -391,3 +391,57 @@ def test_upload_source_type_uses_uploads_subdir(raw_dir):
     )
     rel = store.relative_path("f-up", source_type="upload")
     assert "uploads" in rel.replace("\\", "/")
+
+
+# ---------- T-464 metadata 落盘脱敏 ----------
+
+def test_write_new_file_redacts_metadata_secrets(raw_dir):
+    """T-464：metadata 里的密钥值与敏感键不得原样落 frontmatter（递归、含嵌套结构）。"""
+    store.write_new_file(
+        file_id="f-md-redact", session_key="s-md-redact",
+        first_messages=[_msg("2026-08-04T10:00:00Z", "user", "hi")],
+        metadata={
+            "app": "hermes",
+            "api_key": "test-placeholder-value",
+            "nested": {
+                "token": "test-placeholder-value",
+                "note": "header sk-test-placeholder-0001",
+            },
+            "items": [
+                {"password": "test-placeholder-value"},
+                "access_token abcdefghijklmnopqrstuvwxyz012345",
+            ],
+        },
+    )
+    meta = store.parse_file("f-md-redact").frontmatter["metadata"]
+    assert meta["app"] == "hermes"                       # 普通键值不受影响
+    assert meta["api_key"] == "<REDACTED>"               # 敏感键整体替换
+    assert meta["nested"]["token"] == "<REDACTED>"
+    assert "sk-test-placeholder-0001" not in meta["nested"]["note"]
+    assert meta["items"][0]["password"] == "<REDACTED>"
+    assert "abcdefghijklmnopqrstuvwxyz012345" not in meta["items"][1]
+    # 落盘原文同样不得命中明文
+    text = store.file_path("f-md-redact").read_text(encoding="utf-8")
+    assert "test-placeholder-value" not in text
+    assert "abcdefghijklmnopqrstuvwxyz012345" not in text
+
+
+def test_write_new_file_keeps_benign_metadata_shape(raw_dir):
+    """T-464：脱敏是有损的「值替换」，不得改键名/类型——background_automation 语义保留。"""
+    store.write_new_file(
+        file_id="f-md-keep", session_key="s-md-keep",
+        first_messages=[_msg("2026-08-04T10:00:00Z", "user", "hi")],
+        metadata={"background_automation": True, "playground": 1, "tags": ["a", "b"]},
+    )
+    meta = store.parse_file("f-md-keep").frontmatter["metadata"]
+    assert meta == {"background_automation": True, "playground": 1, "tags": ["a", "b"]}
+
+
+def test_redact_metadata_returns_copy_without_mutating_input():
+    """T-464：递归脱敏返回新结构，不改调用方传入的 dict（请求体对象不得被就地改写）。"""
+    from sgme.sanitize import redact_metadata
+
+    src = {"api_key": "test-placeholder-value", "ok": "v"}
+    out = redact_metadata(src)
+    assert out == {"api_key": "<REDACTED>", "ok": "v"}
+    assert src == {"api_key": "test-placeholder-value", "ok": "v"}

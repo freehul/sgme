@@ -176,6 +176,18 @@ def test_search_note_truncates_and_flattens_whitespace():
     assert op.search_note("x", 0, None).endswith("top=-")
 
 
+def test_search_note_redacts_secrets_and_emails():
+    """T-464：note 是统计旁路——检索词里的密钥/邮箱不得原样落库。"""
+    note = op.search_note("配置 sk-test-placeholder-0001 怎么用", 2, "nas-ssh")
+    assert "sk-test-placeholder-0001" not in note
+    assert "<REDACTED>" in note
+    assert "hits=2" in note and "top=nas-ssh" in note
+
+    note2 = op.search_note("发给 user@example.com 的邮件", 1)
+    assert "user@example.com" not in note2
+    assert "<REDACTED>" in note2
+
+
 def test_extract_middleware_skill_call_routes():
     assert op.extract_middleware_skill_call(
         "/v1/skills/{name}/digest", {"name": "nas-ssh"}
@@ -470,6 +482,24 @@ def test_http_endpoint_search_records_note(skill_app, monkeypatch):
     row = _rows(mem_conn)[0]
     assert (row["layer"], row["skill"], row["caller"]) == ("search", "-", "default")
     assert row["note"] == "q=docker;hits=1;top=alpha-skill"
+
+
+def test_http_endpoint_search_note_redacted(skill_app, monkeypatch):
+    """T-464：真实端点链路（HTTP → operations → DAO）落库的 note 不含检索词里的密钥。"""
+    app, mem_conn = skill_app
+    monkeypatch.setattr(
+        "sgme.operations.skills.search_skills",
+        lambda *a, **k: [{"name": "alpha-skill", "score": 0.9}],
+    )
+    client = TestClient(app)
+    resp = client.get(
+        "/v1/skills/search", params={"q": "token abcdefghijklmnopqrstuvwxyz012345"},
+        headers=AGENT_HEADERS,
+    )
+    assert resp.status_code == 200
+    note = _rows(mem_conn)[0]["note"]
+    assert "abcdefghijklmnopqrstuvwxyz012345" not in note
+    assert note.startswith("q=token <REDACTED>")
 
 
 def test_http_endpoint_materialize_records_dest_kind(skill_app, monkeypatch):

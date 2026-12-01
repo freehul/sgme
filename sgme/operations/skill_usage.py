@@ -35,6 +35,7 @@ import sqlite3
 
 from sgme.data import skill_usage_dao
 from sgme.operations.errors import OperationResult
+from sgme.sanitize import redact_query
 
 #: 层白名单（与 data 层一致）
 LAYERS = skill_usage_dao.LAYERS
@@ -89,9 +90,11 @@ def dest_kind(dest_dir: str | None) -> str:
 def search_note(query: str, hits: int, top: str | None = None) -> str:
     """检索摘要（note）：``q=<检索词>;hits=<命中数>;top=<首条命中>``。
 
-    检索词截断到 ``QUERY_MAX`` 且折叠换行（note 是聚合列，不得被长输入撑大）。
+    T-464：检索词先过 :func:`sgme.sanitize.redact_query`（折叠空白 + 密钥擦除 +
+    邮箱打码）再截断到 ``QUERY_MAX``——note 是统计旁路，不需要保留检索词原值，
+    但必须能看出「搜了什么类型的东西」，故不存 hash。
     """
-    q = " ".join(str(query or "").split())[:QUERY_MAX]
+    q = redact_query(query)[:QUERY_MAX]
     return f"q={q};hits={int(hits)};top={top or '-'}"
 
 
