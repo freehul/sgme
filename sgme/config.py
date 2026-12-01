@@ -104,6 +104,9 @@ load_env_file()
 # v0.7 扩展模块默认配置（sgme.yaml 缺失时兜底）
 DEFAULT_WIKI_CONFIG = {
     "enabled": True,
+    # T-461：本地文件导入根目录白名单（绝对路径列表）。
+    # 空列表 = 拒绝任意路径的文件导入；仅 URL/文本来源不受影响。
+    "ingest_roots": [],
 }
 
 # 凭据模块默认兜底（EP-11 T-272）：**默认关**——安全模块 opt-in，升级不惊扰
@@ -249,6 +252,8 @@ def _parse_skills_section(user_cfg) -> dict:
             "write_enabled": sc.write_enabled,
             "hot_names": list(sc.hot_names),
             "nominations_retention_days": retention_days,
+            # T-462：L3 物化落盘服务端强制白名单（空 = deny）
+            "materialize_roots": list(sc.materialize_roots),
         }
         if isinstance(user_cfg, dict):
             for k, v in user_cfg.items():
@@ -1556,6 +1561,8 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
             "update_check": dict(DEFAULT_UPDATE_CHECK_CONFIG),
             "scene_gc": _merge_scene_gc_config(None),
             "credentials": _merge_credentials_config(None),
+            # T-461：wiki 段（ingest_roots 缺省空列表 = 拒文件导入）
+            "wiki": _merge_wiki_config(None),
             # 2.1（WP1）：剪枝参数与注入分层预算（缺省 = 现行口径，零回归）
             "prune": _merge_prune_config(None),
             "memory": _merge_memory_config(None),
@@ -1598,6 +1605,8 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
     raw["scene_gc"] = _merge_scene_gc_config(raw.get("scene_gc"))
     # credentials 段合并默认值（EP-11 凭据模块）
     raw["credentials"] = _merge_credentials_config(raw.get("credentials"))
+    # T-461：wiki 段合并默认值（ingest_roots 缺省空列表）
+    raw["wiki"] = _merge_wiki_config(raw.get("wiki"))
     # 2.1（WP1，2026-11-25）：prune 段（剪枝两处新行为）与 memory 段（注入分层预算）
     raw["prune"] = _merge_prune_config(raw.get("prune"))
     raw["memory"] = _merge_memory_config(raw.get("memory"))
@@ -1656,6 +1665,25 @@ def _merge_credentials_config(user_cfg: dict | None) -> dict:
         mf = user_cfg.get("max_file_bytes")
         if isinstance(mf, int) and not isinstance(mf, bool) and mf > 0:
             base["max_file_bytes"] = mf
+    return base
+
+
+def _merge_wiki_config(user_cfg: dict | None) -> dict:
+    """合并 wiki 段默认值与用户配置（T-461）。
+
+    - enabled：仅接受 bool，非法回退默认 True；
+    - ingest_roots：仅接受 list 中的非空字符串项；非法类型回退空列表
+      （空列表语义 = 拒绝任意本地文件导入，安全侧失败）。
+    """
+    base = dict(DEFAULT_WIKI_CONFIG)
+    base["ingest_roots"] = list(DEFAULT_WIKI_CONFIG["ingest_roots"])
+    if not isinstance(user_cfg, dict):
+        return base
+    if isinstance(user_cfg.get("enabled"), bool):
+        base["enabled"] = user_cfg["enabled"]
+    roots = user_cfg.get("ingest_roots")
+    if isinstance(roots, list):
+        base["ingest_roots"] = [x.strip() for x in roots if isinstance(x, str) and x.strip()]
     return base
 
 
@@ -2368,7 +2396,7 @@ def load_config(
         "role_life": _merge_role_life_config(sgme_cfg.get("role_life")),
         # D-70 记忆回指开关（inject 侧读 cfg["inject"]["last_mentions"]）
         "inject": _merge_inject_config(sgme_cfg.get("inject")),
-        "wiki": sgme_cfg.get("wiki", dict(DEFAULT_WIKI_CONFIG)),
+        "wiki": _merge_wiki_config(sgme_cfg.get("wiki")),
         "skills": sgme_cfg.get("skills", {"enabled": False}),
         "skills_hub": _merge_skills_hub_config(sgme_cfg.get("skills_hub")),
         # ST-36 M1：skills 管理模块配置（parse_skills_config 缺失/类型错误兜底全默认）

@@ -471,6 +471,21 @@ def ingest_wiki_source(
     if not source:
         raise api_error("ERR_INVALID_ARGS", "需提供 content/path/url 之一")
 
+    # T-461：入口同步校验（失败不创建任务）——本地文件走 wiki.ingest_roots 白名单，
+    # URL 走公网目标校验（私网/回环/link-local/云元数据拒绝）。后台线程内仍会再校验一次
+    # （纵深防御：不信任入口校验结果）。
+    from sgme.refinery.ingest import IngestError, validate_file_path, validate_url_target
+
+    wiki_cfg = (request.app.state.cfg or {}).get("wiki") or {}
+    ingest_roots = list(wiki_cfg.get("ingest_roots") or [])
+    try:
+        if payload.source_type == "file" and payload.path:
+            validate_file_path(payload.path, ingest_roots)
+        elif payload.source_type == "url" and payload.url:
+            validate_url_target(payload.url)
+    except IngestError as e:
+        raise api_error("ERR_INVALID_ARGS", str(e))
+
     conn = request.app.state.wiki_conn
     _recover_tasks_if_needed(conn)
 
@@ -493,7 +508,7 @@ def ingest_wiki_source(
             from sgme.refinery import refine
             from sgme.refinery.output import to_wiki_page
 
-            result = refine(source)
+            result = refine(source, ingest_roots=ingest_roots)
             if not result.ok:
                 ingest_dao.update_status(conn, task_id, status="error", error=result.error)
                 return

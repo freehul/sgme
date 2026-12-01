@@ -49,6 +49,16 @@ def _valid_json() -> str:
 class TestIngest:
     """输入处理：文本透传 / 文件 / URL / 异常。"""
 
+    @staticmethod
+    def _stub_public_dns(monkeypatch, ip: str = "93.184.216.34"):
+        """URL 用例固定 DNS 解析到公网地址（T-461 后 ingest 会先校验目标 IP）。"""
+        import ipaddress
+
+        monkeypatch.setattr(
+            ingest_mod, "_resolve_host_ips",
+            lambda host, port: [ipaddress.ip_address(ip)],
+        )
+
     def test_text_passthrough(self):
         """纯文本直接透传，元数据 source_type=text。"""
         text, meta = ingest("你好，世界")
@@ -113,6 +123,7 @@ class TestIngest:
             return FakeResp()
 
         monkeypatch.setattr(ingest_mod.httpx, "get", fake_get)
+        self._stub_public_dns(monkeypatch)
         text, meta = ingest("https://example.com/page")
         assert meta["source_type"] == "url"
         assert meta["title"] == "测试页面"
@@ -131,6 +142,7 @@ class TestIngest:
             text = "not found"
 
         monkeypatch.setattr(ingest_mod.httpx, "get", lambda url, **kwargs: FakeResp())
+        self._stub_public_dns(monkeypatch)
         with pytest.raises(IngestError, match="404"):
             ingest("https://example.com/missing")
 
@@ -142,6 +154,7 @@ class TestIngest:
             raise httpx.ConnectError("connection refused")
 
         monkeypatch.setattr(ingest_mod.httpx, "get", boom)
+        self._stub_public_dns(monkeypatch)
         with pytest.raises(IngestError, match="URL 拉取失败"):
             ingest("https://example.com/down")
 

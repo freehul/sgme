@@ -74,6 +74,7 @@ def refine(
     model_cfg: dict | None = None,
     rules: list[Any] | None = None,
     client: Any = None,
+    ingest_roots: list[str] | None = None,
 ) -> RefineryResult:
     """知识提炼统一入口：ingest → extract → validate → RefineryResult。
 
@@ -84,6 +85,8 @@ def refine(
         model_cfg: llm.yaml 配置；缺省自动加载。
         rules: 质量门规则列表；缺省 validate 默认规则（非空 + 最小长度）。
         client: 可复用的 httpx.Client（透传给降级链，可选）。
+        ingest_roots: 本地文件导入根目录白名单（T-461，wiki 入口注入
+            cfg.wiki.ingest_roots）；None = 库内部调用保持旧行为。
 
     Returns:
         RefineryResult：任一环节失败时 ok=False 且携带 error，不抛异常。
@@ -93,7 +96,7 @@ def refine(
     """
     # ---- ingest：输入处理 ----
     try:
-        text, metadata = ingest(source)
+        text, metadata = ingest(source, ingest_roots=ingest_roots)
     except IngestError as e:
         logger.warning("refine ingest 失败: %s", e)
         return RefineryResult.failure("unknown", str(e))
