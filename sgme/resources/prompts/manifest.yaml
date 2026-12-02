@@ -231,9 +231,9 @@ versions:
     note: T-292 提示词侧反斜杠约束（治本 P8）；示例路径用通用假值以符合数据卫生
   - version: v006
     file: versions/l1_conflict/v006.txt
-    sha256: 71315d143a3576772d544576279daa4a100316a4df7957def35efbb484aae068
+    sha256: 6581c48b84a1bdf58baeaf7e9bc529ff7615c09e18a965b4b1834bd1227ecf62
     created_at: '2026-12-02T08:07:00Z'
-    note: D21-21/D21-22 六动作：新增 confirm（同一事实再次出现，CONFIRM 先于近重复判定）
+    note: D21-21/D21-22 六动作：新增 confirm（同一事实再次出现，CONFIRM 先于近重复判定）；2026-12-03 T-483 补 confirm/update 边界三约束（confirm 仅限零增量/有新增量一律 update/candidate_ids 只填 1）
       与 pending_evidence（冲突/证据不足保留候审）。状态 candidate——l1_conflict 仍钉
       v004。2026-12-02 按 B257 完成三次重复对照（41 批 ×3，zhipu 主位代打；agnes 429）：
       v006 准确率 11.33/41 vs v004 16.67/41（−13.0pp，极差均 1），跨轮稳定率 90.2%；
