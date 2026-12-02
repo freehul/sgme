@@ -1,10 +1,14 @@
-"""operations/review.py：待审记忆队列操作层（设计决策 D-30，SGME 2.0）。
+"""operations/review.py：待审记忆队列操作层（设计决策 D-30；超期语义按 D21-22 改）。
 
 L2 提炼（D-23 二轮修订 P1-2）会对低置信度产物打 needs_review=1 的待审闸门：
 不进主注入块、不进人格证据，只在本队列可见，等待人工放行（approve）或
-拒绝（reject）；超期（默认 7 天）未处理的由 auto_resolve_expired 按
-**保守直存**消化——放行进库但在 notes 追加「未经人工确认」标记（去重），
-保证记忆池可溯源。
+拒绝（reject）。
+
+D21-22（2026-12-02）删除「7 天保守直存」：超期未处理的**不得**直接把
+needs_review 清零当成已放行（那等于自动升格为已确认）。只能按
+``l3_adjudicate.pending_evidence.expire_action`` 二选一：
+- ``low_weight``（默认）：certainty 转 ``inferred`` + priority 降到低权档，仍可注入；
+- ``discard``：软删（status='rejected'），可恢复、不物理删除。
 
 分层（v0.7 §7）：本模块不认识协议——不 import fastapi/mcp、不知道 HTTP 状态码；
 SQL 直接作用于 memories / memory_tags（不建新表，2.0 列由 data/db.py 迁移负责），
@@ -16,6 +20,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+from sgme import config as sgme_config
 from sgme.data import near_dup_dao
 from sgme.operations.errors import (
     ERR_INTERNAL,
@@ -32,8 +37,15 @@ DEFAULT_LIMIT: int = 50
 # 批量拒绝单次条数上限（D2，2026-11-05）：一页 30 条足矣，500 是防滥用的硬闸。
 MAX_BATCH_REJECT: int = 500
 
-# auto_resolve_expired 的保守直存标记（去重锚点：notes 中已有该串不重复追加）
-AUTO_RESOLVE_MARK: str = "未经人工确认"
+#: D21-22：PENDING_EVIDENCE 的 notes 标记（与 l3_adjudicate 同串——两层各留一份，
+#: 避免 operations 反向依赖 engine 的私有常量）。
+PENDING_EVIDENCE_MARK: str = "PENDING_EVIDENCE"
+#: 超期处置合法动作（配置/接口显式传参共同口径）
+PENDING_EVIDENCE_EXPIRE_ACTIONS: tuple[str, ...] = ("low_weight", "discard")
+#: 出厂默认从 config 单一真源取，避免 review/config 两处漂移
+_PE_DEFAULTS: dict = sgme_config.DEFAULT_L3_ADJUDICATE_CONFIG["pending_evidence"]
+DEFAULT_EXPIRE_ACTION: str = _PE_DEFAULTS["expire_action"]
+DEFAULT_LOW_WEIGHT_PRIORITY: int = int(_PE_DEFAULTS["low_weight_priority"])
 
 DEFAULT_RESOLVE_DAYS: int = 7
 
@@ -80,6 +92,10 @@ def list_pending(
     dimension: str | None = None,
 ) -> dict:
     """待审队列分页列表：needs_review=1 且 status='active'，按 created_at 倒序。
+
+    本队列 = 设计总纲 §10.3 的 **PENDING_EVIDENCE（记忆侧候审队列）**：
+    证据不足 / 低置信写入在此等补证，不进注入与检索。PENDING_ROUTE 走
+    routing_inbox（另一条队列），两者不混用。
 
     Args:
         conn: memory.db 连接。
@@ -294,54 +310,138 @@ def batch_reject(
     })
 
 
-# ---------- 操作 4：超期保守直存 ----------
+# ---------- 操作 4：超期转低权注入 / 丢弃（D21-22） ----------
+
+def _pending_evidence_settings(
+    cfg: dict | None, action: str | None
+) -> tuple[str, int]:
+    """解析超期处置动作与低权档（显式 action > 配置 > 出厂默认）。
+
+    - 显式 ``action`` 非法 → InvalidArgs（不许静默按默认执行）；
+    - 配置非法 → 回退出厂默认（config 合并层已校验，这里兜直调/脏配置）；
+    - ``low_weight_priority`` 只认 0–100 整数。
+    """
+    pe: dict = {}
+    try:
+        pe = (((cfg or {}).get("l3_adjudicate") or {}).get("pending_evidence") or {})
+        if not isinstance(pe, dict):
+            pe = {}
+    except AttributeError:
+        pe = {}
+
+    if action is not None:
+        act = str(action).strip()
+        if act not in PENDING_EVIDENCE_EXPIRE_ACTIONS:
+            raise InvalidArgs(
+                f"action 必须是 {'/'.join(PENDING_EVIDENCE_EXPIRE_ACTIONS)}: {action!r}"
+            )
+    else:
+        act = str(pe.get("expire_action") or DEFAULT_EXPIRE_ACTION).strip()
+        if act not in PENDING_EVIDENCE_EXPIRE_ACTIONS:
+            act = DEFAULT_EXPIRE_ACTION
+
+    raw_prio = pe.get("low_weight_priority", DEFAULT_LOW_WEIGHT_PRIORITY)
+    if isinstance(raw_prio, bool) or not isinstance(raw_prio, int) or not 0 <= raw_prio <= 100:
+        raw_prio = DEFAULT_LOW_WEIGHT_PRIORITY
+    return act, int(raw_prio)
+
 
 def auto_resolve_expired(
-    conn: sqlite3.Connection, days: int = DEFAULT_RESOLVE_DAYS
+    conn: sqlite3.Connection,
+    days: int = DEFAULT_RESOLVE_DAYS,
+    *,
+    action: str | None = None,
+    cfg: dict | None = None,
 ) -> dict:
-    """消化超期未处理的待审记忆（7 天无人工动作 → 保守直存）。
+    """消化超期未处理的待审记忆（D21-22：不得自动升格为已确认）。
 
-    策略（D-30）：不丢弃——放行进库（needs_review=0）但**追加「未经人工确认」
-    标记到 notes**（去重：已有该标记不重复追加），保证记忆池可溯源、后续可
-    按标记批量复查。created_at 早于 days 天前的待审记忆（needs_review=1，
-    不限 status——超期消化也应覆盖已被人工拒绝之外的异常态）视为超期。
+    超期 = ``needs_review=1`` 且 ``created_at`` 早于 days 天前。处置二选一
+    （``action`` 显式传入 > ``l3_adjudicate.pending_evidence.expire_action``）：
+
+    - ``low_weight``（默认）：转 ``inferred`` 低权注入——certainty='inferred'、
+      priority 降到 ``low_weight_priority``（只降不升）、updated_at 续期、
+      needs_review=0；**绝不写 confirmed**；
+    - ``discard``：软删——status='rejected' + reject_reason，可恢复、不物理删除。
+
+    原「7 天保守直存」（needs_review 清零即当已放行）已按 D21-22 删除：
+    该行为等同自动升格，违反「PENDING_EVIDENCE 超期不得自动升格」。
 
     Args:
         conn: memory.db 连接。
         days: 超期天数阈值，默认 7。
+        action: 显式处置动作（low_weight / discard）；None = 读配置。
+        cfg: 全量配置（HTTP/MCP 传入；None = 出厂默认）。
 
     Returns:
-        ``{"resolved": int}``——本次实际消化的记忆条数。
+        ``{"resolved", "action", "low_weight", "discarded"}``。
 
     Raises:
-        InvalidArgs: days < 1。
+        InvalidArgs: days < 1 或显式 action 非法。
     """
     if isinstance(days, bool) or not isinstance(days, int) or days < 1:
         raise InvalidArgs(f"days 必须 ≥ 1: {days!r}")
+    act, low_prio = _pending_evidence_settings(cfg, action)
 
     cutoff = _iso_days_ago(days)
     rows = conn.execute(
-        "SELECT memory_id, notes FROM memories "
+        "SELECT memory_id, notes, priority FROM memories "
         "WHERE needs_review = 1 AND created_at < ?",
         (cutoff,),
     ).fetchall()
 
+    now = _now_iso()
     resolved = 0
+    low_weight_n = 0
+    discarded_n = 0
     for r in rows:
+        mid = r["memory_id"]
         notes = r["notes"]
-        already_marked = notes is not None and AUTO_RESOLVE_MARK in str(notes)
-        if already_marked:
-            new_notes = notes
-        else:
-            stamped = f"[{_now_iso()}] {AUTO_RESOLVE_MARK}（超期 {days} 天保守直存）"
-            new_notes = _append_note(notes, stamped)
-        conn.execute(
-            "UPDATE memories SET needs_review = 0, notes = ? WHERE memory_id = ?",
-            (new_notes, r["memory_id"]),
+        if act == "discard":
+            marker = f"{PENDING_EVIDENCE_MARK} 超期：丢弃"
+            already_marked = notes is not None and marker in str(notes)
+            new_notes = notes if already_marked else _append_note(
+                notes,
+                f"[{now}] {marker}（超期 {days} 天，未经人工确认，软删可恢复）",
+            )
+            reason = (
+                f"{PENDING_EVIDENCE_MARK} 超期 {days} 天丢弃"
+                "（未经人工确认；软删可恢复）"
+            )
+            cur = conn.execute(
+                "UPDATE memories SET needs_review = 0, status = 'rejected', "
+                "rejected_at = ?, reject_reason = ?, notes = ? "
+                "WHERE memory_id = ? AND needs_review = 1",
+                (now, reason, new_notes, mid),
+            )
+            if cur.rowcount > 0:
+                discarded_n += 1
+                resolved += 1
+            continue
+
+        marker = f"{PENDING_EVIDENCE_MARK} 超期：转 inferred 低权注入"
+        already_marked = notes is not None and marker in str(notes)
+        new_notes = notes if already_marked else _append_note(
+            notes,
+            f"[{now}] {marker}（超期 {days} 天，未经人工确认）",
         )
-        resolved += 1
+        current_priority = r["priority"] if r["priority"] is not None else 50
+        target_priority = min(int(current_priority), low_prio)
+        cur = conn.execute(
+            "UPDATE memories SET needs_review = 0, certainty = 'inferred', "
+            "priority = ?, updated_at = ?, notes = ? "
+            "WHERE memory_id = ? AND needs_review = 1",
+            (target_priority, now, new_notes, mid),
+        )
+        if cur.rowcount > 0:
+            low_weight_n += 1
+            resolved += 1
     conn.commit()
-    return OperationResult.succeed({"resolved": resolved})
+    return OperationResult.succeed({
+        "resolved": resolved,
+        "action": act,
+        "low_weight": low_weight_n,
+        "discarded": discarded_n,
+    })
 
 
 # ---------- 操作 5-7：近似重复隔离区人工批复（2026-11-05，B313） ----------

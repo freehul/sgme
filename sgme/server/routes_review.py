@@ -8,7 +8,7 @@
     POST /v1/admin/review/{memory_id}/approve 放行（needs_review=0）
     POST /v1/admin/review/{memory_id}/reject  拒绝（status='rejected'）
     POST /v1/admin/review/batch-reject       批量拒绝（D2，一次请求处理整页）
-    POST /v1/admin/review/auto-resolve       手工触发超期自动消化（D-30 七天规则）
+    POST /v1/admin/review/auto-resolve       手工触发超期自动消化（D21-22：低权/丢弃）
 
 鉴权：全部 Depends(require_agent_key)——与 memory_reject 同档（require_agent_key 同时接受
 agent key 与 admin key，故 WebUI 用 admin key 亦可）。待审放行/拒绝属用户裁决，
@@ -132,17 +132,29 @@ def auto_resolve(
     body: dict | None = None,
     _: str = Depends(require_agent_key),
 ):
-    """手工触发超期自动消化（D-30：7 天未处理按保守直存消化）。
+    """手工触发超期自动消化（D21-22：转低权注入 / 丢弃，**不再保守直存**）。
 
-    Body：``days``（可选，默认 7）。梦境/定时任务也可调用。
+    Body：
+    - ``days``（可选，默认 7）；
+    - ``action``（可选，``low_weight`` / ``discard``；缺省读
+      ``l3_adjudicate.pending_evidence.expire_action``，出厂默认 low_weight）。
+
+    梦境/定时任务也可调用。鉴权与待审队列其余端点同档。
     """
     mem_conn: sqlite3.Connection = request.app.state.mem_conn
-    raw_days = (body or {}).get("days", 7)
+    b = body or {}
+    raw_days = b.get("days", 7)
     try:
         days = int(raw_days)
     except (TypeError, ValueError):
         days = 7
-    return run_operation(auto_resolve_operation, mem_conn, days=days)
+    action = b.get("action")
+    if action is not None and not isinstance(action, str):
+        action = str(action)
+    return run_operation(
+        auto_resolve_operation, mem_conn, days=days,
+        action=action, cfg=request.app.state.cfg,
+    )
 
 
 # ---------- 近似重复隔离区人工批复（2026-11-05，B313） ----------

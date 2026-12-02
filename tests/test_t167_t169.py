@@ -48,7 +48,7 @@ def test_exact_dup_check_ignores_non_active(mem_conn):
 
 
 def test_persist_short_circuits_exact_duplicate(mem_conn, monkeypatch):
-    """T-167 集成：persist_memories 对全池已有 content 的新记忆短路为 skip，不落库。"""
+    """T-167 集成（D21-21 改）：全池已有 content → CONFIRM（证据 +1），不新增行。"""
     conn, cfg = mem_conn
     from sgme.engine.l3_adjudicate import resolve_conflicts
 
@@ -56,6 +56,7 @@ def test_persist_short_circuits_exact_duplicate(mem_conn, monkeypatch):
         conn, content="重复内容：用户每天通勤 45 分钟", memory_type="fact",
         priority=70, time_velocity="static", ttl_days=90,
         dimension_ids=["skills"],
+        extra={"certainty": "tentative", "evidence_count": 0},
     )
     before = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
 
@@ -74,8 +75,11 @@ def test_persist_short_circuits_exact_duplicate(mem_conn, monkeypatch):
     )
     after = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
     assert after == before, "全池重复不应新增落库"
-    assert result.stored == [] and len(result.skipped) == 1
-    assert memory_dao.get_memory(conn, existing) is not None
+    assert result.stored == [] and result.skipped == []
+    assert result.confirmed == [existing], "全池同内容 = 同一事实再次出现 → CONFIRM"
+    row = memory_dao.get_memory(conn, existing)
+    assert row is not None and row["certainty"] == "confirmed"
+    assert row["evidence_count"] == 1
 
 
 # ---------- T-169：GET /v1/admin/refine/status ----------

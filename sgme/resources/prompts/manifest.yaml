@@ -217,6 +217,14 @@ versions:
     sha256: 9c90fd18d621a3e2ca7326fdfecf92137803f1803934bf418336b61763ee8390
     created_at: '2026-10-16T21:46:20Z'
     note: T-292 提示词侧反斜杠约束（治本 P8）；示例路径用通用假值以符合数据卫生
+  - version: v006
+    file: versions/l1_conflict/v006.txt
+    sha256: df9d5b9ea707f138f3d7dcfeec04fe312d53caa64c500ed14226105fbe64a47e
+    created_at: '2026-12-02T08:07:00Z'
+    note: D21-21/D21-22 六动作：新增 confirm（同一事实再次出现，CONFIRM 先于近重复判定）
+      与 pending_evidence（冲突/证据不足保留候审）。状态 candidate——l1_conflict 仍钉
+      v004；激活需按 B257 走 3 次重复对照，本批只登记不切换。
+    status: candidate
   l2_scene:
   - version: v001
     file: versions/l2_scene/v001.txt

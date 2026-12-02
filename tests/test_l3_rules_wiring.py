@@ -4,7 +4,7 @@
 2.0 的口径是先用规则消化「明显重复 / 明显改口 / 明显无关」，只有灰区付 LLM 成本。
 本文件守的是**接线**（规则层本身在 tests/test_l3_rules.py 已覆盖）：
 
-1. 精确重复 → 直接 skip，不送 LLM
+1. 精确重复 → 直接 confirm（同一事实再次出现，证据 +1），不送 LLM
 2. 显式改口（"改成…"）→ 直接 update（复用归档链，旧记忆归档不删除）
 3. 灰区 → 保留在 remaining_groups 里交 LLM
 4. 开关默认关：不配置 `l3.rules.enabled` 时行为与 1.x 完全一致
@@ -60,7 +60,7 @@ def test_exact_duplicate_decided_by_rules_without_llm(conn):
     decisions, remaining = l3_adjudicate._apply_l3_rules(
         conn, [_group(0, new, [cand])], set(), {},
     )
-    assert decisions[0].action == "skip"
+    assert decisions[0].action == "confirm", "精确重复 = 再次确认（D21-21）"
     assert remaining == [], "精确重复不该再送 LLM"
     assert old in decisions[0].candidate_ids
 
@@ -117,7 +117,7 @@ def test_rule_hits_recorded_as_separate_run(conn):
     cfg.setdefault("l3", {})["rules"] = {"enabled": True}
 
     decisions, remaining = l3_adjudicate._apply_l3_rules(conn, [_group(0, new, [cand])], set(), cfg)
-    assert 0 in decisions and decisions[0].action == "skip"
+    assert 0 in decisions and decisions[0].action == "confirm"
 
     # 记账挂在 resolve_conflicts 主流程里；这里直接驱动机函数验证落库形态
     l3_adjudicate._record_l3_rules_run(conn, "test-bucket", decisions, None)
@@ -127,7 +127,7 @@ def test_rule_hits_recorded_as_separate_run(conn):
     ).fetchall()
     assert len(rows) == 1, f"应恰好一条 l3_rules run，实际 {len(rows)}"
     assert rows[0]["memories_count"] == 1
-    assert _json.loads(rows[0]["action_counts"]) == {"rule_skip": 1}
+    assert _json.loads(rows[0]["action_counts"]) == {"rule_confirm": 1}
     assert rows[0]["status"] == "ok"
 
 

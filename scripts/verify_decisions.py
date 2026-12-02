@@ -125,7 +125,9 @@ FILES = {
     "search": S / "data" / "search" / "__init__.py",  # T-423：检索回填读取路径断言用
     "mcp_server": S / "mcp_server.py",
     "config": S / "config.py",
+    "config_watcher": S / "engine" / "config_watcher.py",
     "app": S / "server" / "app.py",
+    "routes_config": S / "server" / "routes_config.py",
     # 仓库级脚本/配置（决策断言需要，仍走同一套 has() 口径）
     "adapter_parity": ROOT / "scripts" / "adapter_parity.py",
     "parity_map": ROOT / "scripts" / "adapter_parity_map.yaml",
@@ -439,14 +441,18 @@ def _(self):
     ]
 
 
-@check("D-30", "人工裁决队列 + 七天保守消化 + 人工备注列", "done")
+@check("D-30", "人工裁决队列 + 超期低权/丢弃（D21-22）+ 人工备注列", "done")
 def _(self):
     # 已落地 = 待审队列/放行/拒绝/超期自动消化 + my_notes 独立列（T-423，2026-11-18）：
     # DDL+幂等迁移 / reject 落库（None 保留）/ 三读取路径（详情/列表/检索）透出；
     # 工作台纠错按钮属 D-31 记忆详情页（另卡，不影响本决策列落地）。
     return [
         ("待审列表操作", *has("review_ops", "def list_pending")),
-        ("超期保守直存", *has("review_ops", "def auto_resolve_expired")),
+        # D21-22（2026-12-02）：「7 天保守直存」已删除；断言改为新语义
+        # （超期转 inferred 低权注入 / 丢弃，不再把 needs_review 清零当放行）。
+        ("超期转低权/丢弃", *has(
+            "review_ops", "def auto_resolve_expired", "low_weight", "PENDING_EVIDENCE",
+        )),
         ("HTTP 待审端点", *has("routes_review", "/v1/admin/review/pending")),
         ("MCP 超期消化工具", *has("mcp_server", "review_auto_resolve")),
         ("my_notes 列 DDL + 幂等迁移", *has("db", "_migrate_memory_my_notes", "my_notes TEXT")),
@@ -469,8 +475,11 @@ def _(self):
     #    doc_reconcile；D-79 core 卡只有人工编辑+历史。承接=新任务或按 §30.11 卡片化重定义。
     no_importance = "importance" not in src("l3_rules") and "importance" not in src("l3_adjudicate")
     return [
-        ("① L3 只判与存量关系（四动作）",
-         *has("l3_rules", 'DecisionKind = Literal["store", "skip", "supersede", "llm"]')),
+        # 2026-12-02 并行泳道 D21-21 给 DecisionKind 增加 confirm（CONFIRM 动作），
+        # 原断言写死四值字符串过严；改为断言六个动作字面量齐全，仍然锁「只判存量关系」。
+        ("① L3 只判与存量关系（五动作）",
+         *has("l3_rules", "DecisionKind = Literal", '"store"', '"confirm"', '"skip"',
+               '"supersede"', '"llm"')),
         ("① L3 无重要性自评双分数", no_importance,
          "l3_rules/l3_adjudicate 均无 importance 自评" if no_importance else "命中 importance 自评"),
         ("① L2 route 承担价值判断（discard）",
@@ -854,12 +863,19 @@ def _(self):
 
 @check("D-78", "惊讶度先验（存同类型分位）", "partial")
 def _(self):
-    # 已落地 = surprise 列 + 分位映射 + 落库钩子；未落地 = 接 D-50 第五先验 / D-29 合并闸 /
-    # forget 豁免（§八第 23 条 ⬜ 缺口）
+    # 已落地 = surprise 列 + 分位映射 + 落库钩子；
+    # 2026-12-02 补齐三缺口：forget_request 豁免（永不计算/永不因低惊讶合并）、
+    # D-50 第五先验（只加分，ttl.meaning_anchor.surprise_bonus）、D-29 合并辅助判据
+    # （l3.rules.surprise_merge_gate，默认关待标定）。台账可评估升 done（待文档同批回写）。
     return [
         ("surprise 列", *has("db", '"surprise"')),
         ("分位映射", *has("surprise", "_percentile_of")),
         ("落库钩子", *has("surprise", "compute_for_store")),
+        ("forget_request 豁免 + 合并闸", *has("surprise", "FORGET_REQUEST_TYPE", "def merge_gate")),
+        ("D-29 合并动作接线", *has("l3_adjudicate", "_surprise_merge_verdict", "surprise_merge_gate")),
+        ("forget 落库口不写 surprise", *has("l3_adjudicate", "extra.pop(\"surprise\", None)")),
+        ("D-50 第五先验接线（只加分）", *has("meaning_anchor_mod", "DEFAULT_SURPRISE_BONUS", "surprise_bonus", "m.surprise")),
+        ("梦境回填传配置", *has("dream", "recompute(", "cfg=cfg")),
     ]
 
 
@@ -1117,11 +1133,17 @@ def _(self):
 def _(self):
     # 已落地（G-2 补断言 2026-11-16）：第三层环境变量覆盖——ENV_OVERRIDES 映射表
     # + get_env 引用 + 写入口 apply_section 的 env 托管剔除（_strip_env_managed）。
-    # 未落地 = 热重载与校验/版本迁移 → partial（与文档声明范围一致）。
+    # 2026-12-02：热重载落地（磁盘 → 内存）——reload_runtime_config + 指纹检测
+    # 定时器（config_watcher）+ 手动端点 POST /v1/admin/config/reload。
+    # 未落地 = 配置校验/版本迁移（规格未定，待拍板）→ 仍 partial。
     return [
         ("env 覆盖映射表", *has("config", "ENV_OVERRIDES: dict[str, str]")),
         ("env 读取函数", *has("config", "def get_env")),
         ("写入口剔除 env 托管字段", *has("config", "_strip_env_managed", "def apply_section")),
+        ("热重载核心（就地替换）", *has("config", "def reload_runtime_config", "cfg.update(fresh)")),
+        ("热重载定时器", *has("config_watcher", "def check_once", "def ensure_scheduler")),
+        ("启动接线", *has("app", "config_watcher.ensure_scheduler")),
+        ("手动重载端点", *has("routes_config", '"/reload"', "reload_config_operation")),
     ]
 
 

@@ -44,10 +44,11 @@ def test_no_false_change_signal(text):
     assert has_change_signal(text) is False
 
 
-def test_exact_duplicate_is_skipped():
+def test_exact_duplicate_is_confirmed():
+    """D21-21：完全重复 = 同一事实再次出现 → CONFIRM（不是丢弃）。"""
     old = _mem("m1", "用户要求删除操作一律走回收站")
     d = adjudicate(_new("用户要求：删除操作一律走回收站。"), [old])
-    assert d.kind == "skip"
+    assert d.kind == "confirm"
     assert d.target_id == "m1"
 
 

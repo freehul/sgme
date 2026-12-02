@@ -14,6 +14,7 @@ import {
   batchRejectMemory,
   listPendingReview,
   rejectMemory,
+  type AutoResolveAction,
   type ReviewItem,
 } from '../../api/review'
 import { getMemory } from '../../api/memory'
@@ -37,6 +38,9 @@ const actKind = ref<'approve' | 'reject'>('approve')
 const actReason = ref('')
 
 const resolveDays = ref(AUTO_RESOLVE_DEFAULT_DAYS)
+// D21-22：超期处置二选一（low_weight 低权注入 / discard 丢弃软删）；
+// 缺省 low_weight 与后端出厂配置一致。
+const resolveAction = ref<AutoResolveAction>('low_weight')
 
 const maxPage = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const allChecked = computed(
@@ -153,11 +157,19 @@ async function bulkReject() {
 }
 
 async function doAutoResolve() {
-  if (!window.confirm('把超过 ' + resolveDays.value + ' 天未处理的待审记忆按保守直存放行？')) return
+  // D21-22：不再「保守直存放行」——超期只能转 inferred 低权注入或丢弃。
+  const actText = resolveAction.value === 'discard'
+    ? '丢弃（软删，可恢复）'
+    : '转 inferred 低权注入（不升格为已确认）'
+  if (!window.confirm(
+    '把超过 ' + resolveDays.value + ' 天未处理的待审记忆' + actText + '？'
+  )) return
   saving.value = true
   try {
-    const r = await autoResolveReview(resolveDays.value)
-    msg.value = '超期消化完成：' + r.resolved + ' 条'
+    const r = await autoResolveReview(resolveDays.value, resolveAction.value)
+    msg.value = '超期消化完成：' + r.resolved + ' 条（' +
+      (r.action === 'discard' ? '丢弃 ' + (r.discarded ?? r.resolved) : '低权注入 ' + (r.low_weight ?? r.resolved)) +
+      '）'
     await load()
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : String(e)
@@ -177,7 +189,7 @@ onMounted(() => { void load() })
         <h2>待审候选</h2>
         <p class="sub">
           提炼时置信度不足的记忆不进主注入，暂存这里等你判「准不准」。
-          超期 {{ resolveDays }} 天未处理的会自动按保守直存放行。
+          超期 {{ resolveDays }} 天未处理的按配置转 inferred 低权注入或丢弃（不再自动放行为已确认）。
         </p>
       </div>
       <button class="btn btn-sm" :disabled="loading" @click="load">刷新</button>
@@ -186,6 +198,10 @@ onMounted(() => { void load() })
     <div class="toolbar">
       <input v-model="dimFilter" class="dim" placeholder="按维度过滤（如 identity）" />
       <span class="count">共 {{ total }} 条 · 本页 {{ rows.length }}</span>
+      <select v-model="resolveAction" class="dim" title="超期处置方式">
+        <option value="low_weight">超期 → 低权注入</option>
+        <option value="discard">超期 → 丢弃</option>
+      </select>
       <button class="btn btn-sm btn-ghost" :disabled="saving" @click="doAutoResolve">
         超期消化（{{ resolveDays }} 天）
       </button>

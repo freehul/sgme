@@ -42,6 +42,13 @@ def _vector_enabled(monkeypatch):
 def mem_conn(tmp_path, cfg):
     conn = db_mod.connect_memory(tmp_path)
     memory_dao.import_registry(conn, cfg["dimensions"], cfg["aliases"])
+    # D21-33：ideas 已从 YAML 移除；本测试要写历史 ideas 标签 → 补一条 inactive 注册表行
+    conn.execute(
+        "INSERT OR IGNORE INTO dimension_registry "
+        "(id, display_name, category, time_velocity, active, created_at)"
+        " VALUES ('ideas','创意','动态','dynamic',0,'2026-08-03T00:00:00Z')"
+    )
+    conn.commit()
     yield conn
     conn.close()
 
@@ -491,12 +498,8 @@ def test_ttl_static_dimension_remains_null(mem_conn, cfg):
     assert mem["ttl_days"] is None
 
 
-def test_ttl_ideas_forces_null_over_other_dimensions(mem_conn, cfg):
-    """创意池铁律（2026-08-13）：含 ideas 维度 → ttl 强制 None（长期保存）。
-
-    ideas + goals（goals 默认 90d；projects 已移除，2026-08-18 三池重构）共存时，
-    必须 None——否则创意 90 天后过期退出注入，违背创意池「ideas + ttl_days=NULL」定义。
-    """
+def test_legacy_ideas_tag_no_longer_forces_null(mem_conn, cfg):
+    """D21-33：ideas 退出维度轴，原强制 TTL=None 特判删除；按 goals 默认 90d 推导。"""
     new_memories = [{
         "content": "用户想做一个个人知识管理工具（创意）",
         "dimension_ids": ["ideas", "goals"],
@@ -507,11 +510,11 @@ def test_ttl_ideas_forces_null_over_other_dimensions(mem_conn, cfg):
     cli = _mock_llm_client(body)
     result = l3_adjudicate.resolve_conflicts(new_memories, mem_conn, cfg, client=cli)
     mem = memory_dao.get_memory(mem_conn, result.stored[0])
-    assert mem["ttl_days"] is None  # ideas 覆盖 goals 的 90d
+    assert mem["ttl_days"] == 90  # 不再被 ideas 特判压成 None
 
 
-def test_ttl_ideas_forces_null_even_with_explicit_value(mem_conn, cfg):
-    """含 ideas 维度时，显式 ttl_days 也被覆盖为 None（创意长期保存是硬规则）。"""
+def test_legacy_ideas_tag_respects_explicit_ttl(mem_conn, cfg):
+    """D21-33：ideas 特判删除后，记忆级显式 ttl_days 恢复优先。"""
     new_memories = [{
         "content": "用户灵感：做记忆可视化（创意）",
         "dimension_ids": ["ideas"],
@@ -522,7 +525,7 @@ def test_ttl_ideas_forces_null_even_with_explicit_value(mem_conn, cfg):
     cli = _mock_llm_client(body)
     result = l3_adjudicate.resolve_conflicts(new_memories, mem_conn, cfg, client=cli)
     mem = memory_dao.get_memory(mem_conn, result.stored[0])
-    assert mem["ttl_days"] is None
+    assert mem["ttl_days"] == 30
 
 
 # ---------- 跨批不重复 ----------

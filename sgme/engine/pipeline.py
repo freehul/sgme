@@ -170,6 +170,8 @@ def persist_memories(
             refine_result.prompt_versions["l1_conflict"] = l15_res.prompt_meta
             stats = {
                 "stored": len(l15_res.stored),
+                "confirmed": len(l15_res.confirmed),
+                "pending_evidence": len(l15_res.pending_evidence),
                 "skipped": len(l15_res.skipped),
                 "updated": len(l15_res.updated),
                 "merged": len(l15_res.merged),

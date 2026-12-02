@@ -12,7 +12,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -77,13 +77,16 @@ def client(app):
 
 # ---------- 工具 ----------
 
-def _insert_pending(conn, memory_id: str) -> None:
+def _insert_pending(conn, memory_id: str, days_ago: float = 0.0) -> None:
     """插入一条待审记忆（needs_review=1 + status=active 才在待审队列里）。"""
+    created = (
+        datetime.now(timezone.utc) - timedelta(days=days_ago)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
     conn.execute(
         "INSERT INTO memories(memory_id, content, memory_type, priority, time_velocity, "
         "created_at, updated_at, status, needs_review, notes) "
         "VALUES (?, ?, 'persona', 50, 'static', ?, ?, 'active', 1, NULL)",
-        (memory_id, f"待审内容-{memory_id}", _now_iso(), _now_iso()),
+        (memory_id, f"待审内容-{memory_id}", created, _now_iso()),
     )
     conn.commit()
 
@@ -220,3 +223,48 @@ def test_single_reject_endpoint_unchanged(client, conns):
     resp = client.post("/v1/admin/review/m-1/reject", json={"reason": "单条"}, headers=ADMIN)
     assert resp.status_code == 200
     assert _status_of(conns[0], "m-1") == ("rejected", "单条")
+
+
+# ---------- 超期消化（D21-22：低权 / 丢弃，不再保守直存） ----------
+
+def test_auto_resolve_default_low_weight(client, conns):
+    """缺省 action → 读配置（low_weight）：转 inferred 低权，不升格 confirmed。"""
+    _insert_pending(conns[0], "old", days_ago=8.0)
+    resp = client.post("/v1/admin/review/auto-resolve", json={"days": 7}, headers=ADMIN)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["resolved"] == 1 and body["action"] == "low_weight"
+    row = conns[0].execute(
+        "SELECT needs_review, status, certainty, priority FROM memories "
+        "WHERE memory_id='old'"
+    ).fetchone()
+    assert row["needs_review"] == 0 and row["status"] == "active"
+    assert row["certainty"] == "inferred"
+    assert row["priority"] == review_ops.DEFAULT_LOW_WEIGHT_PRIORITY
+
+
+def test_auto_resolve_discard_via_http(client, conns):
+    """显式 action=discard → 软删（status=rejected），可恢复。"""
+    _insert_pending(conns[0], "old", days_ago=8.0)
+    resp = client.post(
+        "/v1/admin/review/auto-resolve",
+        json={"days": 7, "action": "discard"}, headers=ADMIN,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["action"] == "discard" and body["discarded"] == 1
+    assert _status_of(conns[0], "old")[0] == "rejected"
+
+
+def test_auto_resolve_invalid_action_400(client, conns):
+    """非法 action → 400 ERR_INVALID_ARGS（不许静默按默认执行）。"""
+    _insert_pending(conns[0], "old", days_ago=8.0)
+    resp = client.post(
+        "/v1/admin/review/auto-resolve",
+        json={"days": 7, "action": "approve"}, headers=ADMIN,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "ERR_INVALID_ARGS"
+    assert conns[0].execute(
+        "SELECT needs_review FROM memories WHERE memory_id='old'"
+    ).fetchone()[0] == 1

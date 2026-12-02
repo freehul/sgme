@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,10 @@ import logging
 from sgme.net_guard import parse_trusted_proxies
 
 logger = logging.getLogger("sgme.config")
+
+# 配置读-写-重载互斥：D-8 热重载读盘与 persist_config 写盘可能并发（热重载定时器
+# 与 PUT /v1/admin/config 同时发生），必须串行化，避免读到半截文件。
+_CONFIG_IO_LOCK = threading.Lock()
 
 # 项目根目录（本文件位于 sgme/config.py，根 = 父目录）
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -139,6 +144,17 @@ DEFAULT_UPDATE_CHECK_CONFIG = {
     "interval_hours": 24,
     "source": "github",  # github 优先；可换 gitee
 }
+
+# D-8（2026-12-02）：配置热重载（磁盘 → 内存）。
+# 既有「部分段热生效」= PUT /v1/admin/config 就地改内存 + 落盘；本段补反向：
+# 运营直接改 sgme.yaml / llm.yaml / providers.yaml（NAS 挂载卷、SSH）后，
+# 定时器按文件指纹检测并就地重载，无需重启。interval_s=0 无效（必须 >0）；
+# enabled=false 时线程仍守候但跳过检测（配置可运行时切换，与其它 scheduler 同口径）。
+DEFAULT_HOT_RELOAD_CONFIG = {
+    "enabled": True,
+    "interval_s": 10,
+}
+
 
 
 # ---------- env 覆盖字段（ST-20，2026-08-11：GitHub 发布前脱敏） ----------
@@ -297,7 +313,16 @@ DEFAULT_L3_CONFIG = {
             "shadow": False,
             "low": 0.55,
             "high": 0.95,
-        },    # 高于此值且无改口信号 → 判 llm（补充细节还是重复）
+        },
+        # D-78 × D-29 合并辅助判据（2026-12-02）：LLM 判 merge 时，用惊讶度
+        # 复核——惊讶度越低（与同类型已有记忆越相似）越适合合并；高惊讶
+        # （新内容）拒绝合并、降级 store（宁留重复，不误合并）。
+        # 默认 **False**：阈值 0.35 尚未按生产分布标定，先接线后灰度（与
+        # semantic_gate 同款红线）；forget_request 的拒绝不受本开关影响（硬规则）。
+        "surprise_merge_gate": {
+            "enabled": False,
+            "max_surprise": 0.35,
+        },
     },
 }
 
@@ -315,7 +340,7 @@ def _merge_l3_config(user_cfg: dict | None) -> dict:
     写到 ``l3:`` 段会被运行期读取方 ``_local_l3_settings`` 完全忽略（B121 系列
     静默丢弃缺陷的同类陷阱）。
     """
-    base = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_L3_CONFIG.items()}
+    base = copy.deepcopy(DEFAULT_L3_CONFIG)
     if not isinstance(user_cfg, dict):
         return base
     # update 是否采用并集正文（2026-11-30）：只认布尔。字符串/数字一律保持默认
@@ -345,6 +370,15 @@ def _merge_l3_config(user_cfg: dict | None) -> dict:
                     tgt[key] = float(val)
             if tgt["low"] >= tgt["high"]:
                 tgt["low"], tgt["high"] = 0.55, 0.95
+
+        smg = rules.get("surprise_merge_gate")
+        if isinstance(smg, dict):
+            tgt = base["rules"]["surprise_merge_gate"]
+            if isinstance(smg.get("enabled"), bool):
+                tgt["enabled"] = smg["enabled"]
+            val = smg.get("max_surprise")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 <= float(val) <= 1:
+                tgt["max_surprise"] = float(val)
     return base
 
 
@@ -723,6 +757,15 @@ DEFAULT_L3_ADJUDICATE_CONFIG = {
         # 2026-11-08 用户定：≥threshold 直接 discarded（保留行可审计/可 restore）。
         "auto_discard": True,
     },
+    # D21-22（2026-12-02）：PENDING_EVIDENCE 超期处置。
+    # 「7 天保守直存」已删——超期**不得**把 needs_review 清零当成已放行（那等于
+    # 自动升格为已确认）。只能按本配置二选一：
+    #   low_weight（默认）= certainty 转 inferred + priority 降到低权档，仍可注入；
+    #   discard           = 软删（status=rejected），可恢复、不物理删除。
+    "pending_evidence": {
+        "expire_action": "low_weight",
+        "low_weight_priority": 20,
+    },
     # ST-58/T-300（B1'）：候选元数据行裁剪 —— 只压缩**呈现体积**，不动候选集、
     # 不动正文（与「截断候选正文」路线相反，后者实测收益仅 4.4% 且会丢长记忆尾部差异）。
     # preset：full（现状）/ minimal（砍 dimensions + memory_type + priority，updated_at 缩为日期）
@@ -1052,6 +1095,9 @@ DEFAULT_TTL_CONFIG = {
     "meaning_anchor": {
         "enabled": True,          # 梦境任务先回填 meaning_anchor（D-50）
         "refresh_days": 1,        # 至少每 N 天重算一次（NULL 行随时补）
+        # D-78 第五先验（只加分）：M += surprise_bonus × surprise（0–1）。
+        # 0 = 关闭该加分项（回退到 D-78 接线前口径）。
+        "surprise_bonus": 0.05,
     },
 }
 
@@ -1211,6 +1257,14 @@ def _merge_ttl_config(user_cfg: dict | None) -> dict:
                     continue
                 if iv >= 0:
                     base[section][k] = iv
+            elif k == "surprise_bonus":
+                # D-78：允许 0（关闭加分项），上限 1（不允许把 M 抬到失真）
+                try:
+                    sv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if 0.0 <= sv <= 1.0:
+                    base[section][k] = sv
             else:  # 分位比例
                 try:
                     fv = float(v)
@@ -1624,6 +1678,24 @@ def _merge_update_check_config(user_cfg: dict | None) -> dict:
     return base
 
 
+def _merge_hot_reload_config(user_cfg: dict | None) -> dict:
+    """合并 hot_reload 段（D-8）：enabled 只认 bool；interval_s 只认正数。
+
+    非法值一律回落默认——热重载是旁路能力，配置写坏不得把服务打挂，也不得
+    退化成 0 秒忙轮询。
+    """
+    base = dict(DEFAULT_HOT_RELOAD_CONFIG)
+    if not isinstance(user_cfg, dict):
+        return base
+    if isinstance(user_cfg.get("enabled"), bool):
+        base["enabled"] = user_cfg["enabled"]
+    interval = user_cfg.get("interval_s")
+    if isinstance(interval, (int, float)) and not isinstance(interval, bool) and interval > 0:
+        base["interval_s"] = float(interval)
+    return base
+
+
+
 def _merge_care_config(user_cfg: dict | None) -> dict:
     """合并 care 段默认值与用户配置。"""
     base = dict(DEFAULT_CARE_CONFIG)
@@ -1798,6 +1870,8 @@ def _merge_l3_adjudicate_config(user_cfg: dict | None) -> dict:
         "semantic_edges": dict(DEFAULT_L3_ADJUDICATE_CONFIG["semantic_edges"]),
         # dict() 浅拷贝防可变默认共享（near_dup 内层暂为标量，与 prescreen 同款）
         "near_dup": dict(DEFAULT_L3_ADJUDICATE_CONFIG["near_dup"]),
+        # D21-22：PENDING_EVIDENCE 超期处置（低权 / 丢弃）
+        "pending_evidence": dict(DEFAULT_L3_ADJUDICATE_CONFIG["pending_evidence"]),
         "candidate_fields": dict(DEFAULT_L3_ADJUDICATE_CONFIG["candidate_fields"]),
         "candidate_dedup": dict(DEFAULT_L3_ADJUDICATE_CONFIG["candidate_dedup"]),
         # T-295（B3b）：union / sum 二值，非法值退回默认
@@ -1848,6 +1922,16 @@ def _merge_l3_adjudicate_config(user_cfg: dict | None) -> dict:
         for k in ("enabled", "threshold", "gray_zone", "auto_discard"):
             if k in nd:
                 base["near_dup"][k] = nd[k]
+
+    # D21-22：PENDING_EVIDENCE 超期处置（只认 low_weight / discard；优先级 0-100）
+    pe = user_cfg.get("pending_evidence")
+    if isinstance(pe, dict):
+        tgt = base["pending_evidence"]
+        if pe.get("expire_action") in ("low_weight", "discard"):
+            tgt["expire_action"] = pe["expire_action"]
+        prio = pe.get("low_weight_priority")
+        if isinstance(prio, int) and not isinstance(prio, bool) and 0 <= prio <= 100:
+            tgt["low_weight_priority"] = prio
 
     cd = user_cfg.get("candidate_dedup")
     if isinstance(cd, dict) and isinstance(cd.get("enabled"), bool):
@@ -2324,6 +2408,7 @@ def load_config(
     term_aliases_path: Path | str | None = None,
     relations_path: Path | str | None = None,
     sgme_path: Path | str | None = None,
+    quiet: bool = False,
 ) -> dict:
     """加载全部配置并组装为统一字典。
 
@@ -2337,7 +2422,8 @@ def load_config(
         "scene_aggregate": {max_scenes, warn_thresholds},  # 来自 sgme.yaml，缺失用默认兜底
         "paths": {"project_root", "data_dir", "raw_dir"}
       }
-    启动时打印加载摘要（维度数/链长）。
+    启动时打印加载摘要（维度数/链长）。``quiet=True`` 供热重载用——不打启动摘要，
+    避免每次重载把日志当启动记录。
     """
     llm_cfg = load_llm_config(llm_path)
     dimensions = load_dimensions(dimensions_path)
@@ -2409,6 +2495,8 @@ def load_config(
         "memory": _merge_memory_config(sgme_cfg.get("memory")),
         # D-16/D-19（2026-12-02）：捕获过滤开关（append_l0 消费）
         "raw": _merge_raw_config(sgme_cfg.get("raw")),
+        # D-8（2026-12-02）：配置热重载（磁盘 → 内存）
+        "hot_reload": _merge_hot_reload_config(sgme_cfg.get("hot_reload")),
         "logging": sgme_cfg.get("logging", dict(DEFAULT_LOGGING_CONFIG)),
         "paths": {
             "project_root": str(PROJECT_ROOT),
@@ -2417,14 +2505,15 @@ def load_config(
         },
     }
 
-    # 启动加载摘要
-    chain_names = list(llm_cfg.get("chains", {}).keys())
-    print(
-        f"[SGME config] 加载完成: 维度数={len(dimensions)} "
-        f"关系类型数={len(relations)} "
-        f"别名维度={len(aliases)} 术语别名={len(term_aliases)} 链={chain_names} "
-        f"链长={ {n: len(v) for n, v in llm_cfg.get('chains', {}).items()} }"
-    )
+    # 启动加载摘要（热重载 quiet=True 时不打，避免把重载当启动记录）
+    if not quiet:
+        chain_names = list(llm_cfg.get("chains", {}).keys())
+        print(
+            f"[SGME config] 加载完成: 维度数={len(dimensions)} "
+            f"关系类型数={len(relations)} "
+            f"别名维度={len(aliases)} 术语别名={len(term_aliases)} 链={chain_names} "
+            f"链长={ {n: len(v) for n, v in llm_cfg.get('chains', {}).items()} }"
+        )
     return cfg
 
 
@@ -2442,7 +2531,8 @@ CONFIG_SECTIONS = {"l2_extraction", "l3_adjudicate", "l3", "scene_aggregate", "r
 # 各段可写字段（防未知键注入；缺省 = 整段白名单）
 SECTION_KEYS: dict[str, set[str]] = {
     "l2_extraction": {"chunk_size", "overlap", "context_fit"},
-    "l3_adjudicate": {"prescreen", "candidate_recall", "semantic_edges", "near_dup", "candidate_fields", "candidate_dedup"},
+    "l3_adjudicate": {"prescreen", "candidate_recall", "semantic_edges", "near_dup",
+                      "pending_evidence", "candidate_fields", "candidate_dedup"},
     "l3": {"rules", "update_use_merged_content"},
     "scene_aggregate": {"enabled", "max_scenes", "warn_thresholds"},
     "refine": {
@@ -2547,28 +2637,129 @@ def persist_config(cfg: dict, config_path: str | Path | None = None) -> None:
     config_path 缺省用 DEFAULT_SGME_CONFIG；测试可用环境变量
     SGME_CONFIG_PATH 覆盖写入路径（防污染真实配置）。
     """
-    override = os.environ.get("SGME_CONFIG_PATH")
-    path: Path = Path(override) if override else (config_path or DEFAULT_SGME_CONFIG)
-    data: dict = {}
-    if path.exists():
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except Exception:
+    with _CONFIG_IO_LOCK:
+        override = os.environ.get("SGME_CONFIG_PATH")
+        path: Path = Path(override) if override else (config_path or DEFAULT_SGME_CONFIG)
+        data: dict = {}
+        if path.exists():
+            try:
+                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
             data = {}
-    if not isinstance(data, dict):
-        data = {}
-    # ST-20：env 覆盖字段（skills_hub.remote.source）落盘前记录文件现值，
-    # 写回时恢复——env 注入值仅存于进程内存，防 NAS 地址泄漏进 git。
-    file_values = {dotted: _get_dotted(data, dotted) for dotted in ENV_OVERRIDES}
-    # 只覆盖白名单段
-    for s in CONFIG_SECTIONS:
-        if s in cfg:
-            data[s] = _scrub_section_for_persist(s, cfg[s], file_values)
-    path.write_text(
-        yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False),
-        encoding="utf-8",
-    )
+        # ST-20：env 覆盖字段（skills_hub.remote.source）落盘前记录文件现值，
+        # 写回时恢复——env 注入值仅存于进程内存，防 NAS 地址泄漏进 git。
+        file_values = {dotted: _get_dotted(data, dotted) for dotted in ENV_OVERRIDES}
+        # 只覆盖白名单段
+        for s in CONFIG_SECTIONS:
+            if s in cfg:
+                data[s] = _scrub_section_for_persist(s, cfg[s], file_values)
+        path.write_text(
+            yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False),
+            encoding="utf-8",
+        )
     logger.info("配置已落盘: %s（段: %s）", path, sorted(CONFIG_SECTIONS))
+
+
+# ---------- D-8（2026-12-02）：配置热重载（磁盘 → 内存） ----------
+
+#: 运行时真相不由 YAML 覆盖的键：
+#: - dimensions：启动时已从 DB 回刷（含运行时新增维度），YAML 只是种子；
+#: - _yaml_dimension_ids：启动期一致性校验用的原始 YAML 维度集快照。
+_RUNTIME_ONLY_KEYS = ("dimensions", "_yaml_dimension_ids")
+
+
+def _runtime_config_path() -> Path:
+    """本次进程实际读取的 sgme.yaml 路径（与 load_sgme_config 解析口径一致）。
+
+    - SGME_CONFIG_PATH 优先（与 persist_config 的写路径对称：测试/多实例隔离时
+      读写的必须是同一份文件，否则「PUT 后再热重载」会把刚写的值读丢）；
+    - 未显式覆盖且缺省文件不存在 → 回退包内出厂模板（与启动加载一致）。
+    """
+    override = os.environ.get("SGME_CONFIG_PATH")
+    if override:
+        return Path(override)
+    path = DEFAULT_SGME_CONFIG
+    if not path.exists() and BUNDLE_SGME_CONFIG.exists():
+        return BUNDLE_SGME_CONFIG
+    return path
+
+
+def watched_config_paths() -> list[Path]:
+    """热重载监视的文件集合（去重保序）。
+
+    只监视「业务配置」：sgme.yaml + llm.yaml + providers.yaml（含覆盖层与包内
+    默认两份，覆盖层后创建也能被下一轮发现）。注册表（dimensions/aliases/...）
+    不在此列——它是启动期导入 DB 的种子，运行时真相在 DB，热改 YAML 需要
+    reload + 重新 import_registry，属变更面更大的操作（保持重启口径）。
+    """
+    paths: list[Path] = [_runtime_config_path()]
+    if paths[0] != BUNDLE_SGME_CONFIG and BUNDLE_SGME_CONFIG.exists():
+        paths.append(BUNDLE_SGME_CONFIG)
+    overlay = _config_overlay_dir()
+    for base in (DEFAULT_LLM_CONFIG, DEFAULT_PROVIDERS_CONFIG):
+        paths.append(base)
+        ov = overlay / base.name
+        if ov != base:
+            paths.append(ov)
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in paths:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def config_file_fingerprint(
+    paths: list[Path] | None = None,
+) -> dict[str, tuple[int, int] | None]:
+    """配置文件的轻量指纹：``{路径: (mtime_ns, size)}``；不存在记 None。
+
+    只 stat 不读内容——定时器每个周期都跑，读文件会把热重载变成 I/O 负担。
+    mtime_ns + size 足以识别「写了一次配置」；同尺寸同纳秒的改写不可能是人工编辑。
+    """
+    out: dict[str, tuple[int, int] | None] = {}
+    for p in (paths if paths is not None else watched_config_paths()):
+        try:
+            st = p.stat()
+            out[str(p)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            out[str(p)] = None
+    return out
+
+
+def reload_runtime_config(cfg: dict) -> dict:
+    """从磁盘重载配置并**就地替换** ``cfg``（D-8 热重载核心）。
+
+    语义：
+    - 先在锁内 ``load_config`` 构建完整新字典（任何解析/校验异常都在替换前抛出，
+      旧 cfg 保持原样——坏配置不得把运行中的服务清空）；
+    - 再 ``clear()+update()``：调用方持有的 dict 引用继续有效，各模块无需重新取
+      ``app.state.cfg``；
+    - dimensions / _yaml_dimension_ids 保留运行时值（DB 是真相，见 _RUNTIME_ONLY_KEYS）。
+    - ``SGME_CONFIG_PATH`` 指向的文件不存在时回落启动期同一解析（DEFAULT → 包内
+      模板），避免「配置了覆盖路径但文件还没创建」把运行时配置重载成空默认。
+
+    生效范围（如实说明）：每次调用/每轮现读 ``cfg`` 的消费方立即生效；启动期一次性
+    读取的项（日志级别、CORS 白名单、模块开关、调度器线程创建）仍需重启——热重载
+    不改变启动期结构。
+
+    返回同一个 ``cfg`` 对象（便于调用方链式使用）。
+    """
+    path = _runtime_config_path()
+    sgme_path: Path | None = path if path.exists() else None
+    with _CONFIG_IO_LOCK:
+        fresh = load_config(sgme_path=sgme_path, quiet=True)
+        for key in _RUNTIME_ONLY_KEYS:
+            if key in cfg:
+                fresh[key] = cfg[key]
+        cfg.clear()
+        cfg.update(fresh)
+    logger.info("配置热重载完成: %s", path)
+    return cfg
 
 
 # ---------- T-23② 安装清单 install.json（ST-23⑦ 服务发现落地） ----------

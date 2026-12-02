@@ -26,10 +26,11 @@ from typing import Any, Literal
 
 # 决策类型：
 #   store    → 直接入库（与存量无关）
-#   skip     → 丢弃（与存量完全重复）
+#   confirm  → 同一事实再次出现，升级既有记忆（certainty/evidence_count/updated_at）
+#   skip     → 丢弃（与存量完全重复但无新增证据语义；D21-21 起精确重复走 confirm）
 #   supersede → 取代老记忆（明确改口）
 #   llm      → 灰区，交 LLM 1v1 裁决
-DecisionKind = Literal["store", "skip", "supersede", "llm"]
+DecisionKind = Literal["store", "confirm", "skip", "supersede", "llm"]
 
 # 改口信号词表（D-28：中英双语）——**版本化进注册表** `resources/registry/change_signals.yaml`
 # （T-316 补实现：词表随注册表管理，扩口语改口句式只改 yaml）。文件缺失/损坏时
@@ -146,9 +147,9 @@ def adjudicate(
         RuleDecision。
 
     判定顺序（与 D-28 三关一致）：
-        1. 完全重复（归一化后文本相同 + 同主体）→ skip
+        1. 完全重复（归一化后文本相同 + 同主体）→ confirm（D21-21：同一事实再次出现）
         2. 明确改口（同主体 + 同维度有交集 + 含改口信号）→ supersede
-        3. 高相似但无改口信号 → skip 偏保守？不：判 llm（可能是补充细节）
+        3. 高相似但无改口信号 → llm（可能是补充细节）
         4. 中等相似 → llm
         5. 其余 → store
     """
@@ -164,11 +165,11 @@ def adjudicate(
         if not cand_text:
             continue
         same_subject = _subject_of(cand) == new_subject
-        # 第 1 关：完全重复
+        # 第 1 关：完全重复 → CONFIRM（D21-21：同一事实再次出现，不丢弃）
         if same_subject and cand_text == new_text:
             return RuleDecision(
-                "skip", str(cand.get("memory_id")),
-                f"归一化文本完全相同且主体一致（{new_subject}）", 0.95,
+                "confirm", str(cand.get("memory_id")),
+                f"归一化文本完全相同且主体一致（{new_subject}）→ 再次确认", 0.95,
             )
         sim = _char_overlap(new_text, cand_text)
         if best is None or sim > best[0]:

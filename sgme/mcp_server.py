@@ -622,9 +622,9 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "search", "description": "混合检索：BM25 + 向量 + RRF，带溯源（记忆池）"},
     {"name": "answer", "description": "聚合答案（T-149）：跨会话计数/列举/时序推理——检索候选+facts 证据+LLM 生成，比 search 多一步答案合成"},
     {"name": "wiki_search", "description": "检索 wiki 知识库（wiki_pages 知识文档，FTS5 BM25 + 兜底）"},
-    {"name": "wiki_pages", "description": "wiki 页面列表（updated_at 降序；category 可选过滤；不含正文）"},
+    {"name": "wiki_pages", "description": "wiki 页面列表（updated_at 降序；category 可选过滤；不含正文）。status=active（默认）/draft/superseded/all，W4 待审队列用 draft"},
     {"name": "wiki_page", "description": "wiki 页面详情（标题/正文/分类/来源/更新时间）"},
-    {"name": "wiki_page_add", "description": "wiki 页面直接写入（原样入库，不走 LLM 提炼；幂等 upsert，返回 page_id+status）。必须提供来源：origin.session_ids 或 source_url/source_file，否则拒绝建页"},
+    {"name": "wiki_page_add", "description": "wiki 页面直接写入（原样入库，不走 LLM 提炼；幂等 upsert，返回 page_id+status）。必须提供来源：origin.session_ids 或 source_url/source_file，否则拒绝建页。W4 综合结论（derived_from 非空）一律落 draft 待审，人审 promote 后才进主库检索"},
     {"name": "wiki_page_update", "description": "wiki 页面按 id 更新/追加（自进化写回主通道：append 默认追加 ADD-only + entry hash 去重幂等；description 默认不动，W3）。必须提供来源：origin.session_ids 或 source_url/source_file"},
     {"name": "wiki_evolve_trigger", "description": "自进化触发（W4）：会话 → 经验 → 写回 wiki 手册（费用门禁 + 规则闸门 + 独立游标 wiki_evolve）"},
     {"name": "memory_get", "description": "单条记忆详情（内容/维度/TTL + 溯源 + 归档链）"},
@@ -633,10 +633,10 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "memory_delete", "description": "逻辑删除记忆（D-44/D-54 两态收口 T-420：MCP 面仅 logical——status=rejected+user_delete+审计，可经 memory_unreject 恢复；彻底删除 purge 仅管理员走 HTTP 现场确认，不经 MCP）"},
     {"name": "refine_trigger", "description": "触发提炼：单文件或扫 status=new 批量（async_mode 分流同步/异步）"},
     {"name": "refine_batch", "description": "批量提炼：显式文件列表或扫全部未提炼，异步排队即返"},
-    {"name": "review_list", "description": "待审记忆列表（needs_review=1 不进主注入，需人工放行/拒绝；D-30 七天未处理自动消化）"},
+    {"name": "review_list", "description": "待审记忆列表（needs_review=1 不进主注入，需人工放行/拒绝；D21-22 超期按配置转低权/丢弃）"},
     {"name": "review_approve", "description": "放行待审记忆（needs_review 置 0，恢复进主注入）"},
     {"name": "review_reject", "description": "拒绝待审记忆（软删 status=rejected，可恢复）"},
-    {"name": "review_auto_resolve", "description": "触发超期自动消化（超 N 天未处理的待审记忆按保守直存放行）"},
+    {"name": "review_auto_resolve", "description": "触发超期自动消化（超 N 天未处理的待审记忆按配置转低权注入或丢弃，不再保守直存）"},
     {"name": "near_dup_list", "description": "近似重复隔离区列表（灰区待人工复核；每条带 matched_content 供左右对照，2026-11-05 补通道）"},
     {"name": "near_dup_discard", "description": "丢弃一条近似重复（不写进记忆池；reason 可选，落 discard_reason 留痕）"},
     {"name": "near_dup_restore", "description": "放行一条近似重复（补录进记忆池 + 向量即时回填；supersede=true 时替代旧记忆、新记忆用人工确认档 priority=80）"},
@@ -1176,7 +1176,8 @@ def build_mcp_server():
     def review_list(limit: int = 50, offset: int = 0, dimension: str | None = None) -> str:
         """待审记忆列表（needs_review=1 的记忆不进主注入，需人工放行或拒绝）。
 
-        D-30：7 天未处理的按保守直存消化（由 review_auto_resolve 承担）。
+        D21-22：超期未处理的按配置转 inferred 低权注入或丢弃（由
+        review_auto_resolve 承担），不再「保守直存放行」。
         """
         from sgme.operations.review import list_pending
         import json
@@ -1274,14 +1275,21 @@ def build_mcp_server():
 
     @mcp.tool()
     @tool
-    def review_auto_resolve(days: int = 7) -> str:
-        """触发超期自动消化（D-30：超 N 天未处理的待审记忆按保守直存放行）。"""
+    def review_auto_resolve(days: int = 7, action: str | None = None) -> str:
+        """触发超期自动消化（D21-22：转低权注入或丢弃，不再保守直存）。
+
+        action 可选 low_weight / discard；缺省读
+        l3_adjudicate.pending_evidence.expire_action（出厂默认 low_weight）。
+        """
         from sgme.operations.review import auto_resolve_expired
         import json
         import sqlite3
 
         mem_conn: sqlite3.Connection = _app_state["mem_conn"]
-        data = _op_json(auto_resolve_expired, mem_conn, days=days)
+        data = _op_json(
+            auto_resolve_expired, mem_conn, days=days,
+            action=action, cfg=_app_state.get("cfg") or {},
+        )
         return json.dumps(data, ensure_ascii=False)
 
     @mcp.tool()
@@ -1465,10 +1473,13 @@ def build_mcp_server():
 
     @mcp.tool()
     @tool
-    def wiki_pages(category: str | None = None, limit: int = 20, offset: int = 0) -> str:
+    def wiki_pages(category: str | None = None, status: str = "active",
+                   limit: int = 20, offset: int = 0) -> str:
         """wiki 页面列表（updated_at 降序；category 可选过滤；不含正文）。
 
         T-22：浏览入口——先列表定位，再 wiki_page 取正文。
+        status（D21-23）：active（默认）/ draft / superseded / all——W4 待审队列用
+        ``status="draft"`` 取（W4 综合结论先落 draft，人审 promote 才进主库检索）。
         """
         import json
         import sqlite3
@@ -1480,7 +1491,7 @@ def build_mcp_server():
             return json.dumps({"error": "wiki 扩展未启用"}, ensure_ascii=False)
         data = _op_json(
             list_pages_operation, conn,
-            category=category, limit=limit, offset=offset,
+            category=category, limit=limit, offset=offset, status=status,
         )
         return json.dumps(data, ensure_ascii=False)
 
@@ -1527,6 +1538,8 @@ def build_mcp_server():
         或 source_url / source_file 之一，三者全无则拒绝建页
         （ERR_WIKI_ORIGIN_REQUIRED）。同事实二次入库且内容不变 → 出处追加
         （references 去重合并 + page_version+1，正文不动，status=origin_appended）。
+        W4 待审（D21-23）：derived_from 非空 = agent 自己归纳的跨文档结论，
+        一律落 status='draft'（响应 pending_review=true），人审 promote 后才进主库。
         occurred_at/time_kind：会话产物页传 occurred_at=会话时间 + time_kind="stated"；
         导入/聚合页缺省 time_kind="ingested"（occurred_at 缺省取入库时刻）。
         """

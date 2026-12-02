@@ -1,9 +1,9 @@
-"""待审记忆队列操作层测试（设计决策 D-30，SGME 2.0）。
+"""待审记忆队列操作层测试（设计决策 D-30，SGME 2.0；超期语义按 D21-22 改）。
 
 L2 提炼会产出 needs_review=1 的记忆（D-23 待审闸门）：不进主注入、不进人格
-证据，只在本队列可见，等待人工放行（approve）或拒绝（reject）；超期（默认
-7 天）未处理的由 auto_resolve_expired 按保守直存消化（放行并追加
-「未经人工确认」标记，去重）。
+证据，只在本队列可见，等待人工放行（approve）或拒绝（reject）。D21-22 起
+「7 天保守直存」删除：超期未处理的只能按配置转 `inferred` 低权注入或丢弃，
+**不得自动升格为已确认**。
 
 测试策略：tmp 目录建真实 memory.db schema（db.connect_memory，含 2.0 迁移
 补列 needs_review/notes 等），插入可控 created_at/needs_review 的记忆行，
@@ -13,6 +13,8 @@ L2 提炼会产出 needs_review=1 的记忆（D-23 待审闸门）：不进主�
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from sgme.data import db
 from sgme.operations import review
@@ -51,13 +53,19 @@ def _insert_memory(
     status: str = "active",
     notes: str | None = None,
     dimensions: tuple[str, ...] = (),
+    priority: int = 50,
+    certainty: str | None = None,
+    evidence_count: int = 0,
 ) -> None:
     """按测试需要插入一条记忆（可选打维度标签，tag 前先注册维度）。"""
     conn.execute(
         "INSERT INTO memories(memory_id, content, memory_type, priority, time_velocity, "
-        "created_at, updated_at, status, needs_review, notes) "
-        "VALUES (?, ?, 'persona', 50, 'static', ?, ?, ?, ?, ?)",
-        (memory_id, f"内容-{memory_id}", _iso(days_ago), _iso(), status, needs_review, notes),
+        "created_at, updated_at, status, needs_review, notes, certainty, evidence_count) "
+        "VALUES (?, ?, 'persona', ?, 'static', ?, ?, ?, ?, ?, ?, ?)",
+        (
+            memory_id, f"内容-{memory_id}", priority, _iso(days_ago), _iso(),
+            status, needs_review, notes, certainty, evidence_count,
+        ),
     )
     for dim in dimensions:
         _insert_dim(conn, dim)
@@ -315,7 +323,10 @@ class TestReject:
         assert reason == "第一次理由"
 
 
-# ---------- auto_resolve_expired：超期保守直存 ----------
+# ---------- auto_resolve_expired：超期转低权注入 / 丢弃（D21-22） ----------
+#
+# D21-22 删除「7 天保守直存」：超期不得把 needs_review 直接清零当成已放行
+# （那等于自动升格为已确认）。只能按配置转 `inferred` 低权注入或丢弃。
 
 class TestAutoResolveExpired:
     def test_six_days_not_resolved(self, tmp_path):
@@ -332,19 +343,76 @@ class TestAutoResolveExpired:
         assert row["needs_review"] == 1
         assert row["notes"] is None  # 未动 notes
 
-    def test_eight_days_resolved_with_mark(self, tmp_path):
-        """8 天前的待审记忆：超期 → 保守直存（放行 + notes 追加标记）。"""
+    def test_eight_days_default_low_weight(self, tmp_path):
+        """8 天前的待审记忆：默认转 inferred 低权注入，不是「保守直存放行」。"""
         conn = _make_conn(tmp_path)
-        _insert_memory(conn, "m1", days_ago=8.0)
+        _insert_memory(
+            conn, "m1", days_ago=8.0, notes="既有备注",
+            priority=80, certainty="stated",
+        )
 
         out = review.auto_resolve_expired(conn, days=7)
 
-        assert out.ok is True and out.data["resolved"] == 1
+        assert out.ok is True
+        assert out.data["resolved"] == 1
+        assert out.data["action"] == "low_weight"
+        assert out.data["low_weight"] == 1 and out.data["discarded"] == 0
         row = conn.execute(
-            "SELECT needs_review, notes FROM memories WHERE memory_id='m1'"
+            "SELECT needs_review, status, certainty, priority, notes "
+            "FROM memories WHERE memory_id='m1'"
+        ).fetchone()
+        assert row["needs_review"] == 0, "转低权后离开待审队列"
+        assert row["status"] == "active", "低权注入不是丢弃"
+        assert row["certainty"] == "inferred", "超期只能转 inferred，不得升格 confirmed"
+        assert row["priority"] == review.DEFAULT_LOW_WEIGHT_PRIORITY
+        assert review.PENDING_EVIDENCE_MARK in row["notes"]
+        assert "既有备注" in row["notes"]
+        assert "保守直存" not in row["notes"], "旧语义不得残留"
+
+    def test_explicit_discard_action(self, tmp_path):
+        """显式 action=discard：超期待审行软删（status=rejected），可恢复。"""
+        conn = _make_conn(tmp_path)
+        _insert_memory(conn, "m1", days_ago=8.0, certainty="tentative")
+
+        out = review.auto_resolve_expired(conn, days=7, action="discard")
+
+        assert out.ok is True
+        assert out.data["resolved"] == 1
+        assert out.data["action"] == "discard"
+        assert out.data["discarded"] == 1 and out.data["low_weight"] == 0
+        row = conn.execute(
+            "SELECT needs_review, status, reject_reason, certainty, notes "
+            "FROM memories WHERE memory_id='m1'"
         ).fetchone()
         assert row["needs_review"] == 0
-        assert review.AUTO_RESOLVE_MARK in row["notes"]
+        assert row["status"] == "rejected", "丢弃 = 软删，不物理删除"
+        assert review.PENDING_EVIDENCE_MARK in row["reject_reason"]
+        assert review.PENDING_EVIDENCE_MARK in row["notes"]
+        assert row["certainty"] == "tentative", "丢弃不改 certainty（保留原值可审计）"
+
+    def test_action_read_from_config(self, tmp_path):
+        """未显式传 action 时读配置 l3_adjudicate.pending_evidence.expire_action。"""
+        conn = _make_conn(tmp_path)
+        _insert_memory(conn, "m1", days_ago=8.0)
+        cfg = {"l3_adjudicate": {"pending_evidence": {"expire_action": "discard"}}}
+
+        out = review.auto_resolve_expired(conn, days=7, cfg=cfg)
+
+        assert out.data["action"] == "discard"
+        assert out.data["discarded"] == 1
+
+    def test_invalid_action_rejected(self, tmp_path):
+        """非法 action（如 approve）必须显式报错，不许静默按默认执行。"""
+        conn = _make_conn(tmp_path)
+        _insert_memory(conn, "m1", days_ago=8.0)
+
+        with pytest.raises(InvalidArgs):
+            review.auto_resolve_expired(conn, days=7, action="approve")
+
+        row = conn.execute(
+            "SELECT needs_review FROM memories WHERE memory_id='m1'"
+        ).fetchone()
+        assert row["needs_review"] == 1, "参数非法时不得动任何行"
 
     def test_resolves_only_expired_among_mixed_ages(self, tmp_path):
         """混合时长：只消化超期行，6 天的保持待审；返回计数为超期行数。"""
@@ -362,15 +430,13 @@ class TestAutoResolveExpired:
         # 已消化行不再出现在任何过滤结果的待审队列
         assert review.list_pending(conn, dimension=None).data["items"]
 
-    def test_auto_resolve_mark_is_deduped(self, tmp_path):
-        """标记去重：notes 已含「未经人工确认」时不再重复追加。"""
+    def test_mark_is_deduped(self, tmp_path):
+        """标记去重：notes 已含 PENDING_EVIDENCE 超期串时不再重复追加。"""
         conn = _make_conn(tmp_path)
         _insert_memory(conn, "m1", days_ago=8.0, notes="既有备注")
-        # 预置一条已带标记的超期待审（模拟上次消化被打断后重跑）
-        mark = review.AUTO_RESOLVE_MARK
         conn.execute(
             "UPDATE memories SET notes = ? WHERE memory_id = 'm1'",
-            (f"既有备注\n[{_iso()}] {mark}",),
+            (f"既有备注\n[{_iso()}] {review.PENDING_EVIDENCE_MARK} 超期：转 inferred 低权注入",),
         )
         conn.commit()
 
@@ -380,7 +446,7 @@ class TestAutoResolveExpired:
         notes = conn.execute(
             "SELECT notes FROM memories WHERE memory_id='m1'"
         ).fetchone()[0]
-        assert notes.count(mark) == 1
+        assert notes.count(review.PENDING_EVIDENCE_MARK) == 1
         assert "既有备注" in notes
 
     def test_rerun_is_noop(self, tmp_path):

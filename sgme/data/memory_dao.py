@@ -157,18 +157,18 @@ def count_dimensions(conn: sqlite3.Connection) -> int:
     return cur.fetchone()["c"]
 
 
-#: D21-20（2026-12-02）：已从注册表正式删除的维度 id。
+#: 已从注册表正式删除的维度 id（D21-20：tech_stack/environment；D21-33：ideas）。
 #: 种子不再导入它们；启动时若 YAML 未声明而 DB 仍是 active=1，则置 active=0，
-#: 并清掉 DB 里的别名映射（否则 L1 仍会把「技术栈」归一化回已删维度）。
-#: 历史 memory_tags / 记忆行一律不动。回滚：恢复 YAML 条目 + 将两行 active 置回 1；
+#: 并清掉 DB 里的别名映射（否则 L1 仍会把「技术栈 / 创意」归一化回已删维度）。
+#: 历史 memory_tags / 记忆行一律不动。回滚：恢复 YAML 条目 + 将对应行 active 置回 1；
 #: 别名会由 import_registry 按 YAML 重新导入（整表回滚）。
-RETIRED_DIMENSION_IDS = frozenset({"tech_stack", "environment"})
+RETIRED_DIMENSION_IDS = frozenset({"tech_stack", "environment", "ideas"})
 
 
 def deactivate_retired_dimensions(
     conn: sqlite3.Connection, yaml_dim_ids: set[str] | frozenset[str]
 ) -> list[str]:
-    """D21-20：停用注册表已删除、但 DB 存量行仍 active 的维度，并清其别名。
+    """D21-20 / D21-33：停用注册表已删除、但 DB 存量行仍 active 的维度，并清其别名。
 
     YAML 只要重新声明该维度（回滚）就不在此处停用——rollback 时由运维把
     DB 行 active 置回 1（整表回滚），避免「停用维度重启复活」的旧语义被破坏。
@@ -765,6 +765,54 @@ def update_memory_content(
     )
     conn.commit()
     return cur.rowcount > 0
+
+
+def confirm_memory(
+    conn: sqlite3.Connection,
+    memory_id: str,
+    source_ref: str | None = None,
+    *,
+    source_type: str = "session",
+) -> bool:
+    """D21-21 CONFIRM：同一事实再次出现 → 不新增行，只升级既有记忆。
+
+    口径（设计总纲 §10.3 六动作）：
+    - `certainty` 升级为 `confirmed`（只升不降；已是 confirmed 时保持）；
+    - `evidence_count` 累加 1（COALESCE 兜住存量 NULL）；
+    - `updated_at` 续期（TTL 起算点随再次确认后移）；
+    - 新来源写入 `memory_sources`（INSERT OR IGNORE，proof_count 读侧自然 +1）；
+    - **不碰** `needs_review`：待补证行即使再次被陈述，也仍留在候审队列，
+      不得借 CONFIRM 绕过 PENDING_EVIDENCE 的人工闸门。
+
+    返回 True = 命中一条 active 记忆并完成升级；False = 记忆不存在 / 非 active
+    （调用方退化为正常 store，绝不丢数据）。
+    """
+    mid = (memory_id or "").strip()
+    if not mid:
+        return False
+    now = _now_iso()
+    # T-222：与 insert/archive 共用同一把写锁——共享连接上若与他人的显式事务
+    # 交错，隐式事务的 commit 可能提前提交半程写入。RLock 允许同线程嵌套。
+    with _TXN_LOCK:
+        cur = conn.execute(
+            "UPDATE memories SET certainty='confirmed', "
+            "evidence_count=COALESCE(evidence_count, 0) + 1, updated_at=? "
+            "WHERE memory_id=? AND status='active'",
+            (now, mid),
+        )
+        if cur.rowcount <= 0:
+            # 无命中：可能有隐式事务未收尾，commit 空事务（不写任何行）
+            conn.commit()
+            return False
+        if source_ref:
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_sources (memory_id, source_ref, source_type) "
+                "VALUES (?,?,?)",
+                (mid, source_ref, source_type),
+            )
+        conn.commit()
+    return True
+
 
 
 def archive_memory(

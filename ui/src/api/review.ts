@@ -9,7 +9,7 @@
 //   后端并未提供，此处保持与真实契约一致（改成 body 形态会直接 404）。
 import { api } from './client'
 
-// 超期消化的后端默认阈值（D-30 七天规则）
+// 超期消化的后端默认阈值（D21-22：超期处置仍以 7 天为默认窗口）
 export const AUTO_RESOLVE_DEFAULT_DAYS = 7
 
 // 待审条目：后端 list_pending 返回 memories 表整行（SELECT m.*），
@@ -107,13 +107,24 @@ export function batchRejectMemory(memoryIds: string[], reason?: string) {
   })
 }
 
-// ---------- POST /v1/admin/review/auto-resolve（超期待审批量消化，D-30 七天规则） ----------
+// ---------- POST /v1/admin/review/auto-resolve（超期待审批量消化，D21-22） ----------
+// D21-22 起不再「保守直存」：超期只能转 inferred 低权注入或丢弃（软删）。
+export type AutoResolveAction = 'low_weight' | 'discard'
+
 export interface AutoResolveResult {
   resolved: number
+  action?: AutoResolveAction
+  low_weight?: number
+  discarded?: number
   [k: string]: unknown
 }
 
-// days 默认 7（后端缺省同值）；页面传显式天数便于用户调整阈值
-export function autoResolveReview(days: number = AUTO_RESOLVE_DEFAULT_DAYS) {
-  return api.post<AutoResolveResult>('/v1/admin/review/auto-resolve', { days })
+// days 默认 7（后端缺省同值）；action 缺省由后端读配置（出厂 low_weight）
+export function autoResolveReview(
+  days: number = AUTO_RESOLVE_DEFAULT_DAYS,
+  action?: AutoResolveAction,
+) {
+  const body: Record<string, unknown> = { days }
+  if (action) body.action = action
+  return api.post<AutoResolveResult>('/v1/admin/review/auto-resolve', body)
 }

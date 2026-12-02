@@ -1,16 +1,19 @@
 """engine/l3_adjudicate.py：L1.5 冲突提炼。
-2.0 口径：本模块 = L3 裁决（候选池 + 语义闸 + 四动作落库）；DB stage 键沿用历史契约名 l1_conflict。向量预筛属本层。
+2.0 口径：本模块 = L3 裁决（候选池 + 语义闸 + 六动作落库）；DB stage 键沿用历史契约名 l1_conflict。向量预筛属本层。
 
 流程（§架构约束 7）：
 1. 候选池查询：按新记忆分组，标签 OR 预过滤（共享维度的旧记忆，不截断全量召回）
 2. 分组分批：按上下文预算（batch_budget tokens）贪心装箱，同一新记忆只进一批；
    仅单记忆候选超上下文预算 → 按 priority 降序 top-k 截断 + anomaly_warn（唯一允许截断场景）
-3. prompt 渲染（{{new_memories}} + {{candidates}}）→ LLM → 四动作裁决（批内索引重映射回全局）
-4. 四动作落库：
-   - store: INSERT 新记忆
-   - skip: 不动
-   - update: 归档候选行（superseded_by=新id）+ INSERT 新记忆
-   - merge: INSERT 合并行（merged_content + 时间戳并集）+ 归档所有命中候选
+3. prompt 渲染（{{new_memories}} + {{candidates}}）→ LLM → 六动作裁决（批内索引重映射回全局）
+4. 六动作落库（§10.3）：
+   - store: INSERT 新记忆（= ADD）
+   - confirm: 不新增；certainty 升 confirmed + evidence_count+1 + updated_at 续期（= CONFIRM，
+     **先于近重复判定**：全池同内容/模型判 confirm 时不进隔离表）
+   - pending_evidence: 落 needs_review=1 的记忆侧候审队列（不进注入，等补证）
+   - skip: 不动（= REJECT）
+   - update: 归档候选行（superseded_by=新id）+ INSERT 新记忆（= SUPERSEDE）
+   - merge: INSERT 合并行（merged_content + 时间戳并集）+ 归档所有命中候选（= MERGE）
 
 TTL 字段按维度默认回填（ttl_days=None 时取维度默认）。
 """
@@ -91,7 +94,7 @@ class ConflictDecision:
     """单条新记忆的冲突裁决。"""
     new_memory_index: int           # 新记忆在输入列表中的序号（0-based）
     candidate_ids: list[str]        # 命中的候选 memory_id 列表
-    action: str                     # store/skip/update/merge
+    action: str                     # store/confirm/skip/update/merge/pending_evidence
     merged_content: str | None = None
     reason: str = ""
     relations: list[RelationEdge] = field(default_factory=list)   # T-135：关系判定（可选）
@@ -105,6 +108,10 @@ class AdjudicationResult:
     updated: list[str] = field(default_factory=list)       # update 产生的新 memory_id
     merged: list[str] = field(default_factory=list)        # merge 产生的新 memory_id
     archived: list[str] = field(default_factory=list)      # 被归档的旧 memory_id
+    #: D21-21：CONFIRM 命中的既有 memory_id（不新增行；certainty 升级 + 证据 +1 + 续期）
+    confirmed: list[str] = field(default_factory=list)
+    #: D21-22：PENDING_EVIDENCE 落库的新 memory_id（needs_review=1，进记忆侧候审队列）
+    pending_evidence: list[str] = field(default_factory=list)
     anomaly_warn: bool = False
     error: str | None = None
     prompt_meta: dict | None = None                         # #33：本次 L1.5 提示词版本元信息
@@ -314,7 +321,9 @@ def parse_adjudication_output(text: str) -> list[ConflictDecision]:
         if not isinstance(item, dict):
             continue
         action = item.get("action", "store")
-        if action not in ("store", "skip", "update", "merge"):
+        if action not in (
+            "store", "skip", "update", "merge", "confirm", "pending_evidence",
+        ):
             action = "store"
         result.append(ConflictDecision(
             new_memory_index=int(item.get("new_memory_index", 0)),
@@ -977,6 +986,9 @@ def _exact_dup_check(mem_conn: sqlite3.Connection, content: str | None) -> str |
     反复 store（2026-09-14 清理 3,874 条后立此治本项，实测 TOP 重复组 68 条、
     月增约 1,200 条多余）。LLM 裁决只能看到候选池内的重复，全池短路补上
     「候选池外已存在同 content」的盲区。附带 benefit：省一次 INSERT + FTS 同步。
+
+    D21-21（2026-12-02）：命中不再 skip 丢弃，改 **CONFIRM**——全池同内容
+    = 同一事实再次出现（独立来源），证据要 +1，而不是把新证据扔掉。
     """
     if not content:
         return None
@@ -985,6 +997,36 @@ def _exact_dup_check(mem_conn: sqlite3.Connection, content: str | None) -> str |
         (content,),
     ).fetchone()
     return row[0] if row else None
+
+
+#: D21-22：PENDING_EVIDENCE 的 notes 标记（记忆侧候审队列的机器可读锚点）。
+#: 与 operations/review.py 的 PENDING_EVIDENCE_MARK 同串——两层各留一份字符串，
+#: 避免 engine（低层）反向 import operations（高层）。
+PENDING_EVIDENCE_MARK: str = "PENDING_EVIDENCE"
+
+
+def _confirm_exact_duplicate(
+    mem_conn: sqlite3.Connection,
+    new_mem: dict,
+    source_ref: str | None,
+) -> str | None:
+    """D21-21 顺序守卫：先 CONFIRM（全池同内容），命中返回既有 memory_id。
+
+    这是「CONFIRM 优先于近重复判定」的落地点：任何 store 退化路径在调用
+    ``_quarantine_if_near_dup`` 之前先过本函数；同内容再次出现 → 证据 +1，
+    不新增行、不进隔离表。返回 None = 无精确重复，调用方继续走近重复/落库。
+    """
+    existing = _exact_dup_check(mem_conn, new_mem.get("content"))
+    if not existing:
+        return None
+    if memory_dao.confirm_memory(mem_conn, existing, source_ref=source_ref):
+        logger.info(
+            "L3 CONFIRM（全池同内容）: existing=%s evidence_count+1（不新增行）",
+            existing,
+        )
+        return existing
+    return None
+
 
 
 def _near_dup_check(
@@ -1551,10 +1593,18 @@ def _store_memory(
         sources = [(source_ref, "session")] if source_ref else None
 
     extra = _extra_of(new_mem)
-    # D-78 惊讶度先验：落库时算（纯词法零 LLM；旁路失败返回 None，不阻塞存储）
-    from sgme.engine.surprise import compute_for_store
+    # D-78 惊讶度先验：落库时算（纯词法零 LLM；旁路失败返回 None，不阻塞存储）。
+    # forget_request 豁免（2026-12-02）：移除任何预置分数并跳过计算——遗忘请求
+    # 的 surprise 必须保持 NULL，「永不计算」在落库口也成立（不只靠 compute 内判）。
+    from sgme.engine.surprise import FORGET_REQUEST_TYPE, compute_for_store
 
-    surprise = compute_for_store(mem_conn, new_mem.get("content"), new_mem.get("memory_type"))
+    if str(new_mem.get("memory_type") or "") == FORGET_REQUEST_TYPE:
+        extra.pop("surprise", None)
+        surprise = None
+    else:
+        surprise = compute_for_store(
+            mem_conn, new_mem.get("content"), new_mem.get("memory_type")
+        )
     if surprise is not None:
         extra["surprise"] = surprise
     new_id = memory_dao.insert_memory(
@@ -1693,6 +1743,55 @@ def _update_use_merged_content(cfg: dict) -> bool:
     except AttributeError:
         return True
     return val if isinstance(val, bool) else True
+
+
+# ---------- D-78 × D-29 合并辅助判据（2026-12-02） ----------
+
+def _surprise_merge_verdict(
+    mem_conn: sqlite3.Connection,
+    new_mem: dict,
+    cfg: dict | None,
+) -> tuple[bool, str]:
+    """用惊讶度复核 LLM 的 merge 裁决（D-78 作 D-29 合并辅助判据）。
+
+    口径（详见 ``engine/surprise.py::merge_gate``）：
+    - **forget_request 恒拒绝**——不受开关/阈值影响（「永不因低惊讶合并」）；
+    - ``l3.rules.surprise_merge_gate.enabled=false``（默认）→ 放行，零行为变化；
+    - 开启：按当前内容重算惊讶度（与落库同一函数，含冷启动绝对值回退），
+      低惊讶（与同类型已有记忆足够相似）放行，高惊讶拒绝 → 调用方降级 store。
+
+    实现放在动作分发前而不是 ``_merge_memory`` 内部：拒绝时要复用唯一的 store
+    分支（含查重短路/隔离），不能只让 `_merge_memory` 静默返回。
+    """
+    from sgme.engine.surprise import (
+        DEFAULT_MERGE_GATE_MAX_SURPRISE,
+        FORGET_REQUEST_TYPE,
+        compute_for_store,
+        merge_gate,
+    )
+
+    memory_type = str((new_mem or {}).get("memory_type") or "")
+    if memory_type == FORGET_REQUEST_TYPE:
+        # 阈值给到最宽也拒绝——显式走 merge_gate 保证理由文案与纯函数同源
+        return merge_gate(memory_type, 0.0, max_surprise=1.0)
+
+    gate: dict = {}
+    try:
+        rules = (((cfg or {}).get("l3") or {}).get("rules") or {})
+        gate = rules.get("surprise_merge_gate") or {}
+    except AttributeError:
+        gate = {}
+    if not bool(gate.get("enabled")):
+        return True, "surprise_merge_gate 关闭"
+
+    try:
+        max_surprise = float(gate.get("max_surprise", DEFAULT_MERGE_GATE_MAX_SURPRISE))
+    except (TypeError, ValueError):
+        max_surprise = DEFAULT_MERGE_GATE_MAX_SURPRISE
+    value = compute_for_store(
+        mem_conn, (new_mem or {}).get("content"), memory_type or None
+    )
+    return merge_gate(memory_type or None, value, max_surprise=max_surprise)
 
 
 def _merge_memory(
@@ -2053,7 +2152,7 @@ def _apply_l3_rules(
     decisions: dict[int, ConflictDecision] = {}
     remaining: list[CandidateGroup] = []
     tag_cache: dict[str, list[str]] = {}
-    action_of = {"store": "store", "skip": "skip", "supersede": "update"}
+    action_of = {"store": "store", "confirm": "confirm", "skip": "skip", "supersede": "update"}
 
     for g in groups:
         if g.new_memory_index in idem_skip or not g.candidates:
@@ -2476,7 +2575,7 @@ def resolve_conflicts(
 
     # 0.0 本地档判定（口径 P1，2026-11-29）：L3 开关独立于 L1。
     #     - reason 非空 = 配置点名要本地档但 provider/model 不完整 → ERROR + 本批不调
-    #       LLM，返回 error 让 pipeline 走 _fallback_direct_store（保守直存）；
+    #       LLM，返回 error 让 pipeline 走 _fallback_direct_store（降级直存）；
     #       **绝不**静默回云端（内容零出本机是硬口径）。
     #     - 启用 → 只把 refinement 链换成本地单节点；cfg 原对象不动（answer/care 等
     #       其余链路不受影响），本地不可达由 LLMUnavailable 分支处理（不降级云端）。
@@ -2580,9 +2679,11 @@ def resolve_conflicts(
                 result.skipped.append(i)
                 _rec(i, "skip", "幂等跳过（同源同内容已存在）", idem=True)
                 continue
-            if _exact_dup_check(mem_conn, new_mem.get("content")):  # T-167 全池查重短路
-                result.skipped.append(i)
-                _rec(i, "skip", "全池查重命中（内容完全相同）")
+            confirmed_id = _confirm_exact_duplicate(mem_conn, new_mem, source_ref)
+            if confirmed_id:  # D21-21：全池同内容 = 再次确认，优先于近重复
+                result.confirmed.append(confirmed_id)
+                _rec(i, "confirm", "全池同内容 → CONFIRM（证据 +1，不新增行）")
+                result.decisions[-1]["candidate_ids"] = [confirmed_id]
                 continue
             if _quarantine_if_near_dup(mem_conn, new_mem, cfg, result, source_ref):  # L1.5 F1（T1.6）
                 result.skipped.append(i)
@@ -2777,7 +2878,7 @@ def resolve_conflicts(
     if prescreen_skipped > 0:
         _record_prescreen_skip_run(mem_conn, bucket_key, prescreen_skipped, bucket_ctx)
 
-    # 4. 四动作落库
+    # 4. 六动作落库（store / confirm / pending_evidence / skip / update / merge）
     # 同一新记忆只进一批 → 至多一个裁决；按 new_memory_index 聚合（防御跨批重复）
     by_index: dict[int, ConflictDecision] = {}
     for d in all_decisions:
@@ -2806,6 +2907,40 @@ def resolve_conflicts(
             if _cid:
                 candidate_map.setdefault(_cid, _c)
 
+    # 4.0b D21-21 落库守卫（唯一顺序口径）：**先 CONFIRM，再近重复，再 store**。
+    # 全池同内容 = 同一事实再次出现 → 证据 +1（不新增行、不进隔离表）；
+    # 只有不构成确认时才允许 0.92 近重复隔离。所有 store 退化路径共用此函数，
+    # 防止某条路径漏掉顺序（update/merge 无候选时的退化最容易漏）。
+    def _store_with_guards(mem: dict, *, soft: bool = False):
+        """返回 (new_id, confirmed_id, quarantined) 三态之一。
+
+        - confirmed_id 非空：调用方记 result.confirmed，不落库；
+        - quarantined=True：已进近似重复隔离表，调用方记 skipped；
+        - new_id 非空：已落库。
+        """
+        confirmed_id = _confirm_exact_duplicate(mem_conn, mem, source_ref)
+        if confirmed_id:
+            return None, confirmed_id, False
+        if _quarantine_if_near_dup(mem_conn, mem, cfg, result, source_ref):  # L1.5 F1（T1.6）
+            return None, None, True
+        store_mem = dict(mem) if soft else mem
+        if soft:
+            store_mem["needs_review"] = 1
+        new_id = _store_memory(
+            mem_conn, store_mem, dimensions, source_ref,
+            prompt_version=prompt_version,
+            write_2_0=dual_write_enabled(cfg, store_mem.get("agent_tag")),
+            cfg=cfg,
+        )
+        return new_id, None, False
+
+    def _mark_decision_as(action: str, candidates: list[str], why: str) -> None:
+        """把刚写入的逐条决策改写成**实际发生**的动作（store 被确认/隔离时用）。"""
+        if result.decisions:
+            result.decisions[-1].update({
+                "action": action, "candidate_ids": list(candidates), "reason": why,
+            })
+
     for i, new_mem in enumerate(new_memories):
         # 幂等跳过：同源同内容已存在 → 不落库（确定性守卫，覆盖 LLM 漏判 skip 的场景）
         if i in idem_skip:
@@ -2818,6 +2953,20 @@ def resolve_conflicts(
         decision = by_index.get(i, ConflictDecision(i, [], "store", reason="无裁决默认 store"))
         action = decision.action
         reason = decision.reason
+        # D-78 × D-29（2026-12-02）：merge 前用惊讶度复核（辅助判据）。
+        # 低惊讶（与已有高度相似）才允许合并；高惊讶降级 store（宁留重复，不误合并）；
+        # forget_request 恒拒绝。默认开关关闭 → 此处对普通类型是零行为变化。
+        if action == "merge":
+            gate_allowed, gate_reason = _surprise_merge_verdict(mem_conn, new_mem, cfg)
+            if not gate_allowed:
+                action = "store"
+                reason = (
+                    f"{reason} | surprise_merge_gate:{gate_reason}" if reason
+                    else f"surprise_merge_gate:{gate_reason}"
+                )
+                logger.info(
+                    "L3 合并闸拒绝 → 降级 store: new_memory#%d %s", i, gate_reason
+                )
         soft_skip = False
         #: 逃生门依据（仅本地档 + 配了 dimension_escape_similarity 且实际放行时非空），
         #: 供 local_decision 事件 detail 留痕；其余路径恒 None。
@@ -2993,24 +3142,19 @@ def resolve_conflicts(
             "reason": reason, "idempotent_skip": False,
         })
         if action == "store":
-            if _exact_dup_check(mem_conn, new_mem.get("content")):  # T-167 全池查重短路
-                result.skipped.append(i)
+            new_id, confirmed_id, quarantined = _store_with_guards(new_mem, soft=soft_skip)
+            if confirmed_id:  # D21-21：全池同内容 → CONFIRM（优先于近重复）
+                result.confirmed.append(confirmed_id)
+                _mark_decision_as(
+                    "confirm", [confirmed_id],
+                    "全池同内容 → CONFIRM（证据 +1，不新增行）",
+                )
                 continue
-            if _quarantine_if_near_dup(mem_conn, new_mem, cfg, result, source_ref):  # L1.5 F1（T1.6）
+            if quarantined:
                 result.skipped.append(i)
+                _mark_decision_as("skip", [], "近似重复隔离")
                 continue
-            # 软跳过落副本（needs_review=1），不动 new_mem 原对象（下游还要用它）
-            if soft_skip:
-                store_mem: dict = dict(new_mem)
-                store_mem["needs_review"] = 1
-            else:
-                store_mem = new_mem
-            new_id = _store_memory(
-                mem_conn, store_mem, dimensions, source_ref,
-                prompt_version=prompt_version,
-                write_2_0=dual_write_enabled(cfg, store_mem.get("agent_tag")),
-                cfg=cfg,
-            )
+            assert new_id is not None  # 三态互斥：未确认、未隔离 → 必然已落库
             new_mem["memory_id"] = new_id  # 写回，供 L2 场景关联
             if soft_skip:
                 result.soft_skipped += 1  # 独立计数（不计入 stored/skipped）
@@ -3045,7 +3189,82 @@ def resolve_conflicts(
                 result.stored.append(new_id)
                 if i in no_cand_indices:  # T-321：无候选默认 store，独立留痕
                     no_cand_store_n += 1
+        elif action == "confirm":
+            # D21-21：不新增；升级候选。候选不可用（模型给了不存在/非 active 的 id）
+            # 时退化为 store（先过 CONFIRM/近重复守卫），绝不丢数据。
+            cid = decision.candidate_ids[0] if decision.candidate_ids else None
+            if cid and memory_dao.confirm_memory(mem_conn, cid, source_ref=source_ref):
+                result.confirmed.append(cid)
+            else:
+                logger.warning(
+                    "L3 CONFIRM 候选不可用 → 退化 store: new_memory#%d candidate=%s",
+                    i, cid,
+                )
+                new_id, confirmed_id, quarantined = _store_with_guards(new_mem)
+                if confirmed_id:
+                    result.confirmed.append(confirmed_id)
+                    _mark_decision_as(
+                        "confirm", [confirmed_id],
+                        "CONFIRM 候选不可用，但全池同内容 → 改确认既有记忆",
+                    )
+                    continue
+                if quarantined:
+                    result.skipped.append(i)
+                    _mark_decision_as("skip", [], "CONFIRM 候选不可用 → 近似重复隔离")
+                    continue
+                assert new_id is not None
+                new_mem["memory_id"] = new_id
+                result.stored.append(new_id)
+                _mark_decision_as(
+                    "store", [], f"{reason} | confirm_candidate_missing→store",
+                )
+        elif action == "pending_evidence":
+            # D21-22：证据不足/冲突未决 → 保留候选进记忆侧候审队列（needs_review=1），
+            # 不进注入；超期由 operations.review 按配置转低权或丢弃（不得自动升格）。
+            # CONFIRM 仍优先：全池同内容说明证据已足够（同一事实再次出现）。
+            confirmed_id = _confirm_exact_duplicate(mem_conn, new_mem, source_ref)
+            if confirmed_id:
+                result.confirmed.append(confirmed_id)
+                _mark_decision_as(
+                    "confirm", [confirmed_id],
+                    "全池同内容 → CONFIRM（优先于 PENDING_EVIDENCE）",
+                )
+                continue
+            store_mem = dict(new_mem)
+            store_mem["needs_review"] = 1
+            new_id = _store_memory(
+                mem_conn, store_mem, dimensions, source_ref,
+                prompt_version=prompt_version,
+                write_2_0=dual_write_enabled(cfg, store_mem.get("agent_tag")),
+                cfg=cfg,
+            )
+            new_mem["memory_id"] = new_id
+            result.pending_evidence.append(new_id)
+            try:
+                from sgme.data import local_tier_event_dao
+
+                local_tier_event_dao.append_memory_note(
+                    mem_conn, new_id,
+                    f"{PENDING_EVIDENCE_MARK}："
+                    f"{decision.reason or '证据不足/冲突未决'}"
+                    "（needs_review=1，不进注入，待补证）",
+                )
+            except Exception:  # noqa: BLE001 —— 审计面不阻塞主链
+                logger.warning(
+                    "L3 PENDING_EVIDENCE 理由写 notes 异常（不阻塞）: memory=%s",
+                    new_id, exc_info=True,
+                )
         elif action == "skip":
+            # D21-21：模型判 skip 但全池存在同内容 → 仍是「同一事实再次出现」，
+            # 应 CONFIRM（证据 +1）而非丢弃。非精确重复才走 skip。
+            confirmed_id = _confirm_exact_duplicate(mem_conn, new_mem, source_ref)
+            if confirmed_id:
+                result.confirmed.append(confirmed_id)
+                _mark_decision_as(
+                    "confirm", [confirmed_id],
+                    "LLM 判 skip，但全池同内容 → CONFIRM（证据 +1）",
+                )
+                continue
             result.skipped.append(i)
         elif action == "update":
             if decision.candidate_ids:
@@ -3082,21 +3301,23 @@ def resolve_conflicts(
                 # 只增 1 行（2026-11-30 可观测性缺陷，会误导运维判断）。
                 result.archived.append(decision.candidate_ids[0])
             else:
-                # 无候选 → 退化为 store（T-167：仍做全池查重短路）
-                if _exact_dup_check(mem_conn, new_mem.get("content")):
-                    result.skipped.append(i)
+                # 无候选 → 退化为 store（D21-21：先 CONFIRM，再近重复）
+                new_id, confirmed_id, quarantined = _store_with_guards(new_mem)
+                if confirmed_id:
+                    result.confirmed.append(confirmed_id)
+                    _mark_decision_as(
+                        "confirm", [confirmed_id],
+                        "update 无候选退化时全池同内容 → CONFIRM",
+                    )
                     continue
-                if _quarantine_if_near_dup(mem_conn, new_mem, cfg, result, source_ref):  # L1.5 F1（T1.6）
+                if quarantined:
                     result.skipped.append(i)
+                    _mark_decision_as("skip", [], "update 退化 → 近似重复隔离")
                     continue
-                new_id = _store_memory(
-                    mem_conn, new_mem, dimensions, source_ref,
-                    prompt_version=prompt_version,
-                    write_2_0=dual_write_enabled(cfg, new_mem.get("agent_tag")),
-                    cfg=cfg,
-                )
+                assert new_id is not None
                 new_mem["memory_id"] = new_id
                 result.stored.append(new_id)
+                _mark_decision_as("store", [], f"{reason} | update_no_candidate→store")
         elif action == "merge":
             if decision.candidate_ids and decision.merged_content:
                 new_id = _merge_memory(
@@ -3108,21 +3329,23 @@ def resolve_conflicts(
                 result.merged.append(new_id)
                 result.archived.extend(decision.candidate_ids)
             else:
-                # 无候选/无 merged_content → 退化为 store（T-167：仍做全池查重短路）
-                if _exact_dup_check(mem_conn, new_mem.get("content")):
-                    result.skipped.append(i)
+                # 无候选/无 merged_content → 退化为 store（D21-21：先 CONFIRM，再近重复）
+                new_id, confirmed_id, quarantined = _store_with_guards(new_mem)
+                if confirmed_id:
+                    result.confirmed.append(confirmed_id)
+                    _mark_decision_as(
+                        "confirm", [confirmed_id],
+                        "merge 退化时全池同内容 → CONFIRM",
+                    )
                     continue
-                if _quarantine_if_near_dup(mem_conn, new_mem, cfg, result, source_ref):  # L1.5 F1（T1.6）
+                if quarantined:
                     result.skipped.append(i)
+                    _mark_decision_as("skip", [], "merge 退化 → 近似重复隔离")
                     continue
-                new_id = _store_memory(
-                    mem_conn, new_mem, dimensions, source_ref,
-                    prompt_version=prompt_version,
-                    write_2_0=dual_write_enabled(cfg, new_mem.get("agent_tag")),
-                    cfg=cfg,
-                )
+                assert new_id is not None
                 new_mem["memory_id"] = new_id
                 result.stored.append(new_id)
+                _mark_decision_as("store", [], f"{reason} | merge_fallback→store")
 
         # T-135：语义边（新记忆落库拿到 memory_id 后写入；skip/无裁决时 new_id 为空 → 0）
         result.semantic_edges_written += _write_semantic_edges(mem_conn, new_mem, decision, cfg)
@@ -3158,9 +3381,10 @@ def resolve_conflicts(
         )
 
     logger.info(
-        "L1.5 完成: store=%d skip=%d update=%d merge=%d archived=%d warn=%s "
-        "unit_edges=%s",
-        len(result.stored), len(result.skipped), len(result.updated),
+        "L1.5 完成: store=%d confirm=%d pending_evidence=%d skip=%d update=%d "
+        "merge=%d archived=%d warn=%s unit_edges=%s",
+        len(result.stored), len(result.confirmed), len(result.pending_evidence),
+        len(result.skipped), len(result.updated),
         len(result.merged), len(result.archived), result.anomaly_warn,
         {k: v for k, v in (result.unit_edges or {}).items() if v},
     )
