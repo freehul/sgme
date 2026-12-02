@@ -100,7 +100,7 @@ baseUrl: process.env.SGME_BASE_URL ?? 'http://<NAS_IP>:9910'   # 环境变量注
 agentKey: process.env.SGME_AGENT_KEY   # 环境变量注入，密钥不落盘
 adminKey: process.env.SGME_ADMIN_KEY
 agentId: dsh
-injectMode: daily
+injectMode: i1i2i3   # 画像注入分层（i1 常驻 / i2 信号 / i3 按需，可组合）
 syncOnTurnEnd: true
 eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（精确 type 或 前缀_*）
 ```
