@@ -28,12 +28,13 @@ curl -s -X POST -H "X-API-Key: $SGME_AGENT_KEY" -H 'Content-Type: application/js
 
   `reason` 为空/空白直接 400 `ERR_INVALID_ARGS`；拒绝是幂等的，已拒绝的行不会被二次理由覆盖。
 
-- **批量消化超期项**（慎用）：默认 7 天未处理按「保守直存」处理——放行进库但 notes 追加 `未经人工确认（超期 N 天保守直存）`，是**未经人工裁决**的记忆，后续只能按该标记批量复查。
+- **批量消化超期项**（慎用）：默认 7 天未处理按 `action` 处置——`low_weight`（默认）转 `inferred` 低权注入（绝不写 confirmed，notes 追加「超期：转 inferred 低权注入」）；`discard` 软删（`status='rejected'`，可恢复，notes 追加「超期：丢弃」）。两类都**未经人工裁决**，可按 notes 标记批量复查。
 
 ```bash
 curl -s -X POST -H "X-API-Key: $SGME_AGENT_KEY" -H 'Content-Type: application/json' \
-  -d '{"days":7}' "$SGME_URL/v1/admin/review/auto-resolve"
-# → {"resolved": N}；N 是本次实际消化条数
+  -d '{"days":7,"action":"low_weight"}' "$SGME_URL/v1/admin/review/auto-resolve"
+# → {"resolved": N, "action": "low_weight", "low_weight": N, "discarded": 0}
+# action 可省略（读 l3_adjudicate.pending_evidence.expire_action，出厂 low_weight）；discard 传 "discard"
 ```
 
 - **坑**：`approve` 只把 `needs_review` 置 0，**不会**把 `status='rejected'` 拉回 active；对已拒绝的行调 approve 等于没救。要恢复先 `memory_unreject`。

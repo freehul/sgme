@@ -5,14 +5,14 @@
 承接的入口
 ----------
 - 检索链路（``operations/search.py`` memory 层）→ ``record_memory_usage(source="search")``
-- 注入链路（``operations/inject.py`` 两分支）→ ``record_memory_usage(source="inject")``
+- 注入链路（``operations/inject.py`` I2/I3 层）→ ``record_memory_usage(source="inject")``
 - HTTP ``GET /v1/admin/memories/usage``（管理员 Key）→ ``query_memory_usage`` /
   ``query_unused_memories``
 
 口径与边界
 ----------
 - 双源：``search`` = 检索命中（memory 层结果集）、``inject`` = 画像注入
-  （``section_results`` 即注入集，T-203 G1 在案）；跨 section 去重由 DAO 兜底。
+  （I2/I3 命中集；I1 是短句摘要，无 memory_id 不入账）；跨段去重由 DAO 兜底。
 - A2 政策修订（2026-10-10 用户批）：**仅限本表**——检索链路可写
   ``memory_usage_daily``；``memory_stats`` / ``last_recalled_at`` 链路照旧禁止。
 - caller 值域对齐 api_usage 中间件口径：agent_id / default / anonymous /

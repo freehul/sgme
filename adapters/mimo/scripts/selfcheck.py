@@ -90,7 +90,7 @@ def main(argv=None) -> int:
         run("②ᵇ api-compat（能力面，D-58）",
             lambda: (lambda r: "ok" if r["ok"] else r["reason"])(c.api_compat_check()))
         run("③ search（记忆检索）", lambda: _count(c.search("接入自检", limit=1)))
-        run("④ inject（画像注入）", lambda: _count(c.inject("daily")))
+        run("④ inject（I1/I2/I3 分层画像）", lambda: _count(c.inject()))
         run("⑤ skill_search（技能检索）", lambda: _count(c.skill_search("sgme", limit=3)))
         run("⑥ wiki_search（知识库检索）", lambda: _count(c.wiki_search("接入", limit=3)))
         run("⑦ events_pull（事件游标）", lambda: _count(c.events_pull("mimo", 5)))

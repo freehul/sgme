@@ -85,7 +85,7 @@ SGME 事件三类：`care_*`（关怀）、`memory_updated`（记忆更新）、
 |---|---|---|---|
 | 1 | agent_onboarding | MCP | `sgme_client.py agent-onboarding` |
 | 2 | append | HTTP | `sgme_client.py append --session <key> --text "……" [--role user\|assistant] [--file <path>]` |
-| 3 | inject | HTTP | `sgme_client.py inject --mode daily\|coding\|work\|full` |
+| 3 | inject | HTTP | `sgme_client.py inject --profile i1\|i2\|i3\|i1i2i3`（缺省 i1i2i3） |
 | 4 | search | HTTP | `sgme_client.py search "<query>" --limit 5 [--scopes memory,skills,wiki]`（`wiki`=场景层+知识库页面；只要页面传 `wiki_pages`，查原始会话传 `sessions`） |
 | 5 | answer | HTTP | `sgme_client.py answer "<问题>"` |
 | 6 | wiki_search | HTTP | `sgme_client.py wiki-search "<q>"` |
@@ -103,7 +103,7 @@ SGME 事件三类：`care_*`（关怀）、`memory_updated`（记忆更新）、
 | 18 | review_list | MCP | `sgme_client.py review-list [--limit 50] [--offset 0] [--dimension <d>]` |
 | 19 | review_approve | MCP | `sgme_client.py review-approve <memory_id> [--note "……"]` |
 | 20 | review_reject | MCP | `sgme_client.py review-reject <memory_id> --reason "……"` |
-| 21 | review_auto_resolve | MCP | `sgme_client.py review-auto-resolve [--days 7]`（超期待审按保守直存放行） |
+| 21 | review_auto_resolve | MCP | `sgme_client.py review-auto-resolve [--days 7] [--action low_weight\|discard]`（超期待审转低权注入或软删；缺省读配置，不再保守直存） |
 | 22 | stats | MCP | `sgme_client.py stats` |
 | 23 | health | HTTP | `sgme_client.py health` |
 | 24 | config_get | MCP | `sgme_client.py config-get [--section <s>]` |

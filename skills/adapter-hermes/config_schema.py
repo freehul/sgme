@@ -60,10 +60,10 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         ),
         # —— 行为偏好 ——
         ProviderField(
-            key="inject_mode", label="注入模式", kind=KIND_SELECT, default="daily",
-            description="画像注入场景模板",
-            env_fallbacks=("SGME_INJECT_MODE",), inline=True, group="行为偏好",
-            options=_opts(("daily", "日常"), ("coding", "编码"), ("work", "工作"), ("full", "全量")),
+            key="inject_profile", label="注入分层", kind=KIND_SELECT, default="i1i2i3",
+            description="画像注入分层：i1 常驻 / i2 信号 / i3 按需（可组合）",
+            env_fallbacks=("SGME_INJECT_PROFILE",), inline=True, group="行为偏好",
+            options=_opts(("i1", "常驻"), ("i2", "信号"), ("i3", "按需"), ("i1i2i3", "三层")),
         ),
         ProviderField(
             key="inject_max_tokens", label="注入预算（tokens）", kind=KIND_NUMBER, default="800",

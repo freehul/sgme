@@ -13,6 +13,12 @@ hooks 实现会话生命周期自动化。
 
 - MCP：`python -m claude_sgme.mcp_proxy`（stdio 动态透传；UTF-8 固定，Windows
   GBK 环境不崩 `tools/list`）；`install.py` 注册 `~/.claude.json` 的 MCP server `sgme`。
+- **技能落盘（D-60，2026-12-02）**：`skill_materialize` 在本地代理进程内落盘到
+  调用方 `dest_dir/<name>/`，走两级缓存（目录版本短路 + `package_sha256` 比对），
+  命中零下载；旧服务端（包通道 404/405）回退远端服务端物化。`tools/list` 中该工具
+  描述会动态追加「本地缓存」说明。
+- **待审队列（D21-22）**：`review_auto_resolve` 透传 `days` + `action`
+  （`low_weight`=转低权注入 / `discard`=软删）；缺省 `action` 读服务端配置。
 - **角色装配（T-303）**：调用 `role_assemble` 时默认传 `render=true`（服务端替换
   `{{char}}/{{user}}` 宏）；`user_name` 只在已知用户显示名时传，未知省略（服务端回落「你」）。
 - hooks（注册进 `~/.claude/settings.json`）：
@@ -59,7 +65,7 @@ SGME 第四模块 credentials 是跨机共享的 API Key / token / 密码的集�
 
 ## 获取完整包（技能库）
 
-本适配器是终端 agent：跨机取技能完整包直接走**包通道**——`GET /v1/skills/{name}/package`（tar.gz；按包内 `MANIFEST.sha256` 校验后解包，失败不留残件），或 `skill_fetch.py --name <name> --dest <目录>` 一键下载校验解包（脚本经 `GET /v1/onboarding/docs` 在线获取）；同机可用 `skill_materialize`（落盘在 SGME 服务端文件系统）。
+本适配器是终端 agent：优先直接调 `skill_materialize`——本地代理会走两级缓存并落盘到调用方 `dest_dir/<name>/`（命中零下载；旧服务端回退服务端物化）。也可直接走**包通道**——`GET /v1/skills/{name}/package`（tar.gz；按包内 `MANIFEST.sha256` 校验后解包，失败不留残件），或 `skill_fetch.py --name <name> --dest <目录>` 一键下载校验解包（脚本经 `GET /v1/onboarding/docs` 在线获取）；同机可用 `skill_materialize`（此时落盘在 SGME 服务端文件系统）。
 
 ## 汇报规范（v3 新增）
 按 SGME 汇报规范输出：结论先行（一句话）+ 关键数据（实测并附来源/命令）+ 要点列表（≤7 条）+ 遗留风险/未验证项 + 下一步选项（不替用户决定）。

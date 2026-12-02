@@ -17,6 +17,7 @@ import {
   createMemoryGetTool,
   createMemoryRejectTool,
   createMemorySearchTool,
+  createReviewAutoResolveTool,
   registerTools,
 } from '../src/tools.js'
 import type { SgmeClient } from '../src/sgme-client.js'
@@ -290,5 +291,33 @@ describe('registerTools 注册（T-86 扩充 → SGME 1.2.2 对齐）', () => {
     expect(serialized).not.toContain('identity/projects')
     expect(serialized).toContain('identity/status/focus/goals/ideas')
     expect(serialized).toContain('已裁剪')
+  })
+})
+
+// ---------- 待审队列：D21-22 超期低权/丢弃 ----------
+
+describe('review_auto_resolve tool (D21-22)', () => {
+  it('action 透传并回显处置计数', async () => {
+    const client = makeMockClient({
+      reviewAutoResolve: vi.fn(async () => ({
+        resolved: 3,
+        action: 'discard',
+        low_weight: 0,
+        discarded: 3,
+      })),
+    })
+    const tool = asToolLike(createReviewAutoResolveTool(client))
+    const result = (await tool.execute({ days: 3, action: 'discard' })) as string
+    expect(client.reviewAutoResolve).toHaveBeenCalledWith(3, 'discard')
+    expect(result).toContain('action=discard')
+    expect(result).toContain('discarded=3')
+    expect(result).not.toContain('保守直存')
+  })
+
+  it('参数面声明 action 枚举 low_weight/discard', () => {
+    const tool = createReviewAutoResolveTool(makeMockClient({}))
+    const serialized = JSON.stringify(tool)
+    expect(serialized).toContain('low_weight')
+    expect(serialized).toContain('discard')
   })
 })

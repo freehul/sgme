@@ -631,8 +631,8 @@ class TestMcpMethodSignatures(NoDeployConfig):
         c.review_auto_resolve()
         self.assertEqual(mo.call_args.args[0], "review_auto_resolve")
         self.assertEqual(mo.call_args.args[1], {"days": 7})
-        c.review_auto_resolve(days=3)
-        self.assertEqual(mo.call_args.args[1], {"days": 3})
+        c.review_auto_resolve(days=3, action="low_weight")
+        self.assertEqual(mo.call_args.args[1], {"days": 3, "action": "low_weight"})
 
     def test_stats(self):
         c, mo = self._client()
@@ -918,8 +918,9 @@ class TestCLI(NoDeployConfig):
              "review_approve", ("m-1", "看过没问题")),
             (["review-reject", "m-1", "--reason", "与事实不符"],
              "review_reject", ("m-1", "与事实不符")),
-            (["review-auto-resolve"], "review_auto_resolve", (7,)),
-            (["review-auto-resolve", "--days", "3"], "review_auto_resolve", (3,)),
+            (["review-auto-resolve"], "review_auto_resolve", (7, None)),
+            (["review-auto-resolve", "--days", "3"], "review_auto_resolve", (3, None)),
+            (["review-auto-resolve", "--action", "low_weight"], "review_auto_resolve", (7, "low_weight")),
             (["role-active-get"], "role_active_get", ()),
             (["role-active-set", "role-1"], "role_active_set", ("role-1",)),
             (["persona-fill", "role-1", "你中学在哪上的？"],

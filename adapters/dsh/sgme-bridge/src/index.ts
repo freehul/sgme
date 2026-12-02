@@ -76,7 +76,7 @@ export const Config: Schema<Config> = Schema.object({
   agentKey: Schema.string().default('').description('SGME agent key（/v1/admin/agents/register 签发）'),
   adminKey: Schema.string().default('').description('SGME admin key（触发提炼用）'),
   agentId: Schema.string().default('dsh').description('SGME agent id'),
-  injectMode: Schema.union(['daily', 'full', 'coding', 'work']).default('daily').description('画像注入模式'),
+  injectMode: Schema.union(['i1', 'i2', 'i3', 'i1i2', 'i1i3', 'i2i3', 'i1i2i3']).default('i1i2i3').description('画像注入分层（D21-31：i1 常驻 / i2 信号 / i3 按需，可组合）'),
   roleInject: Schema.boolean().default(true).description('首步自动注入当前激活角色的人设（/v1/admin/care/active-role 非空时；换皮不换芯）'),
   injectMaxTokens: Schema.number().default(800).description('画像注入 token 上限'),
   searchLimit: Schema.number().default(5).description('检索返回条数上限'),

@@ -153,9 +153,9 @@ def _repair_blocks(data: dict) -> list[dict]:
 # ---------- 1. 向后兼容：不传 history ----------
 
 
-def test_mode_inject_without_history_has_no_repair(conns, cfg):
+def test_inject_without_history_has_no_repair(conns, cfg):
     mem_conn, _s, _w = conns
-    data = _data(inject_operation(mem_conn, cfg, mode="daily"))
+    data = _data(inject_operation(mem_conn, cfg))
     assert _repair_blocks(data) == []
     # 不新增顶层字段，既有契约不变
     # D-79（2026-11-05）：tier0 字段已整体砍除，响应只剩 blocks + stats
@@ -167,7 +167,7 @@ def test_mode_inject_without_history_has_no_repair(conns, cfg):
 
 def test_cold_history_appends_repair_block(conns, cfg):
     mem_conn, _s, _w = conns
-    data = _data(inject_operation(mem_conn, cfg, mode="daily", history=COLD_HISTORY))
+    data = _data(inject_operation(mem_conn, cfg, history=COLD_HISTORY))
     blocks = _repair_blocks(data)
     assert len(blocks) == 1
     block = blocks[0]
@@ -181,8 +181,8 @@ def test_cold_history_appends_repair_block(conns, cfg):
 
 def test_cold_history_does_not_alter_existing_blocks(conns, cfg):
     mem_conn, _s, _w = conns
-    base = _data(inject_operation(mem_conn, cfg, mode="daily"))
-    wired = _data(inject_operation(mem_conn, cfg, mode="daily", history=COLD_HISTORY))
+    base = _data(inject_operation(mem_conn, cfg))
+    wired = _data(inject_operation(mem_conn, cfg, history=COLD_HISTORY))
     assert wired["blocks"][: len(base["blocks"])] == base["blocks"]
     assert wired["stats"] == base["stats"]
 
@@ -192,7 +192,7 @@ def test_cold_history_does_not_alter_existing_blocks(conns, cfg):
 
 def test_normal_history_no_repair(conns, cfg):
     mem_conn, _s, _w = conns
-    data = _data(inject_operation(mem_conn, cfg, mode="daily", history=NORMAL_HISTORY))
+    data = _data(inject_operation(mem_conn, cfg, history=NORMAL_HISTORY))
     assert _repair_blocks(data) == []
 
 
@@ -202,7 +202,7 @@ def test_normal_history_no_repair(conns, cfg):
 def test_already_repaired_suppresses_repair(conns, cfg):
     mem_conn, _s, _w = conns
     data = _data(inject_operation(
-        mem_conn, cfg, mode="daily", history=COLD_HISTORY, already_repaired=True,
+        mem_conn, cfg, history=COLD_HISTORY, already_repaired=True,
     ))
     assert _repair_blocks(data) == []
 
@@ -213,11 +213,11 @@ def test_already_repaired_suppresses_repair(conns, cfg):
 def test_custom_filter_cold_history_appends_repair(conns, cfg):
     mem_conn, _s, _w = conns
     data = _data(inject_operation(
-        mem_conn, cfg,
+        mem_conn, cfg, profile="i3",
         custom_filter={"dimensions": ["identity"], "limit": 3},
         history=COLD_HISTORY,
     ))
-    assert data["stats"]["mode"] == "custom"
+    assert data["stats"]["profile"] == "i3"
     assert len(_repair_blocks(data)) == 1
 
 
@@ -227,7 +227,7 @@ def test_custom_filter_cold_history_appends_repair(conns, cfg):
 def test_malformed_history_entries_are_tolerated(conns, cfg):
     mem_conn, _s, _w = conns
     dirty = ["not-a-dict", None, {"role": "user"}, _u("嗯"), _u("哦")]
-    data = _data(inject_operation(mem_conn, cfg, mode="daily", history=dirty))  # type: ignore[arg-type]
+    data = _data(inject_operation(mem_conn, cfg, history=dirty))  # type: ignore[arg-type]
     assert len(_repair_blocks(data)) == 1
 
 
@@ -237,7 +237,7 @@ def test_malformed_history_entries_are_tolerated(conns, cfg):
 def test_http_inject_passes_history(client):
     resp = client.post(
         "/v1/inject",
-        json={"mode": "daily", "history": COLD_HISTORY},
+        json={"history": COLD_HISTORY},
         headers={"X-API-Key": "test-agent-key"},
     )
     assert resp.status_code == 200, resp.text
@@ -247,7 +247,7 @@ def test_http_inject_passes_history(client):
 def test_http_inject_without_history_unchanged(client):
     resp = client.post(
         "/v1/inject",
-        json={"mode": "daily"},
+        json={},
         headers={"X-API-Key": "test-agent-key"},
     )
     assert resp.status_code == 200, resp.text
@@ -258,11 +258,11 @@ def test_http_inject_without_history_unchanged(client):
 
 
 def test_mcp_inject_accepts_optional_history(mcp):
-    data = _call_mcp(mcp, "inject", {"mode": "daily", "history": COLD_HISTORY})
+    data = _call_mcp(mcp, "inject", {"history": COLD_HISTORY})
     assert "blocks" in data
     assert len(_repair_blocks(data)) == 1
 
 
 def test_mcp_inject_without_history_unchanged(mcp):
-    data = _call_mcp(mcp, "inject", {"mode": "daily"})
+    data = _call_mcp(mcp, "inject", {})
     assert _repair_blocks(data) == []

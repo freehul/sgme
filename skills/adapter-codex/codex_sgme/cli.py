@@ -25,7 +25,9 @@ def _parser() -> argparse.ArgumentParser:
 
     start = commands.add_parser("start", help="inject profile and pull signals")
     _add_lifecycle_args(start)
-    start.add_argument("--mode", default="daily")
+    start.add_argument("--profile", default=None,
+                       choices=["i1", "i2", "i3", "i1i2", "i1i3", "i2i3", "i1i2i3"],
+                       help="I1/I2/I3 分层（缺省 i1i2i3）")
     start.add_argument("--max-tokens", type=int, default=800)
 
     turn = commands.add_parser("turn", help="append one turn from JSON on stdin")
@@ -60,7 +62,7 @@ def _run_lifecycle(args: argparse.Namespace, adapter: SgmeAdapter) -> Any:
         cursor_store=JsonCursorStore(Path(args.cursor_file)),
     )
     if args.command == "start":
-        return bridge.start(mode=args.mode, max_tokens=args.max_tokens)
+        return bridge.start(profile=args.profile, max_tokens=args.max_tokens)
     if args.command == "end":
         return bridge.end()
     payload = json.load(sys.stdin)

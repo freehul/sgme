@@ -618,7 +618,7 @@ def _patch_lenient_notifications() -> None:
 ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "agent_onboarding", "description": "连接即发现：SGME 版本/能力清单/快速上手指引（本工具）"},
     {"name": "append", "description": "L0 捕获：写入原始会话（幂等），content 需 # {ISO时间戳} {role} 格式；可选 agent_id 标注来源（溯源）"},
-    {"name": "inject", "description": "记忆注入：按模式模板（mode）或 2.1 分层 profile=i1i2i3（I1 常驻/I2 信号/I3 按需）查询记忆池，返回注入块（画像视图）"},
+    {"name": "inject", "description": "记忆注入：按 I1/I2/I3 分层（profile 可选单层 i1/i2/i3 或组合，缺省 i1i2i3；I1 常驻/I2 信号/I3 按需）查询记忆池，返回注入块（画像视图）"},
     {"name": "search", "description": "混合检索：BM25 + 向量 + RRF，带溯源（记忆池）"},
     {"name": "answer", "description": "聚合答案（T-149）：跨会话计数/列举/时序推理——检索候选+facts 证据+LLM 生成，比 search 多一步答案合成"},
     {"name": "wiki_search", "description": "检索 wiki 知识库（wiki_pages 知识文档，FTS5 BM25 + 兜底）"},
@@ -656,7 +656,7 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "signal_ack", "description": "写消费回执（claimed/acked/failed；认领后报告处理结果，ST-27）"},
     {"name": "signal_clear", "description": "批量清空未消费信号（全部标记已消费；可选 type 过滤与订阅者游标推进；幂等，T-87）"},
     {"name": "role_list", "description": "列出可用角色模板（管家/伴侣/朋友/导师，含人设摘要；换皮不换芯，ST-29）"},
-    {"name": "role_assemble", "description": "装配角色沟通提示词（角色卡 system_prompt + care_policy + 画像，可选 inject_mode；ST-29）"},
+    {"name": "role_assemble", "description": "装配角色沟通提示词（角色卡 system_prompt + care_policy + 画像；inject_mode 为兼容开关，非空即附加默认 I1/I2/I3 画像；ST-29）"},
     {"name": "role_active_get", "description": "读取当前沟通角色（未设置返回 role_id=null；ST-29）"},
     {"name": "role_active_set", "description": "设置当前沟通角色（换皮不换芯，只换角色不换记忆池；ST-29）"},
     {"name": "persona_fill", "description": "人设懒补全（D-76）：用户追问角色人生没写过的细节时调用——查档案命中直接用；未命中生成类型级事实+冲突检查+写回角色卡；status=hit/filled/unset（unset 答「这个我没提过」）"},
@@ -679,6 +679,8 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "skill_candidate_list", "description": "技能候选池列表（D-67）：按 status（pending/accepted/ignored/promoted）与 min_confidence 分页"},
     {"name": "skill_candidate_adopt", "description": "把一条 skill_candidate 记忆转成技能候选（D-67，幂等；不写正式技能库，高置信 accepted、其余 pending）；需管理员 Key"},
     {"name": "skill_candidate_review", "description": "审核技能候选（D-67）：accepted/ignored/pending/promoted，幂等；忽略后不再出现在待消费队列；需管理员 Key"},
+    {"name": "skill_nomination_list", "description": "技能提名队列（D21-34/D21-39）：pending 指针 + 状态计数；查询时按 skills.nominations_retention_days 惰性过期（默认 30 天）"},
+    {"name": "skill_nomination_adopt", "description": "采纳技能提名（D21-34/D21-39）：凭 nomination_id 提交 SKILL.md 全文（content 必填、过 gates、禁 scripts 声明）→ 建技能候选（pending）并置指针 adopted；幂等键 = nomination_id"},
     {"name": "credential_list", "description": "凭据列表（EP-11/D-37）：凭据库=跨机共享的 API Key/token/密码集中存放处；只回键名+元数据（scope/类型/过期/最近使用），不含值；按调用方 scope 过滤"},
     {"name": "credential_get", "description": "取凭据单值（EP-11/D-37）：⚠️ 值不得进入对话正文——标准姿势 sgme-cred run 注入；scope 拒绝或已过期返回错误（403）"},
 )
@@ -899,34 +901,36 @@ def build_mcp_server():
     @mcp.tool()
     @tool
     def inject(
-        mode: str = "daily",
-        # 2.1 注入分层（D-31）：可选 profile——"i1i2i3" 走 I1 常驻 / I2 信号 /
-        # I3 按需三段拼装；None（缺省）= 旧 mode 路径，行为完全不变。
-        # 值域校验在 operations 层（未知值 → 扁平 error，与 HTTP 400 同源）。
+        # 2.1 注入分层（D21-31）：profile = I1/I2/I3 层组合，缺省 None →
+        # 服务端按 "i1i2i3" 三层拼装；单层 i1/i2/i3 与任意非空组合均支持。
+        # mode 参数已移除（旧模板名 daily/coding/work/full → 扁平 error，
+        # 与 HTTP 400 同源）。
         profile: str | None = None,
         # D-49（2026-11-05）：注入预算（token 估算）。缺省 None = 不裁剪——
         # 与 HTTP /v1/inject 同语义（此前声明 800 却从未传下去，属「收而不用」缺陷）。
-        # 显式传入且超限时按 core > 模板 section > persona_block 裁剪。
         max_tokens: int | None = None,
+        # I3 按需段数据源（与 HTTP custom_filter 同义）：dimensions/memory_types、
+        # match、limit；显式传入才启用 I3。
+        custom_filter: dict | None = None,
         history: list[dict] | None = None,
         already_repaired: bool = False,
         ctx: Context | None = None,
     ) -> str:
-        """记忆注入：按模式模板或 I1/I2/I3 分层查询记忆池，返回注入块（画像视图）。
+        """记忆注入：按 I1/I2/I3 分层查询记忆池，返回注入块（画像视图）。
 
-        2.1 注入分层（D-31）：profile="i1i2i3" 走三段拼装（I1 常驻 / I2 信号 /
-        I3 按需，core 与 I1 先扣预算、不可截尾）；缺省 None → 旧 mode 模板路径，
-        行为完全不变。未知 profile → {"error": "未知的注入 profile: ..."}（与 HTTP 同源）。
+        2.1 注入分层（D21-31）：profile 缺省 None → i1i2i3 三层拼装
+        （I1 常驻 / I2 信号 / I3 按需，core 与 I1 先扣预算、不可截尾）；
+        也可只取单层（i1/i2/i3）或组合。未知 profile（含旧模板名）→
+        {"error": "未知的注入 profile: ..."}（与 HTTP 同源）。
 
         D-49 注入预算：max_tokens 显式传入且 stats.tokens_est 超限时，按
-        core > 模板 section > persona_block 裁剪（core 永不裁、persona 先丢、
-        section 从最后一个块尾部丢 item）；不传（None）= 不裁剪，行为完全不变。
+        core > I1 > I2/I3 顺序裁剪（core/I1 永不裁、persona 先整块丢）；
+        不传（None）= 不裁剪。
 
         D-72 冷场修复：MCP 协议只透传工具参数、**不带会话消息上下文**，
         因此 history 必须由调用方显式传入（时间正序 [{role, content}]）。
-        传入冷场历史时，blocks 末尾会多一条 kind="coldstart_repair" 的修复提示块；
-        不传 → 行为与接线前完全一致。already_repaired=true 表示本次冷场提示已消费，
-        避免重复注入。
+        传入冷场历史时，blocks 末尾会多一条 kind="coldstart_repair" 的修复提示块。
+        already_repaired=true 表示本次冷场提示已消费，避免重复注入。
         """
         from sgme.operations.inject import inject as inject_operation
         import json
@@ -938,9 +942,9 @@ def build_mcp_server():
         # 供记忆调用统计（source='inject'）记录
         data = _op_json(
             inject_operation, mem_conn, cfg,
-            mode=mode,
-            # 2.1 注入分层（D-31）：None=旧行为；值域校验在 operations 层
+            # 2.1 注入分层（D21-31）：None=默认 i1i2i3；值域校验在 operations 层
             profile=profile,
+            custom_filter=custom_filter,
             caller=_usage_caller(ctx),
             history=history,
             already_repaired=already_repaired,
@@ -1931,7 +1935,7 @@ def build_mcp_server():
         """装配角色沟通提示词（ST-29）：角色卡 system_prompt + care_policy + 画像。
 
         - 角色不存在 → {"error": "..."}（先 role_list 确认 role_id）
-        - inject_mode 可选（daily/full 等模板名）：带上则附加用户画像块（零物化）
+        - inject_mode 兼容开关：非空即附加默认 I1/I2/I3 三层画像（模板名不再生效）
         - render=True：替换 {{char}}/{{user}} 宏（user_name 缺省「你」）；
           **默认 False 保留宏**（老消费方兼容）。新接入请传 render=True，
           否则宏会原样进模型，用户可能看到「早安，{{user}}。」
@@ -2261,6 +2265,72 @@ def build_mcp_server():
             hub=hub,
         )
         return json.dumps(data, ensure_ascii=False)
+
+    # ---------- 2.1 D21-34 / D21-39：调用端显式提名通道 ----------
+
+    @mcp.tool()
+    @tool
+    def skill_nomination_list(limit: int = 50) -> str:
+        """技能提名队列（D21-34/D21-39）：pending 指针 + 状态计数（查询时惰性过期）。
+
+        route=skill 只出提名建议（skill_nominations 指针，不落记忆池）；agent 在
+        这里看到待采纳的方法，用 skill_nomination_adopt 凭 nomination_id 提交
+        SKILL.md 全文。返回 items（含 age_days）/ count / by_status /
+        expired_this_call / retention_days。
+        """
+        import json
+
+        from sgme.operations.skill_nominations import (
+            list_nominations,
+            retention_days_from_cfg,
+        )
+
+        mem_conn = _app_state.get("mem_conn")
+        if mem_conn is None:
+            return json.dumps(
+                {"error": "memory.db 不可用，提名队列无法读取"}, ensure_ascii=False
+            )
+        data = list_nominations(
+            mem_conn,
+            limit=max(1, min(int(limit or 50), 500)),
+            retention_days=retention_days_from_cfg(_app_state.get("cfg") or {}),
+        )
+        return json.dumps(data, ensure_ascii=False)
+
+    @mcp.tool()
+    @tool
+    def skill_nomination_adopt(nomination_id: str, content: str) -> str:
+        """采纳技能提名（D21-34/D21-39）：凭 nomination_id 提交 SKILL.md 全文。
+
+        content 必填且 ≤8K 字符、必须过技能 gates（frontmatter / 大小 /
+        kebab-case）、frontmatter 禁止声明 scripts（防任意代码注入）、且与指针
+        摘录至少一个完整句子重合（≥10 字）。成功 = 指针置 adopted + 技能候选
+        落库（status=pending，人审前不进检索主面）；幂等键 = nomination_id。
+        """
+        import json
+
+        from sgme.operations.skill_nominations import adopt_nomination
+
+        mem_conn = _app_state.get("mem_conn")
+        if mem_conn is None:
+            return json.dumps(
+                {"error": "memory.db 不可用，提名无法采纳"}, ensure_ascii=False
+            )
+        res = adopt_nomination(
+            mem_conn,
+            _app_state.get("skills_conn"),
+            str(nomination_id or "").strip(),
+            content,
+        )
+        if not res.get("ok"):
+            return json.dumps(
+                {
+                    "error": res.get("message") or "提名采纳失败",
+                    "code": res.get("error_code") or "ERR_INTERNAL",
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(res, ensure_ascii=False)
 
     @mcp.tool()
     @tool
@@ -2641,7 +2711,8 @@ def build_mcp_server():
                 "recall": "search(query) 混合检索带溯源；inject(mode='daily') 注入当日画像",
                 "credentials": "凭据库（第四模块，宿主启用时）：credential_list() 看键名（不含值，按 scope 过滤）；程序取用走 sgme-cred run -- <命令> 注入（值不落盘不进对话）；写/删/恢复仅 admin（WebUI「凭证管理」或 POST /v1/credentials）",
                 "manage": "memory_reject 纠错；stats/health 看引擎状态；config_get/config_update 读写配置",
-                "admin_http_2_1": "2.1 管理面 HTTP 入口（管理操作不设 MCP 工具，走 HTTP 既有先例；均带 X-API-Key）：时间线 GET /v1/timeline（agent key；scope=agent 时 owner_role_id 必填）；提名队列 GET /v1/admin/skill-nominations（admin key）；提名采纳 POST /v1/admin/skill-candidates/adopt（admin key；body 双形态分流：{nomination_id, content} 提名指针采纳 / {memory_id} 记忆转候选）；人工分类队列 GET /v1/admin/pending-route + POST /v1/admin/pending-route/{id}/resolve（admin key；body {\"resolved_to\": \"memory|wiki|skill|project|discard|constraint\"} 六值必填）",
+                "nomination": "调用端显式提名（D21-34/D21-39）：skill_nomination_list() 看 pending 指针 → 凭 nomination_id 提交 SKILL.md 全文 skill_nomination_adopt(nomination_id, content)；等价 HTTP GET /v1/skills/nominations + POST /v1/skills/nominations/adopt（Agent Key）。content 必填/过 gates/禁 scripts 声明/与摘录有 ≥10 字句子重合；采纳只建候选 pending，人审 promote 才进检索主面",
+                "admin_http_2_1": "2.1 管理面 HTTP 入口（管理操作不设 MCP 工具，走 HTTP 既有先例；均带 X-API-Key）：时间线 GET /v1/timeline（agent key；scope=agent 时 owner_role_id 必填）；提名队列 GET /v1/admin/skill-nominations（admin key）；提名采纳 POST /v1/admin/skill-candidates/adopt（admin key；body 双形态分流：{nomination_id, content} 提名指针采纳 / {memory_id} 记忆转候选）；人工分类队列 GET /v1/admin/pending-route + POST /v1/admin/pending-route/{id}/resolve（admin key；body {\"resolved_to\": \"memory|wiki|skill|project|discard|constraint\"} 六值必填）；提名另有 agent 面 MCP 工具 skill_nomination_list / skill_nomination_adopt（见 nomination）",
                 "adapters": "官方适配器（hermes/dsh/doubao/mimo/workbuddy/zcode/codex）经技能库自助获取：skill_search('adapter') 或 skill_search('<宿主名> 适配器') → skill_get → 同机 skill_materialize(name='adapter-<host>', dest_dir=...) 落盘完整包后按包内说明安装（落盘在服务端文件系统，dest_dir/path 均为服务端视角）；跨机（agent 在本地、SGME 在远端）用 HTTP 包通道下载完整包：GET /v1/skills/{name}/package（agent key）取 tar.gz，按归档根 MANIFEST.sha256 校验后解包；或 skill_get 取正文自行写盘；codex 为动态 MCP stdio 代理；无宿主适配器时写入 self_config 模板走 MCP 通用接入",
             },
             "self_config": {

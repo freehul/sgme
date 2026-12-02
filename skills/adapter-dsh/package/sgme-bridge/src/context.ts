@@ -32,8 +32,8 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-/** 注入模式（对应 templates/{mode}.yaml）。 */
-export type InjectMode = 'daily' | 'full' | 'coding' | 'work'
+/** 注入 profile（I1/I2/I3 层组合；D21-31 起不再对应 templates mode）。 */
+export type InjectMode = 'i1' | 'i2' | 'i3' | 'i1i2' | 'i1i3' | 'i2i3' | 'i1i2i3'
 
 /** 画像注入配置。 */
 /** D-61：push 档只推「关键信号」——就医/安全类 + 已到期待办/情绪低落；其余留待信号池。 */
@@ -366,7 +366,7 @@ export function registerContextInjection(
     fetching = (async () => {
       try {
         const [profile, related] = await Promise.all([
-          client.inject({ mode: config.injectMode }),
+          client.inject({ profile: config.injectMode }),
           projectHint
             ? client.search({
                 query: projectHint,
@@ -435,7 +435,7 @@ export function registerContextInjection(
         coldProbeUserText = lastUserText
         try {
           const profile = await client.inject({
-            mode: config.injectMode,
+            profile: config.injectMode,
             history,
             already_repaired: coldRepaired,
           })
@@ -496,7 +496,7 @@ export function registerContextInjection(
     if (!profileCache) {
       try {
         const [profile, related] = await Promise.all([
-          client.inject({ mode: config.injectMode }),
+          client.inject({ profile: config.injectMode }),
           projectHint
             ? client.search({
                 query: projectHint,

@@ -76,7 +76,7 @@ describe('buildEventNoticeText（F2 入口过滤）', () => {
 function makeClient(): SgmeClient {
   const profile: InjectResponse = {
     blocks: [{ title: 'identity', items: [{ content: '用户名：张三' }] }],
-    stats: { mode: 'daily', queries: 1, tokens_est: 10, tier0_present: false },
+    stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 1, tokens_est: 10 },
     tier0: { present: false, content: null },
   }
   return {
@@ -130,7 +130,7 @@ describe('pre-step 事件提醒（F2 白名单）', () => {
     const { ctx, listeners } = makeCtx()
     const subscriber = makeSubscriber(() => [ev('m1', 'memory_updated')])
     registerContextInjection(ctx, makeClient(), {
-      injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5,
+      injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5,
       eventSubscriber: subscriber as any,
     })
     const handler = listeners.get('agent/pre-step')!
@@ -146,7 +146,7 @@ describe('pre-step 事件提醒（F2 白名单）', () => {
     const { ctx, listeners } = makeCtx()
     const subscriber = makeSubscriber(() => [ev('m1', 'memory_updated'), ev('w1', 'anomaly_warn')])
     registerContextInjection(ctx, makeClient(), {
-      injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5,
+      injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5,
       eventSubscriber: subscriber as any,
     })
     const handler = listeners.get('agent/pre-step')!
@@ -163,7 +163,7 @@ describe('pre-step 事件提醒（F2 白名单）', () => {
     let current: SgmeEvent[] = []
     const subscriber = makeSubscriber(() => current)
     registerContextInjection(ctx, makeClient(), {
-      injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5,
+      injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5,
       eventSubscriber: subscriber as any,
     })
     const handler = listeners.get('agent/pre-step')!
@@ -182,7 +182,7 @@ describe('pre-step 事件提醒（F2 白名单）', () => {
     let current: SgmeEvent[] = []
     const subscriber = makeSubscriber(() => current)
     registerContextInjection(ctx, makeClient(), {
-      injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5,
+      injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5,
       eventSubscriber: subscriber as any,
     })
     const handler = listeners.get('agent/pre-step')!
@@ -201,7 +201,7 @@ describe('pre-step 事件提醒（F2 白名单）', () => {
     let current: SgmeEvent[] = []
     const subscriber = makeSubscriber(() => current)
     registerContextInjection(ctx, makeClient(), {
-      injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5,
+      injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5,
       eventSubscriber: subscriber as any,
       eventNotifyTypes: ['memory_updated'],
     })

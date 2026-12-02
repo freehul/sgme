@@ -11,7 +11,9 @@ adapters/_shared/skill_cache.py          # 唯一可编辑处（纯标准库单�
         ├─ adapters/doubao/scripts/skill_cache.py
         ├─ adapters/mimo/scripts/skill_cache.py
         ├─ adapters/workbuddy/scripts/skill_cache.py
-        └─ adapters/zcode/scripts/skill_cache.py
+        ├─ adapters/zcode/scripts/skill_cache.py
+        ├─ adapters/codex/codex_sgme/skill_cache.py
+        └─ adapters/claude-code/claude_sgme/skill_cache.py
 adapters/dsh/sgme-bridge/src/skill-cache.ts   # TS 同语义移植（语言不同，不能逐字节共用）
 ```
 
@@ -47,16 +49,14 @@ SkillCache(transport, state_dir=None)
 | mimo | 同 doubao（同构客户端） | 同上 | ✅ 已接（同构，顺带完成） |
 | workbuddy | 同 doubao（同构客户端） | 同上 | ✅ 已接（同构，顺带完成） |
 | zcode | 同 doubao（同构客户端） | 同上 | ✅ 已接 |
-| codex | MCP stdio 动态代理；工具面 `skill_materialize` 是服务端语义；技能文件由 agent 侧 `skill_fetch.py` 获取 | 代理进程内没有技能落盘路径 | ⏳ T-406b |
-| claude-code | 插件市场只发 SKILL.md + hooks，无技能库通道 | 需在插件内加技能索引 + 接口拉取 | ⏳ T-406b |
+| codex | MCP stdio 动态代理；`skill_materialize` 是服务端语义；技能文件由 agent 侧 `skill_fetch.py` 获取 | 代理进程拦截 `skill_materialize`，用 `skill_cache.py` 落**本地** `dest_dir/<name>/`；包通道缺失/缓存不可用时回退远端透传 | ✅ 已接（2026-12-02，D-60/T-406b） |
+| claude-code | 插件市场只发 SKILL.md + hooks，无技能库通道 | 同 codex：代理进程内两级缓存 + 本地落盘，旧服务端回退透传 | ✅ 已接（2026-12-02，D-60/T-406b） |
 
-### T-406b 待办（codex / claude-code）
+### T-406b 收口（2026-12-02）
 
-- **codex**：`skill_materialize` 路径语义改本地落盘 + manifest（D-60 codex 行），
-  工具描述与 README 同步改（避免再出现「写了文件却找不到」）。
-- **claude-code**：插件内加技能索引 → 接口拉取；marketplace 包只含引导器 + 索引，
-  不再随包携带全部技能正文（D-60 claude-code 行）。
-- **为什么没在本批硬改**：两者都是**动态 MCP 代理**（`mcp_proxy.py` 只做 tools/list 与
-  tools/call 透传，parity 以 `remote.list_tools()` / `remote.call_tool(` 为锚点）。
-  代理进程不接触技能文件系统，硬塞落盘逻辑会改变「原样透传」语义，需要单独设计
-  落点（代理侧缓存目录 / 宿主侧 hook）与验收口径，不宜在统一缓存层这批里顺手改。
+两个动态 MCP 代理都保持「接口面零变更」：`tools/list` 仍来自远端，只对
+`skill_materialize` 的**本进程语义**做本地化——命中（目录版本相同 + 包哈希相同）
+零包传输；未命中走包通道下载校验后原子落盘；旧服务端（404/405）或缓存层不可用
+时回退远端 `tools/call` 的原有服务端物化。`tools/list` 中该工具描述追加
+「本地缓存」说明，避免再次出现「写了文件却找不到」。
+

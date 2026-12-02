@@ -12,7 +12,7 @@ import type { InjectResponse } from '../src/sgme-client.js'
 function makeProfile(overrides: Partial<InjectResponse> = {}): InjectResponse {
   return {
     blocks: [],
-    stats: { mode: 'daily', queries: 0, tokens_est: 0, tier0_present: false },
+    stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 0, tokens_est: 0 },
     tier0: { present: false, content: null },
     ...overrides,
   }

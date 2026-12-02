@@ -14,8 +14,8 @@ declare module '@deepseek-ai/dsh-llm' {
     };
   }
 }
-/** 注入模式（对应 templates/{mode}.yaml）。 */
-type InjectMode = 'daily' | 'full' | 'coding' | 'work';
+/** 注入 profile（I1/I2/I3 层组合；D21-31 起不再对应 templates mode）。 */
+type InjectMode = 'i1' | 'i2' | 'i3' | 'i1i2' | 'i1i3' | 'i2i3' | 'i1i2i3';
 //#endregion
 //#region src/commands.d.ts
 /** dsh 命令结果（对齐 dsh-commands CommandResult）。 */

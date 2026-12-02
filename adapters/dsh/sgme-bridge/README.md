@@ -21,7 +21,7 @@
 | **运维观测** | `health` / `stats` / `config_get` / `config_update` / `refine_status` / `refine_trigger` / `refine_batch` / `signal_clear`（v0.5.0）——连接自检、记忆水位、提炼监控与配置读写 |
 | **技能写侧** | `skill_materialize`（L3 字节保真落盘成真文件）/ `skill_put` / `skill_delete` / `skill_rename`（v0.5.0） |
 | **主动关怀** | `signal_pull` / `signal_claim` / `signal_ack` 三工具，消费 SGME 关怀信号——信号消费 = 主动关怀，谁消费谁标记 |
-| **待审队列** | `review_list` / `review_approve` / `review_reject` / `review_auto_resolve` 四工具（D-30）——needs_review 闸门的人工放行/拒绝与超期保守直存消化 |
+| **待审队列** | `review_list` / `review_approve` / `review_reject` / `review_auto_resolve` 四工具（D-30）——needs_review 闸门的人工放行/拒绝与超期低权/丢弃消化（D21-22） |
 | **DSH 规则注入** | 读取 `~/.dsh/dsg-rules/rules.md` 注册为 `dsg:rules` system section（order -70）——身份/铁律/SGME手册/偏好/环境进稳定层，前缀缓存全命中（v0.2，2026-08-16） |
 
 ## 前置条件
@@ -100,7 +100,7 @@ baseUrl: process.env.SGME_BASE_URL ?? 'http://<NAS_IP>:9910'   # 环境变量注
 agentKey: process.env.SGME_AGENT_KEY   # 环境变量注入，密钥不落盘
 adminKey: process.env.SGME_ADMIN_KEY
 agentId: dsh
-injectMode: daily
+injectMode: i1i2i3   # 画像注入分层（i1 常驻 / i2 信号 / i3 按需，可组合）
 syncOnTurnEnd: true
 eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（精确 type 或 前缀_*）
 ```
@@ -142,7 +142,7 @@ eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（
 - `project_register(project_id, path, name, git_repo, milestone)` — 项目池（用户立项时登记）。
 
 **角色与记忆纠错（10）**
-- `inject(mode)` — 按场景模式拉画像；
+- `inject(profile)` — 按 I1/I2/I3 分层拉画像（`i1` / `i2` / `i3` 及组合，缺省 `i1i2i3`）；
 - `role_list()` / `role_assemble(role_id, inject_mode)` / `role_active_get()` / `role_active_set(role_id)` — 角色模板（换皮不换芯）；
 - `persona_fill(role_id, question)` — 人设懒补全（D-76 / T-306）：追问没写过的人生细节，命中直接用 / 生成类型级背景写回角色卡；
 - `guard_reply(role_id, reply, session_id?)` — 越界三级后果（D-77 / T-307）：回复发送前自检，命中禁用项则记录角色卡并改写一次；
@@ -182,7 +182,7 @@ eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（
 - `review_list(limit, offset, dimension)` — 列出待审记忆（needs_review=1，未进主注入块，等待人工放行或拒绝）；
 - `review_approve(memory_id, note)` — 放行（恢复进主注入；幂等，已放行为 no-op）；
 - `review_reject(memory_id, reason)` — 拒绝（软删 status=rejected，可恢复；reason 必填，幂等不覆盖首次理由）；
-- `review_auto_resolve(days)` — 触发超期自动消化（超 N 天未处理按保守直存放行，notes 追加「未经人工确认」标记可复查）。
+- `review_auto_resolve(days, action?)` — 超期待审处置（D21-22）：`low_weight`=转 inferred 低权注入（绝不写 confirmed）/ `discard`=软删可恢复；`action` 缺省读服务端配置（出厂 `low_weight`）。notes 追加「未经人工确认」标记可复查。
 
 **近似重复隔离区（3，v0.6.8 对齐 B313 灰区人工批复通道）**
 - `near_dup_list(status, limit, offset)` — 列隔离区（灰区）待人工裁决的新记忆：提炼时判定「像重复但拿不准」的不进记忆池，每条带 `matched_content`（被撞上的既有记忆原文）供左右对照；

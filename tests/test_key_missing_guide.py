@@ -210,7 +210,7 @@ def _insert(mem_conn, content, dims):
 def test_inject_note_attached_when_missing(conns, cfg, all_keys_unset, monkeypatch):
     mem_conn, _session, _ = conns
     _insert(mem_conn, "我是测试用户", ["identity", "family"])
-    res = inject_operation(mem_conn, cfg, mode="daily")
+    res = inject_operation(mem_conn, cfg)
     assert res.ok
     note = res.data["stats"].get("note", "")
     assert "申请免费 Key" in note
@@ -219,7 +219,7 @@ def test_inject_note_attached_when_missing(conns, cfg, all_keys_unset, monkeypat
 def test_inject_note_not_attached_when_configured(conns, cfg, all_keys_set):
     mem_conn, _session, _ = conns
     _insert(mem_conn, "我是测试用户", ["identity", "family"])
-    res = inject_operation(mem_conn, cfg, mode="daily")
+    res = inject_operation(mem_conn, cfg)
     assert res.ok
     note = res.data["stats"].get("note", "")
     assert "申请免费 Key" not in note

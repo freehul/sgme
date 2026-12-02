@@ -665,9 +665,12 @@ var SgmeClient = class {
 		}
 		return data;
 	}
-	/** 触发超期自动消化（POST /v1/admin/review/auto-resolve，Agent Key；返回 resolved 条数）。失败返回 null。 */
-	async reviewAutoResolve(days) {
-		const [data, err] = await this.post("/v1/admin/review/auto-resolve", { ...days !== void 0 ? { days } : {} }, "agent");
+	/** 超期待审处置（POST /v1/admin/review/auto-resolve，Agent Key；D21-22 低权/丢弃）。失败返回 null。 */
+	async reviewAutoResolve(days, action) {
+		const body = {};
+		if (days !== void 0) body.days = days;
+		if (action !== void 0) body.action = action;
+		const [data, err] = await this.post("/v1/admin/review/auto-resolve", body, "agent");
 		if (err) {
 			console.warn(`[sgme-bridge] reviewAutoResolve failed: ${err}`);
 			return null;
@@ -3597,7 +3600,7 @@ function registerContextInjection(ctx, client, config) {
 		fetching = (async () => {
 			try {
 				const [profile, related] = await Promise.all([
-					client.inject({ mode: config.injectMode }),
+					client.inject({ profile: config.injectMode }),
 					projectHint ? client.search({
 						query: projectHint,
 						scopes: ["memory"],
@@ -3650,7 +3653,7 @@ function registerContextInjection(ctx, client, config) {
 				coldProbeUserText = lastUserText;
 				try {
 					const hint = extractColdstartRepairHint(await client.inject({
-						mode: config.injectMode,
+						profile: config.injectMode,
 						history,
 						already_repaired: coldRepaired
 					}));
@@ -3700,7 +3703,7 @@ function registerContextInjection(ctx, client, config) {
 			await fetching;
 		} catch {}
 		if (!profileCache) try {
-			const [profile, related] = await Promise.all([client.inject({ mode: config.injectMode }), projectHint ? client.search({
+			const [profile, related] = await Promise.all([client.inject({ profile: config.injectMode }), projectHint ? client.search({
 				query: projectHint,
 				scopes: ["memory"],
 				limit: config.searchLimit
@@ -4690,25 +4693,27 @@ function registerTools(ctx, client, defaultLimit, eventSubscriber) {
 	ctx.tools.register(createCredentialListTool(client));
 	ctx.tools.register(createCredentialGetTool(client));
 }
-/** 创建 inject 工具（按场景模式拉取 SGME 画像，agent 主动注入）。 */
+/** 创建 inject 工具（按 I1/I2/I3 分层拉取 SGME 画像，agent 主动注入）。 */
 function createInjectTool(client) {
 	return defineTool({
 		name: "inject",
 		description: [
-			"按场景模式拉取 SGME 画像注入（POST /v1/inject，Agent Key）。",
-			"场景模式：daily 日常画像 / coding 编码（技术栈/踩坑/工作方式）/ work 工作（目标/关系）/ full 全量。",
-			"低频使用：切换模式会使当轮 DeepSeek 前缀缓存失效（该轮历史输入按未命中计费，约 ¥0.22/次），同一会话内请勿反复切换。"
+			"按 I1/I2/I3 分层拉取 SGME 画像注入（POST /v1/inject，Agent Key）。",
+			"I1 常驻 / I2 信号 / I3 按需；profile 可传单层 i1、i2、i3 或组合，缺省 i1i2i3。",
+			"低频使用：切换 profile 会使当轮 DeepSeek 前缀缓存失效（该轮历史输入按未命中计费，约 ¥0.22/次），同一会话内请勿反复切换。"
 		].join(" "),
-		parameters: { mode: {
+		parameters: { profile: {
 			type: "string",
-			required: true,
 			enum: [
-				"daily",
-				"full",
-				"coding",
-				"work"
+				"i1",
+				"i2",
+				"i3",
+				"i1i2",
+				"i1i3",
+				"i2i3",
+				"i1i2i3"
 			],
-			description: "画像注入模式模板名"
+			description: "注入分层（缺省 i1i2i3）"
 		} },
 		output: {
 			schema: { type: "string" },
@@ -4719,8 +4724,8 @@ function createInjectTool(client) {
 		},
 		async execute(args, _exec) {
 			const a = args;
-			const profile = await client.inject({ mode: a.mode });
-			if (!profile) return "[inject 失败：SGME Gateway 不可达或模式无效，稍后重试]";
+			const profile = await client.inject({ profile: a.profile ?? null });
+			if (!profile) return "[inject 失败：SGME Gateway 不可达或 profile 无效，稍后重试]";
 			return buildInjectionText(profile, null);
 		}
 	});
@@ -5569,7 +5574,7 @@ function createMemoryUnrejectTool(client) {
 function createReviewListTool(client) {
 	return defineTool({
 		name: "review_list",
-		description: ["列出 SGME 待审记忆（needs_review=1，未进主注入块，等待人工放行或拒绝）。", "D-30：7 天未处理的按保守直存消化（由 review_auto_resolve 承担）。"].join(" "),
+		description: ["列出 SGME 待审记忆（needs_review=1，未进主注入块，等待人工放行或拒绝）。", "D-30/D21-22：超期未处理的会转低权注入或丢弃（由 review_auto_resolve 承担）。"].join(" "),
 		parameters: {
 			limit: {
 				type: "number",
@@ -5668,19 +5673,27 @@ function createReviewRejectTool(client) {
 		}
 	});
 }
-/** 创建 review_auto_resolve 工具（触发超期保守直存消化）。 */
+/** 创建 review_auto_resolve 工具（超期待审处置：低权注入 / 丢弃）。 */
 function createReviewAutoResolveTool(client) {
 	return defineTool({
 		name: "review_auto_resolve",
 		description: [
-			"触发超期自动消化：超 N 天（默认 7）未处理的待审记忆按保守直存放行",
-			"（notes 追加「未经人工确认」标记，可按标记批量复查）。",
+			"触发超期自动消化（D21-22）：超 N 天（默认 7）未处理的待审记忆按 action 处置——",
+			"low_weight=转 inferred 低权注入（绝不写 confirmed），discard=软删（status=rejected，可恢复）。",
+			"action 缺省读服务端配置（出厂 low_weight）。",
 			"用于定期兜底消化；需要立即处理具体记忆时用 review_approve/review_reject。"
 		].join(" "),
-		parameters: { days: {
-			type: "number",
-			description: "超期天数阈值（默认 7，≥1）"
-		} },
+		parameters: {
+			days: {
+				type: "number",
+				description: "超期天数阈值（默认 7，≥1）"
+			},
+			action: {
+				type: "string",
+				enum: ["low_weight", "discard"],
+				description: "显式处置动作（low_weight=低权注入 / discard=软删）；缺省读服务端配置"
+			}
+		},
 		output: {
 			schema: { type: "string" },
 			render: (_args, value) => [{
@@ -5690,9 +5703,10 @@ function createReviewAutoResolveTool(client) {
 		},
 		async execute(args, _exec) {
 			const a = args;
-			const resp = await client.reviewAutoResolve(a.days);
+			const resp = await client.reviewAutoResolve(a.days, a.action);
 			if (!resp) return "[review_auto_resolve 失败：SGME Gateway 不可达，稍后重试]";
-			return `[review_auto_resolve 已消化 ${resp.resolved} 条超期待审（保守直存，可按标记复查）]`;
+			const detail = `action=${resp.action ?? a.action ?? "配置默认"}，low_weight=${resp.low_weight ?? 0}，discarded=${resp.discarded ?? 0}`;
+			return `[review_auto_resolve 已消化 ${resp.resolved} 条超期待审（${detail}）]`;
 		}
 	});
 }
@@ -7214,11 +7228,14 @@ const Config = Schema.object({
 	adminKey: Schema.string().default("").description("SGME admin key（触发提炼用）"),
 	agentId: Schema.string().default("dsh").description("SGME agent id"),
 	injectMode: Schema.union([
-		"daily",
-		"full",
-		"coding",
-		"work"
-	]).default("daily").description("画像注入模式"),
+		"i1",
+		"i2",
+		"i3",
+		"i1i2",
+		"i1i3",
+		"i2i3",
+		"i1i2i3"
+	]).default("i1i2i3").description("画像注入分层（D21-31：i1 常驻 / i2 信号 / i3 按需，可组合）"),
 	roleInject: Schema.boolean().default(true).description("首步自动注入当前激活角色的人设（/v1/admin/care/active-role 非空时；换皮不换芯）"),
 	injectMaxTokens: Schema.number().default(800).description("画像注入 token 上限"),
 	searchLimit: Schema.number().default(5).description("检索返回条数上限"),

@@ -178,7 +178,7 @@ export function normalizeSkillSection(section: string | null | undefined): strin
 
 /** /v1/inject 请求体（InjectRequest）。 */
 export interface InjectRequest {
-  mode?: string | null                       // 模板名（daily/coding/work/full）；与 custom_filter 二选一
+  profile?: string | null                  // I1/I2/I3 层组合（缺省 i1i2i3）；mode 已移除（D21-31）
   max_tokens?: number | null                 // 协议接受但不消费（服务端内部估算）
   custom_filter?: {
     dimensions?: string[]
@@ -197,10 +197,10 @@ export interface InjectRequest {
 export interface InjectResponse {
   blocks: InjectBlock[]
   stats: {
-    mode: string
+    profile: string
+    layers: string[]
     queries: number
     tokens_est: number
-    tier0_present: boolean
     note?: string
   }
   tier0: {
@@ -554,6 +554,9 @@ export interface ReviewDecisionResponse {
 /** POST /v1/admin/review/auto-resolve 响应体。 */
 export interface ReviewAutoResolveResponse {
   resolved: number
+  action?: string          // 实际处置动作（low_weight / discard）
+  low_weight?: number      // 转低权的条数
+  discarded?: number       // 软删的条数
 }
 
 // ---------- 聚合答案类型（T-149：跨会话计数/列举/时序推理） ----------
@@ -1567,11 +1570,17 @@ export class SgmeClient {
     return data
   }
 
-  /** 触发超期自动消化（POST /v1/admin/review/auto-resolve，Agent Key；返回 resolved 条数）。失败返回 null。 */
-  async reviewAutoResolve(days?: number): Promise<ReviewAutoResolveResponse | null> {
+  /** 超期待审处置（POST /v1/admin/review/auto-resolve，Agent Key；D21-22 低权/丢弃）。失败返回 null。 */
+  async reviewAutoResolve(
+    days?: number,
+    action?: 'low_weight' | 'discard',
+  ): Promise<ReviewAutoResolveResponse | null> {
+    const body: Record<string, unknown> = {}
+    if (days !== undefined) body.days = days
+    if (action !== undefined) body.action = action
     const [data, err] = await this.post<ReviewAutoResolveResponse>(
       '/v1/admin/review/auto-resolve',
-      { ...(days !== undefined ? { days } : {}) },
+      body,
       'agent',
     )
     if (err) {

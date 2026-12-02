@@ -270,14 +270,15 @@ def test_append_invalid_content_returns_400(client):
 
 # ---------- /v1/inject ----------
 
-def test_inject_daily_returns_blocks_and_stats(client):
-    """/v1/inject mode=daily → blocks + stats（D-79 后不再有 tier0 字段）。"""
-    resp = client.post("/v1/inject", json={"mode": "daily"}, headers=AGENT_HEADERS)
+def test_inject_default_profile_returns_blocks_and_stats(client):
+    """/v1/inject 缺省 → i1i2i3 分层；无 mode / tier0 字段（D21-31 / D-79）。"""
+    resp = client.post("/v1/inject", json={}, headers=AGENT_HEADERS)
     assert resp.status_code == 200
     body = resp.json()
     assert "blocks" in body
     assert "stats" in body
-    assert body["stats"]["mode"] == "daily"
+    assert body["stats"]["profile"] == "i1i2i3"
+    assert "mode" not in body["stats"]
     assert "tier0" not in body  # D-79（2026-11-05）：Tier0 字段已砍
 
 

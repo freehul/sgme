@@ -28,7 +28,7 @@ sgme_client.py — SGME × Doubao Work（豆包工作）适配器客户端
 用法（能力面 = CLI 命令面；全部基准能力都有对应子命令）：
   python sgme_client.py health
   python sgme_client.py append --session 2026-01-01-doubao --text "……" [--role user|assistant]
-  python sgme_client.py inject --mode daily
+  python sgme_client.py inject --profile i1i2i3
   python sgme_client.py search "某项目关键词" --limit 5
   python sgme_client.py answer "我最近在做什么项目？"
   python sgme_client.py events-pull --subscriber doubao-work
@@ -398,8 +398,12 @@ class SGME:
             "content": content, "agent_id": agent_id,
         })
 
-    def inject(self, mode: str = "daily", max_tokens: int | None = None):
-        body = {"mode": mode}
+    def inject(self, profile: str | None = None, max_tokens: int | None = None):
+        # D21-31：mode 已从 /v1/inject 契约移除；profile = I1/I2/I3 层组合，
+        # 缺省不传由服务端按 i1i2i3 三层注入。
+        body = {}
+        if profile:
+            body["profile"] = profile
         if max_tokens:
             body["max_tokens"] = max_tokens
         return self._http("POST", "/v1/inject", body)
@@ -657,8 +661,17 @@ class SGME:
     def review_reject(self, memory_id: str, reason: str):
         return self._mcp("review_reject", {"memory_id": memory_id, "reason": reason})
 
-    def review_auto_resolve(self, days: int = 7):
-        return self._mcp("review_auto_resolve", {"days": days})
+    def review_auto_resolve(self, days: int = 7, action: str | None = None):
+        """超期待审处置（D21-22：不再保守直存）。
+
+        action 可选 ``low_weight``（转 inferred 低权注入，绝不写 confirmed）/
+        ``discard``（软删 status=rejected，可恢复）；缺省读服务端配置
+        ``l3_adjudicate.pending_evidence.expire_action``（出厂 low_weight）。
+        """
+        payload: dict = {"days": days}
+        if action is not None:
+            payload["action"] = action
+        return self._mcp("review_auto_resolve", payload)
 
     def near_dup_list(self, status: str = "pending", limit: int = 50, offset: int = 0):
         """近似重复隔离区列表（灰区待人工复核；每条带 matched_content 供左右对照）。"""
@@ -1046,13 +1059,14 @@ CMD_SPECS: list[dict] = [
                                      a.role, a.agent),
     },
     {
-        "cli": "inject", "help": "记忆注入（画像块）",
+        "cli": "inject", "help": "记忆注入（I1/I2/I3 分层画像块）",
         "options": [
-            {"dest": "mode", "flag": "mode", "default": "daily",
-             "choices": ["daily", "coding", "work", "full"], "help": "注入场景"},
+            {"dest": "profile", "flag": "profile",
+             "choices": ["i1", "i2", "i3", "i1i2", "i1i3", "i2i3", "i1i2i3"],
+             "help": "注入分层（缺省 i1i2i3）"},
             {"dest": "max_tokens", "flag": "max-tokens", "type": int, "help": "注入 token 上限"},
         ],
-        "run": lambda c, a: c.inject(a.mode, a.max_tokens),
+        "run": lambda c, a: c.inject(a.profile, a.max_tokens),
     },
     {
         "cli": "search", "help": "混合检索（带溯源）",
@@ -1248,9 +1262,11 @@ CMD_SPECS: list[dict] = [
         "run": lambda c, a: c.review_reject(a.memory_id, a.reason),
     },
     {
-        "cli": "review-auto-resolve", "help": "触发超期自动消化（超 N 天按保守直存放行）",
-        "options": [{"dest": "days", "flag": "days", "type": int, "default": 7, "help": "超期天数阈值"}],
-        "run": lambda c, a: c.review_auto_resolve(a.days),
+        "cli": "review-auto-resolve", "help": "超期待审处置：low_weight=转低权注入 / discard=软删（缺省读配置，出厂 low_weight）",
+        "options": [{"dest": "days", "flag": "days", "type": int, "default": 7, "help": "超期天数阈值"},
+                    {"dest": "action", "flag": "action", "choices": ["low_weight", "discard"],
+                     "help": "显式处置动作（缺省读服务端配置）"}],
+        "run": lambda c, a: c.review_auto_resolve(a.days, a.action),
     },
     {
         "cli": "near-dup-list", "help": "近似重复隔离区列表（灰区待人工复核）",
@@ -1388,7 +1404,7 @@ CMD_SPECS: list[dict] = [
     {
         "cli": "role-assemble", "help": "装配角色人设（换皮不换芯）",
         "positionals": [{"dest": "role_id", "help": "角色 ID"}],
-        "options": [{"dest": "inject_mode", "flag": "inject-mode", "help": "注入场景（可选）"}],
+        "options": [{"dest": "inject_mode", "flag": "inject-mode", "help": "兼容开关：非空即附加默认 I1/I2/I3 画像（可选）"}],
         "run": lambda c, a: c.role_assemble(a.role_id, a.inject_mode),
     },
     {"cli": "role-active-get", "help": "读取当前沟通角色（未设置返回 null）",

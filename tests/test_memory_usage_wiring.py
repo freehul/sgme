@@ -143,14 +143,18 @@ def test_search_no_hit_writes_nothing(conns, cfg):
     assert _rows(mem_conn) == []
 
 
-def test_inject_mode_records_source_inject(conns, cfg):
-    """mode 分支：section_results 即注入集 → inject 行（跨 section 去重后 hits=1）。"""
+def test_inject_i3_records_source_inject(conns, cfg):
+    """I3 按需段：注入结果 → inject 行（custom_filter 显式指定维度）。"""
     mem_conn, _, _ = conns
     mid = _insert(mem_conn, "模式注入记账用例", dims=["identity", "family"])
-    res = inject_operation(mem_conn, cfg, mode="daily", caller="tester-agent")
+    res = inject_operation(
+        mem_conn, cfg,
+        custom_filter={"dimensions": ["identity", "family"]},
+        caller="tester-agent",
+    )
     assert res.ok is True
     rows = _rows(mem_conn)
-    assert rows, "daily 注入应命中测试记忆（前置：identity+family 双标签）"
+    assert rows, "I3 注入应命中测试记忆（前置：identity+family 双标签）"
     assert {(r["memory_id"], r["source"], r["caller"], r["hits"]) for r in rows} == {
         (mid, "inject", "tester-agent", 1)
     }
@@ -319,7 +323,11 @@ def test_mcp_inject_tool_passes_caller(conns, app):
 
     key = app.state.key_store.register_agent("planner", [])
     with TestClient(starlette_app) as client:
-        body = _mcp_call_tool(client, "inject", {"mode": "daily"}, api_key=key)
+        body = _mcp_call_tool(
+            client, "inject",
+            {"custom_filter": {"dimensions": ["identity", "family"]}},
+            api_key=key,
+        )
     assert body is not None and "result" in body, body
 
     rows = _rows(mem_conn)

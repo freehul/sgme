@@ -35,11 +35,11 @@ class SgmeAdapter:
     def health(self) -> Any:
         return self.http.get("/v1/health", authenticated=False)
 
-    def inject(self, *, mode: str = "daily", max_tokens: int = 800) -> Any:
-        return self.http.post(
-            "/v1/inject",
-            json={"mode": mode, "max_tokens": max_tokens},
-        )
+    def inject(self, *, profile: str | None = None, max_tokens: int = 800) -> Any:
+        body: dict[str, Any] = {"max_tokens": max_tokens}
+        if profile:
+            body["profile"] = profile
+        return self.http.post("/v1/inject", json=body)
 
     def search(
         self,

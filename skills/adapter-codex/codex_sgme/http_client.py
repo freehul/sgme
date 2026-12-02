@@ -70,6 +70,20 @@ class HttpClient:
     ) -> Any:
         return self.request("POST", path, json=json, authenticated=authenticated)
 
+    def get_bytes(self, path: str) -> tuple[bytes, dict[str, str]]:
+        """GET 原始字节 + 响应头（技能包通道 / D-60 两级缓存用）。"""
+        if not self.api_key:
+            raise ValueError("SGME_AGENT_KEY is required for authenticated calls")
+        headers = {"Accept": "*/*", "X-API-Key": self.api_key}
+        response = self.session.request(
+            "GET", f"{self.base_url}/{path.lstrip('/')}", headers=headers
+        )
+        if response.status_code >= 400:
+            detail = getattr(response, "text", "request failed") or "request failed"
+            raise SgmeHttpError(response.status_code, detail)
+        response_headers = {str(k).lower(): v for k, v in response.headers.items()}
+        return response.content, response_headers
+
 
     def capabilities(self) -> Any:
         """D-58（2026-11-04）：GET /v1/capabilities（服务端能力广告）。"""

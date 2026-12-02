@@ -1,7 +1,9 @@
-"""profile/template.py：模板加载 + extends 继承展开 + 校验。
+"""profile/template.py：模板加载 + extends 继承展开 + 校验 + 维度白名单。
 
-- load_template(mode): 加载 templates/{mode}.yaml + extends 展开 + 校验
+- load_template(mode): 加载 templates/{mode}.yaml + extends 展开 + 校验（管理端编辑用）
 - validate_template(t): section.dimensions ⊆ memory_types / limit 范围 / token 预算
+- load_dimension_whitelist(): 4 模板 memory_types 并集（D21-31：只用于校验 I2 可取的维度；
+  sections 不再参与注入内容选择）
 - 校验失败抛 TemplateError（不静默降级，保留上一合法版本运行）
 """
 
@@ -37,6 +39,28 @@ def list_templates() -> list[str]:
     调用方无需猜测模板名，也无需查看服务器目录。
     """
     return sorted(p.stem for p in TEMPLATES_DIR.glob("*.yaml"))
+
+
+def load_dimension_whitelist(dimensions: list[dict] | None = None) -> set[str]:
+    """D21-31：4 个 mode 模板降级为**维度白名单**，返回其 memory_types 并集。
+
+    模板不再决定注入内容（I1/I2/I3 分层取代 mode 选场景）；这份并集只用于
+    校验 I2 能取哪些维度（``operations.inject`` 的 focus/status 查询先过白名单）。
+    ``dimensions`` 传入时与注册表求交集，过滤已退役维度，保证白名单不会把
+    删除的维度重新带回读路径。
+
+    只读 YAML 的 ``memory_types``，不校验 sections/token 预算——模板文件保留
+    给管理端（/v1/admin/templates）继续编辑，但 sections 不再参与注入。
+    """
+    ids: set[str] = set()
+    for path in sorted(TEMPLATES_DIR.glob("*.yaml")):
+        data = _read_yaml(path)
+        for mt in data.get("memory_types") or []:
+            ids.add(str(mt))
+    if dimensions:
+        registered = {d["id"] for d in dimensions}
+        ids &= registered
+    return ids
 
 
 def _read_yaml(path: Path) -> dict:

@@ -35,7 +35,7 @@ describe('plugin skeleton', () => {
       agentKey: 'test',
       adminKey: '',
       agentId: 'dsh',
-      injectMode: 'daily' as const,
+      injectMode: 'i1i2i3' as const,
       injectMaxTokens: 800,
       searchLimit: 5,
       syncOnTurnEnd: true,

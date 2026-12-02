@@ -17,7 +17,7 @@ class FakeAdapter:
 
     def inject(self, **kwargs):
         self.calls.append(("inject", kwargs))
-        return {"mode": kwargs["mode"]}
+        return {"profile": kwargs.get("profile")}
 
     def append(self, **kwargs):
         self.calls.append(("append", kwargs))

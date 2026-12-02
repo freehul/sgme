@@ -133,13 +133,13 @@ describe('SgmeClient', () => {
       status: 200,
       body: {
         blocks: [{ title: 'identity', items: [{ content: '用户偏好' }] }],
-        stats: { mode: 'daily', queries: 1, tokens_est: 100, tier0_present: false },
+        stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 1, tokens_est: 100 },
         tier0: { present: false, content: null },
       },
     }) as unknown as typeof globalThis.fetch
 
     const client = makeClient()
-    const resp = await client.inject({ mode: 'daily' })
+    const resp = await client.inject({ profile: 'i1i2i3' })
 
     expect(resp).not.toBeNull()
     expect(resp!.blocks).toHaveLength(1)
@@ -149,7 +149,7 @@ describe('SgmeClient', () => {
   it('inject 失败返回 null', async () => {
     globalThis.fetch = makeFetchMock({ ok: false, status: 400, body: {} }) as unknown as typeof globalThis.fetch
     const client = makeClient()
-    expect(await client.inject({ mode: 'invalid' })).toBeNull()
+    expect(await client.inject({ profile: 'invalid' })).toBeNull()
   })
 
   // ---------- append ----------

@@ -86,7 +86,7 @@ class SessionBridge:
         settings = getattr(adapter, "settings", None)
         self.agent_id = getattr(settings, "agent_id", "claude-code")
 
-    def start(self, *, mode: str = "daily", max_tokens: int = 800) -> dict[str, Any]:
+    def start(self, *, profile: str | None = None, max_tokens: int = 800) -> dict[str, Any]:
         """会话启动：画像注入 + 拉取未消费关怀信号。
 
         两路独立容错——任何一路失败不拖垮另一路，也不拖垮会话。
@@ -102,7 +102,7 @@ class SessionBridge:
         except Exception:  # noqa: BLE001
             result["care_level"] = "session"
         try:
-            result["inject"] = self.adapter.inject(mode=mode, max_tokens=max_tokens)
+            result["inject"] = self.adapter.inject(profile=profile, max_tokens=max_tokens)
         except Exception as exc:  # noqa: BLE001
             result["inject_error"] = str(exc)[:200]
         try:

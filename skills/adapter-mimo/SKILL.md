@@ -86,7 +86,7 @@ HTTP 层零依赖；MCP 层需 mcp 库，用 `<project-root>/.venv/Scripts/pytho
 |---|---|---|---|
 | 1 | agent_onboarding | MCP | `agent-onboarding` |
 | 2 | append | HTTP | `append --session <key> --text "……"` |
-| 3 | inject | HTTP | `inject --mode daily\|coding\|work\|full` |
+| 3 | inject | HTTP | `inject --profile i1\|i2\|i3\|i1i2i3`（缺省 i1i2i3） |
 | 4 | search | HTTP | `search "<query>" --scopes memory,skills,wiki`（`wiki`=场景层+知识库页面；只要页面传 `wiki_pages`，查原始会话传 `sessions`） |
 | 5 | answer | HTTP | `answer "<问题>"` |
 | 6 | wiki_search | HTTP | `wiki-search "<q>"` |
@@ -104,7 +104,7 @@ HTTP 层零依赖；MCP 层需 mcp 库，用 `<project-root>/.venv/Scripts/pytho
 | 18 | review_list | MCP | `review-list [--limit 50] [--offset 0] [--dimension <dim>]` |
 | 19 | review_approve | MCP | `review-approve <id> [--note …]` |
 | 20 | review_reject | MCP | `review-reject <id> --reason …` |
-| 21 | review_auto_resolve | MCP | `review-auto-resolve [--days 7]` |
+| 21 | review_auto_resolve | MCP | `review-auto-resolve [--days 7] [--action low_weight\|discard]`（超期待审转低权注入或软删，缺省读配置） |
 | 22 | stats | MCP | `stats` |
 | 23 | health | HTTP | `health` |
 | 24 | config_get | MCP | `config-get` |

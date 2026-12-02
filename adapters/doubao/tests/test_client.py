@@ -574,6 +574,8 @@ class TestMcpMethodSignatures(NoDeployConfig):
         self.assertEqual(self._call(mo)[0][1], {"days": 7})
         c.review_auto_resolve(days=3)
         self.assertEqual(self._call(mo)[0][1], {"days": 3})
+        c.review_auto_resolve(days=3, action="discard")
+        self.assertEqual(self._call(mo)[0][1], {"days": 3, "action": "discard"})
 
     def test_stats(self):
         c, mo = self._client()
@@ -869,8 +871,9 @@ class TestCLI(NoDeployConfig):
              "review_approve", ("mem-1", "内容属实")),
             (["review-reject", "mem-1", "--reason", "过时信息"],
              "review_reject", ("mem-1", "过时信息")),
-            (["review-auto-resolve"], "review_auto_resolve", (7,)),
-            (["review-auto-resolve", "--days", "3"], "review_auto_resolve", (3,)),
+            (["review-auto-resolve"], "review_auto_resolve", (7, None)),
+            (["review-auto-resolve", "--days", "3"], "review_auto_resolve", (3, None)),
+            (["review-auto-resolve", "--action", "discard"], "review_auto_resolve", (7, "discard")),
             (["signal-clear", "--subscriber", "doubao-work"],
              "signal_clear", (None, "doubao-work")),
             (["wiki-evolve-trigger", "--min-rounds", "3"],

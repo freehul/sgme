@@ -25,7 +25,7 @@ function makeClient(overrides: Partial<SgmeClient> = {}): SgmeClient {
 function makeProfile(): InjectResponse {
   return {
     blocks: [{ title: 'identity', items: [{ content: '用户名：张三' }] }],
-    stats: { mode: 'daily', queries: 1, tokens_est: 10, tier0_present: false },
+    stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 1, tokens_est: 10 },
     tier0: { present: false, content: null },
   }
 }
@@ -65,9 +65,9 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('注册 agent/pre-step 监听器并返回清理函数', () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const dispose = registerContextInjection(ctx, client, {
-      injectMode: 'daily',
+      injectMode: 'i1i2i3',
       injectMaxTokens: 800,
       searchLimit: 5,
     })
@@ -80,13 +80,13 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('首步（step===1）调用 inject 并注入画像消息', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     // next() 返回基线 decision
     const next = vi.fn(async () => makeDecision())
     const result = await handler(makePayload(1), next)
 
-    expect(client.inject).toHaveBeenCalledWith({ mode: 'daily' })
+    expect(client.inject).toHaveBeenCalledWith({ profile: 'i1i2i3' })
     expect(result.kind).toBe('enter')
     const messages = (result as { messages: any[] }).messages
     // 注入后比基线多 1 条（画像消息）
@@ -100,7 +100,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('非首步（step>1）不注入，返回基线', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
     const result = await handler(makePayload(3), next)
@@ -112,7 +112,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it("decision.kind 为 reject 时不注入", async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => ({ kind: 'reject' as const }))
     const result = await handler(makePayload(1), next)
@@ -124,7 +124,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('inject 返回 null（网关不可达）时降级返回基线 decision', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient({ inject: vi.fn(async () => null) })
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
     const result = await handler(makePayload(1), next)
@@ -138,7 +138,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
     const client = makeClient({
       inject: vi.fn(async () => { throw new Error('boom') }),
     })
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
     const result = await handler(makePayload(1), next)
@@ -150,7 +150,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('注入消息插入首条消息之前（前缀缓存优化）', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const claimed = [
       { id: 'a', role: 'user' },
@@ -169,7 +169,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('重复调用（同 step 已注入）不重复注入', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
     const first = await handler(makePayload(1), next) as { messages: any[] }
@@ -184,7 +184,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('已有相同注入消息时跳过（防重复）', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     // 基线里已有一条 dsh-sgme source 消息（内容与 buildInjectionText 输出一致）
     const baselineMsg = {
@@ -214,7 +214,7 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
         return makeProfile()          // 重试成功
       }),
     })
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
 
@@ -232,11 +232,11 @@ describe('registerContextInjection (v2 pre-step middleware)', () => {
   it('画像为空时跳过且不置位（可后续重试）', async () => {
     const { ctx, listeners } = makeCtx()
     const emptyProfile = {
-      blocks: [], stats: { mode: 'daily', queries: 0, tokens_est: 0, tier0_present: false },
+      blocks: [], stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 0, tokens_est: 0 },
       tier0: { present: false, content: null },
     }
     const client = makeClient({ inject: vi.fn(async () => emptyProfile) })
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
 
@@ -277,7 +277,7 @@ describe('事件提醒注入（2026-08-20 修复）', () => {
       { event_id: 'e2', type: 'anomaly_warn' },
     ])
     registerContextInjection(ctx, client, {
-      injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5,
+      injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5,
       eventSubscriber: subscriber as any,
     })
     const handler = listeners.get('agent/pre-step')!
@@ -309,7 +309,7 @@ describe('事件提醒注入（2026-08-20 修复）', () => {
       return calls <= 2 ? [ev1] : []
     })
     registerContextInjection(ctx, client, {
-      injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5,
+      injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5,
       eventSubscriber: subscriber as any,
     })
     const handler = listeners.get('agent/pre-step')!
@@ -340,30 +340,24 @@ function makeSceneSearchResponse(scenes: number, memories: number): SearchRespon
 }
 
 describe('registerContextInjection (T-88 对话内容驱动)', () => {
-  it('首句命中 L2 场景 → 用首句调 search(memory+wiki) 并注入场景块', async () => {
+  it('首句场景检索已随 T-427 摘除 → 首步走分层画像注入', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient({
       search: vi.fn(async () => makeSceneSearchResponse(1, 1)),
     })
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
     const firstMsg = { id: 'u1', role: 'user', content: [{ type: 'text', text: '帮我看看 SGME 架构设计' }] }
     const result = await handler(makePayload(1, [firstMsg]), next)
 
-    // 首句作为 query，双 scope
-    expect(client.search).toHaveBeenCalledWith(expect.objectContaining({
-      query: '帮我看看 SGME 架构设计',
-      scopes: ['memory', 'wiki'],
-    }))
-    // 注入文本含场景块
+    expect(client.search).not.toHaveBeenCalled()
+    expect(client.inject).toHaveBeenCalledWith({ profile: 'i1i2i3' })
+    // 注入文本含画像块
     const messages = (result as { messages: any[] }).messages
     const injected = messages.find((m) => m.source?.kind === 'dsh-sgme')
     expect(injected).toBeTruthy()
-    expect(injected.content[0].text).toContain('SGME 相关场景')
-    expect(injected.content[0].text).toContain('场景1')
-    // 命中场景时不再调 inject 模板
-    expect(client.inject).not.toHaveBeenCalled()
+    expect(injected.content[0].text).toContain('SGME 用户画像')
   })
 
   it('首句无场景命中 → 回退模板注入（inject 被调用）', async () => {
@@ -374,25 +368,25 @@ describe('registerContextInjection (T-88 对话内容驱动)', () => {
         meta: { routes: ['bm25'], rrf_k: 60 },
       })),
     })
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
     const firstMsg = { id: 'u1', role: 'user', content: [{ type: 'text', text: '随便聊聊' }] }
     await handler(makePayload(1, [firstMsg]), next)
 
     // 回退：inject 模板被调用（mode 来自配置）
-    expect(client.inject).toHaveBeenCalledWith({ mode: 'daily' })
+    expect(client.inject).toHaveBeenCalledWith({ profile: 'i1i2i3' })
   })
 
   it('无首句（消息为空）→ 维持原逻辑（inject + projectHint 检索）', async () => {
     const { ctx, listeners } = makeCtx()
     const client = makeClient()
-    registerContextInjection(ctx, client, { injectMode: 'daily', injectMaxTokens: 800, searchLimit: 5 })
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
     const handler = listeners.get('agent/pre-step')!
     const next = vi.fn(async () => makeDecision())
     await handler(makePayload(1, []), next)
 
-    expect(client.inject).toHaveBeenCalledWith({ mode: 'daily' })
+    expect(client.inject).toHaveBeenCalledWith({ profile: 'i1i2i3' })
   })
 })
 

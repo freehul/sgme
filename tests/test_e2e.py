@@ -147,11 +147,11 @@ def test_e2e_full_pipeline(client, raw_dir):
     assert body["l3_adjudicate"]["stored"] >= 1
 
     # 4. inject: blocks ≥ 1
-    r = client.post("/v1/inject", json={"mode": "daily"}, headers=AGENT)
+    r = client.post("/v1/inject", json={}, headers=AGENT)
     assert r.status_code == 200
     body = r.json()
     assert len(body["blocks"]) >= 1
-    assert body["stats"]["mode"] == "daily"
+    assert body["stats"]["profile"] == "i1i2i3"
 
     # 5. search: trace 非空
     r = client.post("/v1/search", json={

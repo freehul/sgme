@@ -752,6 +752,9 @@ class TestMcpMethodSignatures(NoDeployConfig):
         self.assertEqual(args[0], "review_auto_resolve")
         self.assertEqual(args[1], {"days": 14})
         self.assertEqual(kw["scope"], "auto")
+        c.review_auto_resolve(days=14, action="discard")
+        args, _kw = self._call(mo)
+        self.assertEqual(args[1], {"days": 14, "action": "discard"})
 
     def test_review_auto_resolve_works_with_agent_key_only(self):
         """服务端该端点用 require_agent_key（与 review_list/approve/reject 同档），
@@ -1105,7 +1108,9 @@ class TestCLI(NoDeployConfig):
             (["review-reject", "mem-1", "--reason", "理由"],
              "review_reject", ("mem-1", "理由")),
             (["review-auto-resolve", "--days", "14"],
-             "review_auto_resolve", (14,)),
+             "review_auto_resolve", (14, None)),
+            (["review-auto-resolve", "--action", "discard"],
+             "review_auto_resolve", (7, "discard")),
         ]
         for argv, method, expected_args in cases:
             m = mock.MagicMock()

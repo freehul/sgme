@@ -173,20 +173,20 @@ describe('inject tool', () => {
     const tool = asToolLike(createInjectTool(client))
     expect(tool.name).toBe('inject')
     expect(tool.description).toContain('缓存')
-    expect(tool.description).toContain('coding')
+    expect(tool.description).toContain('i1')
   })
 
-  it('execute 传 mode 并返回画像文本', async () => {
+  it('execute 传 profile 并返回画像文本', async () => {
     const profile = {
       blocks: [{ title: '🧩 技术栈', items: [{ content: 'Python FastAPI' }] }],
-      stats: { mode: 'coding', queries: 1, tokens_est: 10, tier0_present: false },
+      stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 1, tokens_est: 10 },
       tier0: { present: false, content: null },
     }
     const client = makeInjectClient(async () => profile)
     const tool = asToolLike(createInjectTool(client))
-    const result = (await tool.execute({ mode: 'coding' })) as string
+    const result = (await tool.execute({ profile: 'i1i2i3' })) as string
 
-    expect(client.inject).toHaveBeenCalledWith({ mode: 'coding' })
+    expect(client.inject).toHaveBeenCalledWith({ profile: 'i1i2i3' })
     expect(result).toContain('SGME 用户画像')
     expect(result).toContain('Python FastAPI')
   })
@@ -194,7 +194,7 @@ describe('inject tool', () => {
   it('inject 返回 null（网关不可达）→ 返回失败提示', async () => {
     const client = makeInjectClient(async () => null)
     const tool = asToolLike(createInjectTool(client))
-    const result = (await tool.execute({ mode: 'daily' })) as string
+    const result = (await tool.execute({ profile: 'i1i2i3' })) as string
     expect(result).toContain('inject 失败')
   })
 })

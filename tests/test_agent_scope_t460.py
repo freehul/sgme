@@ -95,14 +95,18 @@ def _raw_file(session_conn: sqlite3.Connection, file_id: str, agent_id: str) -> 
 
 # ---------- inject 旧模板 ----------
 
-def test_inject_mode_isolates_other_agent(conns, cfg):
+def test_inject_i3_custom_filter_isolates_other_agent(conns, cfg):
     mem_conn, _s, _w = conns
     _insert(mem_conn, "alpha 我的身份", ["identity"], agent_tag="agent-a")
     _insert(mem_conn, "alpha 你的身份", ["identity"], agent_tag="agent-b")
     _insert(mem_conn, "alpha 无主身份", ["identity"], agent_tag=None)
     _insert(mem_conn, "alpha 共享身份", ["identity"], agent_tag="default")
 
-    res = inject_operation(mem_conn, cfg, mode="daily", caller="agent-a")
+    res = inject_operation(
+        mem_conn, cfg, profile="i3",
+        custom_filter={"dimensions": ["identity"], "limit": 10},
+        caller="agent-a",
+    )
 
     assert res.ok is True
     contents = _items(res.data["blocks"])
@@ -112,14 +116,18 @@ def test_inject_mode_isolates_other_agent(conns, cfg):
     assert "alpha 你的身份" not in contents
 
 
-def test_inject_mode_scope_off_unchanged(conns, cfg):
+def test_inject_i3_scope_off_unchanged(conns, cfg):
     """默认关：跨 agent 全通，行为与接线前一致。"""
     cfg["agent_scope"] = {"enabled": False}
     mem_conn, _s, _w = conns
     _insert(mem_conn, "alpha 我的身份", ["identity"], agent_tag="agent-a")
     _insert(mem_conn, "alpha 你的身份", ["identity"], agent_tag="agent-b")
 
-    res = inject_operation(mem_conn, cfg, mode="daily", caller="agent-a")
+    res = inject_operation(
+        mem_conn, cfg, profile="i3",
+        custom_filter={"dimensions": ["identity"], "limit": 10},
+        caller="agent-a",
+    )
 
     contents = _items(res.data["blocks"])
     assert "alpha 我的身份" in contents
@@ -148,8 +156,11 @@ def test_inject_keeps_core_cards_under_scope(conns, cfg):
     )
     _insert(mem_conn, "alpha 你的身份", ["identity"], agent_tag="agent-b")
 
-    res = inject_operation(mem_conn, cfg, mode="daily", caller="agent-a")
-
+    res = inject_operation(
+        mem_conn, cfg, profile="i3",
+        custom_filter={"dimensions": ["identity"], "limit": 10},
+        caller="agent-a",
+    )
     core = _block_by_kind(res.data["blocks"], "core_cards")
     assert core is not None
     assert "测试用户" in _items([core])[0]

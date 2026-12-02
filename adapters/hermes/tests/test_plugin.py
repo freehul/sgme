@@ -256,7 +256,7 @@ def test_prefetch_empty_results_returns_empty(monkeypatch):
 def test_inject_tool_hits_inject_endpoint():
     """sgme_inject 工具 → POST /v1/inject（读侧用 agent key）。"""
     p, fake = _provider()
-    p.handle_tool_call("sgme_inject", {"mode": "coding"})
+    p.handle_tool_call("sgme_inject", {"profile": "i2"})
     call = fake.calls[0]
     assert call["method"] == "POST" and call["url"].endswith("/v1/inject")
     assert call["headers"]["X-API-Key"] == AGENT_KEY
@@ -506,14 +506,14 @@ def test_config_schema_shape_and_role_choices():
 
     schema = p.get_config_schema()
     assert [f["key"] for f in schema] == [
-        "base_url", "agent_key", "admin_key", "inject_mode", "inject_max_tokens",
+        "base_url", "agent_key", "admin_key", "inject_profile", "inject_max_tokens",
         "capture_enabled", "refine_on_end", "agent_id", "credential_get_enabled",
         "role_id", "custom_role_name", "custom_role_prompt",
     ]
     by = {f["key"]: f for f in schema}
     assert by["agent_key"]["secret"] is True and by["agent_key"]["env_var"] == "SGME_AGENT_KEY"
     assert by["admin_key"]["secret"] is True
-    assert by["inject_mode"]["choices"] == ["daily", "coding", "work", "full"]
+    assert by["inject_profile"]["choices"] == ["i1", "i2", "i3", "i1i2", "i1i3", "i2i3", "i1i2i3"]
     assert by["inject_max_tokens"]["type"] == "integer"
     assert by["capture_enabled"]["type"] == "boolean"
     role = by["role_id"]
@@ -543,7 +543,7 @@ def test_save_config_writes_json_and_skips_secrets(tmp_path):
     p, fake = _provider(_Client(_resp({"role_id": None})))
     p.save_config({
         "base_url": "http://10.0.0.9:9910",
-        "inject_mode": "coding",
+        "inject_profile": "i3",
         "inject_max_tokens": 1200,
         "capture_enabled": False,
         "refine_on_end": True,
@@ -557,7 +557,7 @@ def test_save_config_writes_json_and_skips_secrets(tmp_path):
 
     data = json.loads((tmp_path / "sgme" / "config.json").read_text(encoding="utf-8"))
     assert data["base_url"] == "http://10.0.0.9:9910"
-    assert data["inject_mode"] == "coding"
+    assert data["inject_profile"] == "i3"
     assert data["inject_max_tokens"] == 1200
     assert data["capture_enabled"] is False
     assert data["refine_on_end"] is True
@@ -627,7 +627,7 @@ def test_save_config_role_failure_raises_and_json_untouched(tmp_path):
         _Response(status_code=500, json_body={}, text="boom"),
     ]))
     with pytest.raises(ValueError):
-        p.save_config({"role_id": "butler", "inject_mode": "coding"}, str(tmp_path))
+        p.save_config({"role_id": "butler", "inject_profile": "i3"}, str(tmp_path))
     assert not (tmp_path / "sgme" / "config.json").exists()
 
 
@@ -635,7 +635,7 @@ def test_initialize_applies_local_config(monkeypatch, tmp_path):
     """会话初始化应用旧路径 sgme.json（兼容读取；开新会话生效）。"""
     (tmp_path / "sgme.json").write_text(json.dumps({
         "base_url": "http://10.0.0.9:9910",
-        "inject_mode": "coding",
+        "inject_profile": "i3",
         "inject_max_tokens": 1500,
         "capture_enabled": False,
         "refine_on_end": False,
@@ -644,7 +644,7 @@ def test_initialize_applies_local_config(monkeypatch, tmp_path):
     p, _ = _provider(monkeypatch=monkeypatch)
     p.initialize("sess-t211", hermes_home=str(tmp_path))
     assert p.base_url == "http://10.0.0.9:9910"
-    assert p.inject_mode == "coding"
+    assert p.inject_profile == "i3"
     assert p.inject_max_tokens == 1500
     assert p.capture_enabled is False
     assert p.refine_on_end is False
@@ -824,15 +824,15 @@ def test_declared_schema_shape():
     assert schema.name == "sgme"
     keys = [f.key for f in schema.fields]
     assert keys == [
-        "base_url", "agent_key", "admin_key", "inject_mode", "inject_max_tokens",
+        "base_url", "agent_key", "admin_key", "inject_profile", "inject_max_tokens",
         "capture_enabled", "refine_on_end", "agent_id", "credential_get_enabled",
         "role_id", "custom_role_name", "custom_role_prompt",
     ]
     by = {f.key: f for f in schema.fields}
     assert by["agent_key"].is_secret and by["agent_key"].env_key == "SGME_AGENT_KEY"
     assert by["admin_key"].is_secret and by["admin_key"].env_key == "SGME_ADMIN_KEY"
-    assert by["inject_mode"].kind == "select"
-    assert by["inject_mode"].default in by["inject_mode"].allowed_values()
+    assert by["inject_profile"].kind == "select"
+    assert by["inject_profile"].default in by["inject_profile"].allowed_values()
     opts = [o.value for o in by["role_id"].options]
     assert opts[0] == "（不使用角色）"
     assert {"butler", "companion", "friend", "mentor"} <= set(opts)
@@ -862,10 +862,10 @@ def test_local_config_declared_path_overrides_legacy(tmp_path):
     }), encoding="utf-8")
     (tmp_path / "sgme").mkdir()
     (tmp_path / "sgme" / "config.json").write_text(json.dumps({
-        "inject_mode": "coding", "base_url": "http://10.0.0.8:9910",
+        "inject_profile": "i3", "base_url": "http://10.0.0.8:9910",
     }), encoding="utf-8")
     merged = hermes_mod._read_local_config(str(tmp_path))
-    assert merged["inject_mode"] == "coding"      # 新路径优先
+    assert merged["inject_profile"] == "i3"      # 新路径优先
     assert merged["agent_id"] == "legacy-id"      # 旧路径兜底
     assert merged["base_url"] == "http://10.0.0.8:9910"
 
@@ -875,7 +875,7 @@ def test_initialize_applies_declared_config(tmp_path, monkeypatch):
     (tmp_path / "sgme").mkdir()
     (tmp_path / "sgme" / "config.json").write_text(json.dumps({
         "base_url": "http://10.0.0.9:9910",
-        "inject_mode": "coding",
+        "inject_profile": "i3",
         "inject_max_tokens": 1500,
         "capture_enabled": False,
         "refine_on_end": False,
@@ -884,7 +884,7 @@ def test_initialize_applies_declared_config(tmp_path, monkeypatch):
     p, _ = _provider(monkeypatch=monkeypatch)
     p.initialize("sess-t214", hermes_home=str(tmp_path))
     assert p.base_url == "http://10.0.0.9:9910"
-    assert p.inject_mode == "coding"
+    assert p.inject_profile == "i3"
     assert p.inject_max_tokens == 1500
     assert p.capture_enabled is False
     assert p.refine_on_end is False

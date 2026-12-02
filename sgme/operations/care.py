@@ -299,6 +299,15 @@ EVOLUTION_TIMELINE_ITEMS = 8    # 最近 N 条经历
 EVOLUTION_MAX_CHANGES = 2       # 性格/三观各取最新 N 条
 EVOLUTION_MAX_CHARS = 700       # 整块字符预算（防 token 爆预算）
 
+# 2026-12-02（Q1 / 待立号-2）：角色流水注入。
+# 「经历」优先从 memories 的 scope=agent + owner_role_id 读最近 N 条；
+# 无流水时才回退手写演化层 timeline（data/role_evolution/<id>.json），
+# 不让存量角色因为迁移未跑而突然失忆。
+ROLE_STREAM_ITEMS = 8
+# 写入上限：与 L2 主干记忆 MAIN_MAX_CHARS 同口径（200 字）。超限整条拒绝，
+# 不静默截断——角色经历被截掉半句，比不收更糟。
+ROLE_STREAM_CONTENT_MAX = 200
+
 
 def _evo_int(value: Any, default: int) -> int:
     try:
@@ -307,43 +316,94 @@ def _evo_int(value: Any, default: int) -> int:
         return default
 
 
-def _evolution_block_text(
-    role_id: str, cfg: dict[str, Any]
-) -> tuple[str | None, dict[str, int]]:
-    """构造「近期经历 + 近来的变化」文本块；空或关闭 → (None, 空计数)。
+def _role_stream_lines(
+    role_id: str,
+    mem_conn: sqlite3.Connection | None,
+    cfg: dict[str, Any],
+) -> list[str]:
+    """读最近 N 条角色流水内容（scope=agent + owner_role_id）。
 
-    演化层是运行数据（data/role_evolution/<role_id>.json），此前只有 admin
-    读接口调用，**装配不读**——写进去等于没写（2026-11-09 实测：写 12 条后
-    role_assemble 产物 delta=0）。本函数补上消费端。
+    纪律（同演化层）：任何异常静默降级，角色流水是加分项，不能拖垮装配。
+    ``care.role_stream_inject``：``enabled``（默认 true）/ ``items``（条数上限）。
+    与 ``evolution_inject`` 开关**解耦**：关掉手写演化层不应连带关掉角色流水，
+    否则「替代手写 json」永远无法切干净。
+    """
+    if mem_conn is None:
+        return []
+    rcfg = ((cfg.get("care") or {}).get("role_stream_inject") or {})
+    if not rcfg.get("enabled", True):
+        return []
+    limit = _evo_int(rcfg.get("items", ROLE_STREAM_ITEMS), ROLE_STREAM_ITEMS)
+    if limit <= 0:
+        return []
+    try:
+        rows = memory_dao.list_role_stream(mem_conn, role_id, limit=limit)
+    except Exception as e:  # noqa: BLE001——老库缺列/查询异常一律回退旧载体
+        logger.warning("角色流水读取跳过（%s）: %s", role_id, e)
+        return []
+    return [s for s in (str(r.get("content") or "").strip() for r in rows) if s]
+
+
+def _evolution_block_text(
+    role_id: str,
+    cfg: dict[str, Any],
+    mem_conn: sqlite3.Connection | None = None,
+) -> tuple[str | None, dict[str, int], str | None]:
+    """构造「近期经历 + 近来的变化」文本块；无内容 → (None, 空计数, None)。
+
+    「近期经历」的来源（2026-12-02 Q1）：
+    1. **角色流水**（``memories`` 中 scope=agent + owner_role_id=本角色，
+       最近 N 条，按时间正序）——待立号-2 的目标态，优先；
+    2. 无流水时回退手写演化层 ``timeline``（旧载体，兼容存量角色）。
+
+    ``evolution_inject.enabled`` 只关手写演化层（经历回退 + 变化），
+    不关角色流水——否则「替代手写 json」无法切换。
+
+    第三条返回值标记实际来源：``"memory"`` / ``"evolution"`` / ``None``，
+    供装配结果对外观测「这次到底读了哪边」——只报计数不报来源，接线断了也看不出来。
 
     三条纪律：
     - 只喂近处：经历取最近 N 条（时间顺序保留），变化取最新 N 条；
     - 不带人称、不报绝对时间：块内不出现「她/他」与年月日，换角色不用改文案；
-    - 任何异常静默降级：演化层是加分项，绝不能因为它挂掉整次装配。
+    - 任何异常静默降级：演化层/流水是加分项，绝不能因为它挂掉整次装配。
     """
     ecfg = ((cfg.get("care") or {}).get("evolution_inject") or {})
     empty = {"timeline": 0, "changes": 0}
-    if not ecfg.get("enabled", True):
-        return None, empty
-    try:
-        evo = roles_mod.load_evolution(role_id, _evolution_dir())
-    except Exception as e:  # noqa: BLE001——损坏/权限异常一律降级
-        logger.warning("演化层注入跳过（%s）: %s", role_id, e)
-        return None, empty
+    ev_enabled = bool(ecfg.get("enabled", True))
 
     n_items = _evo_int(ecfg.get("timeline_items", EVOLUTION_TIMELINE_ITEMS), EVOLUTION_TIMELINE_ITEMS)
     n_changes = _evo_int(ecfg.get("max_changes", EVOLUTION_MAX_CHANGES), EVOLUTION_MAX_CHANGES)
     include_reason = bool(ecfg.get("include_reason", True))
     reason_max = _evo_int(ecfg.get("reason_max_chars", 60), 60)
 
+    # 流水优先；演化层文件损坏不应连带丢掉流水（反之亦然）。
+    stream_lines = _role_stream_lines(role_id, mem_conn, cfg)
+    evo: dict[str, Any] = {}
+    evo_ok = False
+    if ev_enabled:
+        try:
+            evo = roles_mod.load_evolution(role_id, _evolution_dir())
+            evo_ok = True
+        except Exception as e:  # noqa: BLE001——损坏/权限异常只降级演化层
+            logger.warning("演化层注入跳过（%s）: %s", role_id, e)
+
     sections: list[str] = []
-    timeline = [e for e in (evo.get("timeline") or []) if isinstance(e, dict) and str(e.get("event") or "").strip()]
-    if n_items > 0 and timeline:
-        got = timeline[-n_items:]
-        sections.append("【近期经历】\n" + "\n".join(f"- {str(e['event']).strip()}" for e in got))
-        timeline_used = len(got)
-    else:
-        timeline_used = 0
+    timeline_used = 0
+    timeline_source: str | None = None
+    if stream_lines:
+        sections.append("【近期经历】\n" + "\n".join(f"- {line}" for line in stream_lines))
+        timeline_used = len(stream_lines)
+        timeline_source = "memory"
+    elif ev_enabled and evo_ok and n_items > 0:
+        timeline = [
+            e for e in (evo.get("timeline") or [])
+            if isinstance(e, dict) and str(e.get("event") or "").strip()
+        ]
+        if timeline:
+            got = timeline[-n_items:]
+            sections.append("【近期经历】\n" + "\n".join(f"- {str(e['event']).strip()}" for e in got))
+            timeline_used = len(got)
+            timeline_source = "evolution"
 
     def _reason(entry: dict[str, Any]) -> str:
         if not include_reason:
@@ -356,37 +416,38 @@ def _evolution_block_text(
         return f"（依据：{r}）"
 
     change_lines: list[str] = []
-    for kind, label in (("personality_changes", "性格"), ("values_changes", "三观")):
-        rows = [e for e in (evo.get(kind) or []) if isinstance(e, dict)]
-        if n_changes <= 0:
-            continue
-        for e in rows[-n_changes:]:
-            if kind == "personality_changes":
-                slot = str(e.get("slot") or "").strip()
-                to = str(e.get("to") or "").strip()
-                if not to:
-                    continue
-                frm = str(e.get("from") or "").strip()
-                head = f"{label}·{slot}：" if slot else f"{label}："
-                body = f"{frm} → {to}" if frm else to
-            else:
-                chg = str(e.get("change") or "").strip()
-                if not chg:
-                    continue
-                head = f"{label}："
-                body = chg
-            change_lines.append(f"- {head}{body}{_reason(e)}")
+    if ev_enabled:
+        for kind, label in (("personality_changes", "性格"), ("values_changes", "三观")):
+            rows = [e for e in (evo.get(kind) or []) if isinstance(e, dict)]
+            if n_changes <= 0:
+                continue
+            for e in rows[-n_changes:]:
+                if kind == "personality_changes":
+                    slot = str(e.get("slot") or "").strip()
+                    to = str(e.get("to") or "").strip()
+                    if not to:
+                        continue
+                    frm = str(e.get("from") or "").strip()
+                    head = f"{label}·{slot}：" if slot else f"{label}："
+                    body = f"{frm} → {to}" if frm else to
+                else:
+                    chg = str(e.get("change") or "").strip()
+                    if not chg:
+                        continue
+                    head = f"{label}："
+                    body = chg
+                change_lines.append(f"- {head}{body}{_reason(e)}")
     if change_lines:
         sections.append("【近来的变化】\n" + "\n".join(change_lines))
 
     if not sections:
-        return None, empty
+        return None, empty, None
 
     text = "\n\n".join(sections)
     max_chars = _evo_int(ecfg.get("max_chars", EVOLUTION_MAX_CHARS), EVOLUTION_MAX_CHARS)
     if max_chars > 0 and len(text) > max_chars:
         text = text[:max_chars].rstrip() + "…"
-    return text, {"timeline": timeline_used, "changes": len(change_lines)}
+    return text, {"timeline": timeline_used, "changes": len(change_lines)}, timeline_source
 
 
 def _book_entries_text(card: dict[str, Any]) -> str:
@@ -778,6 +839,82 @@ def ack_signal(
     return OperationResult.succeed({"event_id": event_id, "agent_id": agent_id, "status": status})
 
 
+# ---------- 角色流水写入（待立号-2 最小钩子） ----------
+
+def record_role_experience(
+    role_id: str,
+    content: str,
+    mem_conn: sqlite3.Connection,
+    *,
+    occurred_at: str | None = None,
+    source_ref: str | None = None,
+) -> OperationResult:
+    """代理侧最小写入钩子：把角色第一人称经历写进 memories 角色流水。
+
+    口径（设计总纲 §30.8 第 3 步 / 台账「待立号-2」）：
+    - ``scope='agent'`` + ``owner_role_id=role_id``——物理隔离，用户作用域与
+      其他角色的流水互不可见（读侧 ``memory_dao.list_role_stream`` 硬过滤）；
+    - **不写角色卡**：角色卡（人设）写入权只归用户/agent 代写/WebUI，
+      提炼/运行时只能追加流水；
+    - 角色必须存在；内容 1..200 字，超限整条拒绝（不静默截断）。
+
+    与 ``role_life_events`` 的边界：那是角色「自己的离线日子」（虚构生活，
+    永不进 memories）；本函数写的是本角色第一人称经历流水，进 memories 的
+    agent 作用域，两者不混用。D-76 的「角色人生事实不进记忆池」仍成立——
+    那条守的是人设补全（character_book），本函数是运行时经历，不是人设。
+    """
+    try:
+        card = roles_mod.get_role(_roles_dir(), role_id)
+    except Exception as e:
+        return OperationResult.fail(ERR_INTERNAL, f"角色读取失败: {e}")
+    if card is None:
+        return OperationResult.fail(ERR_NOT_FOUND, f"角色不存在: {role_id}")
+    text = (content or "").strip()
+    if not text:
+        return OperationResult.fail(ERR_INVALID_ARGS, "角色经历 content 不能为空")
+    if len(text) > ROLE_STREAM_CONTENT_MAX:
+        return OperationResult.fail(
+            ERR_INVALID_ARGS,
+            f"角色经历超长: {len(text)} 字（上限 {ROLE_STREAM_CONTENT_MAX}）",
+            details={"max_chars": ROLE_STREAM_CONTENT_MAX},
+        )
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        mid = memory_dao.insert_memory(
+            mem_conn,
+            content=text,
+            memory_type="episodic",
+            priority=50,
+            time_velocity="dynamic",
+            ttl_days=None,
+            dimension_ids=[],
+            sources=[(source_ref or f"role_stream:{role_id}", "role_stream")],
+            occurred_at=occurred_at,
+            extra={
+                "type_axis": "episodic",
+                "scope": "agent",
+                "owner_role_id": role_id,
+                "certainty": "confirmed",
+                "derivation": "fact",
+                "route": "memory",
+                "subject": "self",
+                "stated_at": now,
+                "occurred_at_source": "explicit" if occurred_at else "fallback",
+                "needs_review": 0,
+            },
+        )
+    except Exception as e:
+        return OperationResult.fail(ERR_INTERNAL, f"角色流水写入失败: {e}")
+    return OperationResult.succeed({
+        "role_id": role_id,
+        "memory_id": mid,
+        "scope": "agent",
+        "owner_role_id": role_id,
+        "occurred_at": occurred_at,
+        "content": text,
+    })
+
+
 # ---------- 角色注入装配（T-37） ----------
 
 _MACRO_RE = re.compile(r"\{\{\s*([^{}\s]+)\s*\}\}")
@@ -884,8 +1021,8 @@ def assemble(
       ``render=True`` 时就地替换为角色名与 ``user_name``（缺省「你」）——
       8 个适配器历史上都没拼接，导致用户可见「早安，{{user}}。」，故提供服务端渲染。
     - persona：物化文件全文（若已生成；唯一物化例外）
-    - profile_blocks：用户画像（inject 模板查询，零物化——可选项，
-      inject_mode 指定模板如 daily/full；None = 不带画像）
+    - profile_blocks：用户画像（I1/I2/I3 分层注入，零物化——可选项；
+      inject_mode 仅作兼容开关：非空 = 附加默认三层画像，模板名不再生效）
     - care_policy：extensions.sgme_care 关怀策略（问候模板/触发规则/频率档位）
 
     **换皮不换芯**：换角色 = 换装配输出（表达风格 + 主动策略），记忆池不动。
@@ -924,7 +1061,9 @@ def assemble(
         if inject_mode:
             from sgme.operations.inject import inject as inject_operation
 
-            res = inject_operation(mem_conn, cfg, mode=inject_mode)
+            # D21-31：模板名不再选择注入内容；inject_mode 仅作兼容开关——
+            # 非空即附加默认 I1/I2/I3 三层画像（mode 入参已从注入契约移除）。
+            res = inject_operation(mem_conn, cfg)
             if res.ok:
                 profile_blocks = res.data.get("blocks", [])
         # 2026-11-04（B283）：性格基线块（六槽位）——拼在 system_prompt 主文之后、
@@ -939,7 +1078,11 @@ def assemble(
             sys_prompt = f"{sys_prompt.rstrip()}\n\n{profile_block}"
         # 2026-11-09（P0 消费端）：演化层（近期经历 + 近来的变化）。
         # 位置在基线层之后、生活块之前——设计 4.2 的分层顺序，位置即权重。
-        evolution_block, evolution_items = _evolution_block_text(role_id, cfg)
+        # 2026-12-02（Q1）：经历优先读角色流水（memories scope=agent），
+        # 无流水才回退手写演化层 timeline；来源在结果里显式暴露。
+        evolution_block, evolution_items, role_stream_source = _evolution_block_text(
+            role_id, cfg, mem_conn
+        )
         if evolution_block:
             if render:
                 evolution_block = _render_macros(
@@ -973,6 +1116,12 @@ def assemble(
         # 2026-11-09（P0）：演化层注入块（未启用/空 → None；计数供观测）
         "evolution_block": evolution_block,
         "evolution_items": evolution_items,
+        # 2026-12-02（Q1 / 待立号-2）：本次「近期经历」实际来源
+        # memory=角色流水 / evolution=手写演化层回退 / None=无经历块
+        "role_stream_source": role_stream_source,
+        "role_stream_items": (
+            evolution_items.get("timeline", 0) if role_stream_source == "memory" else 0
+        ),
         # D-61（2026-11-04）：档位扁平暴露（缺省 silent），消费方按档位决定
         # 说话时机：silent=只记录 / session=聊天中带出 / push=关键信号才推。
         "care_level": roles_mod.get_care_level(card),

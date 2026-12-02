@@ -173,6 +173,10 @@ FILES = {
     "claude_http": ROOT / "adapters" / "claude-code" / "claude_sgme" / "http_client.py",
     "codex_adapter": ROOT / "adapters" / "codex" / "codex_sgme" / "adapter.py",
     "claude_adapter": ROOT / "adapters" / "claude-code" / "claude_sgme" / "adapter.py",
+    # D-60 / T-406b：动态 MCP 代理本地技能缓存层
+    "codex_proxy": ROOT / "adapters" / "codex" / "codex_sgme" / "mcp_proxy.py",
+    "claude_proxy": ROOT / "adapters" / "claude-code" / "claude_sgme" / "mcp_proxy.py",
+    "sync_skill_cache": ROOT / "scripts" / "sync_shared_skill_cache.py",
     "dsh_index": ROOT / "adapters" / "dsh" / "sgme-bridge" / "src" / "index.ts",
     "dsh_context": ROOT / "adapters" / "dsh" / "sgme-bridge" / "src" / "context.ts",
     "doubao_watch": ROOT / "adapters" / "doubao" / "scripts" / "care_watch.py",
@@ -910,7 +914,9 @@ def _(self):
         ("预算门控实现（max_tokens=None 行为不变）", *has("profile_inject", "def apply_inject_budget", "if max_tokens is None")),
         ("core 永不裁剪（附加块优先级表）", *has("profile_inject", "NON_SECTION_KINDS", '"core_cards"')),
         ("裁剪过程写 stats（budget_* 如实留痕）", *has("profile_inject", "budget_max_tokens", "budget_unmet")),
-        ("operations 两分支接线（非死代码）", *has("inject_ops", "apply_inject_budget(response, max_tokens)")),
+        # D21-31（2026-12-02）：operations 层注入统一为 I1/I2/I3 分层，模板 mode 分支移除；
+        # 预算门控由 `_finalize_layered_budget` 承担（core/I1 永不裁、persona 先丢）。
+        ("operations 分层路径预算收口（非死代码）", *has("inject_ops", "_finalize_layered_budget(", "dropped_items=dropped_total")),
         ("HTTP 入口透传 max_tokens", *has("routes_memory", "max_tokens=payload.max_tokens")),
         ("MCP 入口透传 max_tokens", *has("mcp_server", "max_tokens=max_tokens")),
     ]
@@ -977,14 +983,27 @@ def _(self):
     ]
 
 
-@check("D-60", "八适配器统一改技能获取层（adapter_parity 全绿）", "partial")
+@check("D-60", "八适配器统一改技能获取层（adapter_parity 全绿）", "done")
 def _(self):
-    # 已落地 = 八适配器对账基建 + 动态转发器守卫；未落地 = codex/claude-code 缓存层（T-406b）
+    # 已落地（2026-12-02）：八适配器对账基建 + 六家静态适配器缓存 + codex/claude-code
+    # 动态 MCP 代理本地缓存层（T-406b）。代理保持 tools/list 与 tools/call 透传语义，
+    # 仅在 skill_materialize 上做两级缓存 + 本地落盘，旧服务端回退远端物化。
     return [
         ("能力面对账脚本", *has("adapter_parity", "def load_map")),
         ("动态转发器守卫", *has("adapter_parity", "dynamic_forwarder")),
         ("八适配器清单入 map", *has("parity_map", "hermes", "dsh", "doubao", "mimo",
                                 "workbuddy", "zcode", "codex", "claude-code")),
+        ("codex 缓存副本", *exists("adapters/codex/codex_sgme/skill_cache.py")),
+        ("claude-code 缓存副本", *exists("adapters/claude-code/claude_sgme/skill_cache.py")),
+        ("codex 代理本地落盘", *has("codex_proxy", "LocalSkillMaterializer", "ensure_skill",
+                                 "remote.call_tool(")),
+        ("claude-code 代理本地落盘", *has("claude_proxy", "LocalSkillMaterializer", "ensure_skill",
+                                     "remote.call_tool(")),
+        ("缓存真源同步清单含两代理", *has(
+            "sync_skill_cache",
+            'ROOT / "adapters" / "codex" / "codex_sgme" / "skill_cache.py"',
+            'ROOT / "adapters" / "claude-code" / "claude_sgme" / "skill_cache.py"',
+        )),
     ]
 
 

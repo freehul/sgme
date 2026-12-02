@@ -8,7 +8,7 @@ class FakeAdapter:
         self.mcp_calls = []
 
     def inject(self, **kwargs):
-        return {"mode": kwargs["mode"]}
+        return {"profile": kwargs.get("profile")}
 
     def append(self, **kwargs):
         if self.fail_append:
@@ -34,7 +34,7 @@ def test_start_injects_profile_and_pulls_signals(tmp_path):
     result = bridge.start()
 
     assert result == {
-        "inject": {"mode": "daily"},
+        "inject": {"profile": None},
         "signals": {"signals": []},
         "care_level": "session",
     }

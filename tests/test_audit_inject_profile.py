@@ -9,7 +9,7 @@
 
 覆盖：
 A1. HTTP POST /v1/inject 传 profile="i1i2i3" → 200 且 stats.profile="i1i2i3"（新路径可达）
-A2. HTTP 不传 profile → 旧行为零变化（回落 daily，stats.mode="daily"，无 i1 块）
+A2. HTTP 不传 profile → 默认 i1i2i3 三层（stats.profile，无 mode 字段；D21-31）
 A3. HTTP 传非法 profile → 400 ERR_INVALID_ARGS（值域校验沿用 operations 单点，
     不是 500/422，两端错误语义一致）
 A4. MCP inject 工具 schema 含可选 profile 参数（且非 required）
@@ -182,15 +182,17 @@ def test_http_inject_profile_i1i2i3_reaches_new_path(client, conns):
     assert _block_by_kind(data["blocks"], "i1") is not None
 
 
-def test_http_inject_without_profile_keeps_legacy_behavior(client):
-    """A2：不传 profile → 旧行为零变化（T-120 回落 daily，无 i1 块/profile 字段）。"""
+def test_http_inject_without_profile_uses_default_layered(client, conns):
+    """A2：不传 profile → 默认 i1i2i3 三层（D21-31；不再回落 daily）。"""
+    _insert(conns[0], "我叫寇豆码，是一名工程师", ["identity"])
+
     resp = client.post("/v1/inject", json={}, headers=AGENT_HEADERS)
 
     assert resp.status_code == 200, resp.text
     data = resp.json()
-    assert data["stats"]["mode"] == "daily"
-    assert not data["stats"].get("profile")
-    assert _block_by_kind(data["blocks"], "i1") is None
+    assert data["stats"]["profile"] == I1I2I3_PROFILE
+    assert "mode" not in data["stats"]
+    assert _block_by_kind(data["blocks"], "i1") is not None
 
 
 def test_http_inject_invalid_profile_rejected_as_invalid_args(client):

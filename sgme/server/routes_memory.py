@@ -60,11 +60,10 @@ class AppendRequest(BaseModel):
 
 
 class InjectRequest(BaseModel):
-    mode: str | None = None
-    # 2.1 注入分层（D-31）：可选 profile——值域为 I1/I2/I3 层组合，当前唯一
-    # 已落地组合是 "i1i2i3"（I1 常驻 / I2 信号 / I3 按需）。不传（None）= 旧
-    # mode/custom_filter 路径，行为完全不变；未知值由 operations 层单点校验为
-    # ERR_INVALID_ARGS（HTTP 400 / MCP 扁平 error），入口层不复制值域防漂移。
+    # 2.1 注入分层（D21-31）：profile = I1/I2/I3 层组合，缺省 None → 服务端按
+    # "i1i2i3" 三层注入。mode 入参已移除（旧值 daily/coding/work/full 不再接受，
+    # 由 operations 层单点校验为 ERR_INVALID_ARGS）；旧客户端仍发 mode 时按
+    # Pydantic 额外字段忽略（不再影响内容选择）。
     profile: str | None = None
     # D-49（2026-11-05）：注入预算（token 估算）——显式传入且超限时按
     # core > 模板 section > persona_block 裁剪；不传（None）= 不裁剪，行为完全不变
@@ -151,15 +150,14 @@ def inject_memories(
     request: Request,
     auth_key: str = Depends(require_agent_key),
 ):
-    """记忆注入：mode 或 custom_filter → 模板查询 → blocks。
+    """记忆注入：按 I1/I2/I3 分层拼装 blocks（D21-31，mode 已移除）。
 
     v0.7：业务逻辑已下沉 ``sgme.operations.inject``，本函数只做协议翻译。
     T-252：按鉴权 key 反查请求方 agent_id（与 search 路由同款反查）→ 传 caller，
     供记忆调用统计（source='inject'）记录；未注册 key → None（操作层回落 unknown）。
-    D-49（2026-11-05）：max_tokens 不再「收而不用」——显式透传操作层做预算门控
-    （缺省 None → 不裁剪，向后兼容）。
-    D-31（2026-11-25）：profile 显式透传——"i1i2i3" 走 2.1 三段注入新路径；
-    缺省 None → 旧 mode/custom_filter 路径（行为完全不变）。
+    D-49（2026-11-05）：max_tokens 显式透传操作层做预算门控（缺省 None → 不裁剪）。
+    D21-31（2026-12-02）：``profile`` 缺省 None → 服务端按 ``i1i2i3`` 三层注入；
+    单层/组合由 operations 层解析，未知值（含旧模板名）→ 400 ERR_INVALID_ARGS。
     """
     cfg = request.app.state.cfg
     mem_conn: sqlite3.Connection = request.app.state.mem_conn
@@ -169,9 +167,8 @@ def inject_memories(
         inject_operation,
         mem_conn,
         cfg,
-        mode=payload.mode,
         custom_filter=payload.custom_filter,
-        # 2.1 注入分层（D-31）：None=旧行为；值域校验在 operations 层
+        # 2.1 注入分层（D21-31）：None=默认 i1i2i3；值域校验在 operations 层
         profile=payload.profile,
         caller=store.resolve_agent_id(auth_key),
         # D-72：历史/修补状态仅在请求体显式携带时透传（缺省 None/False → 行为不变）

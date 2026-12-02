@@ -120,8 +120,15 @@ def _resolve_setting(name: str, default: str) -> str:
 
 
 _DEFAULT_BASE_URL = "http://127.0.0.1:9910"  # 静态默认（回环）；环境覆盖构造时解析
-_DEFAULT_MODE = "daily"
+_DEFAULT_PROFILE = "i1i2i3"
+_VALID_PROFILES = {"i1", "i2", "i3", "i1i2", "i1i3", "i2i3", "i1i2i3"}
 _DEFAULT_MAX_TOKENS = "800"
+
+
+def _coerce_profile(value: object) -> str:
+    """归一注入 profile：旧模板名/未知值 → 默认 i1i2i3（D21-31）。"""
+    raw = str(value or "").strip().lower()
+    return raw if raw in _VALID_PROFILES else _DEFAULT_PROFILE
 _DEFAULT_TIMEOUT = "30.0"
 # 2026-10-18：默认值 5.0 → 30.0。NAS 本地向量模型（bge-m3，纯 CPU）单次推理
 # 常态 0.3-1s、冷载或排队时 40-80s，5s 会让 /v1/search 与 /v1/health 在
@@ -373,6 +380,7 @@ class SGMEProvider(MemoryProvider):
         agent_key: Optional[str] = None,
         admin_key: Optional[str] = None,
         inject_mode: Optional[str] = None,
+        inject_profile: Optional[str] = None,
         inject_max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
         capture_enabled: Optional[bool] = None,
@@ -385,7 +393,14 @@ class SGMEProvider(MemoryProvider):
         # 密钥只走规则11解析层（scope 优先，无框架回落进程环境）；显式传参最优先
         self.agent_key = agent_key or _resolve_setting("SGME_AGENT_KEY", _DEV_AGENT_KEY)
         self.admin_key = admin_key or _resolve_setting("SGME_ADMIN_KEY", _DEV_ADMIN_KEY)
-        self.inject_mode = inject_mode or _resolve_setting("SGME_INJECT_MODE", _DEFAULT_MODE)
+        self.inject_profile = _coerce_profile(
+            inject_profile
+            or inject_mode
+            or _resolve_setting("SGME_INJECT_PROFILE", "")
+            or _resolve_setting("SGME_INJECT_MODE", _DEFAULT_PROFILE)
+        )
+        # 兼容旧属性名（外部/旧测试读取 inject_mode；语义已是 profile）
+        self.inject_mode = self.inject_profile
         try:
             self.inject_max_tokens = int(inject_max_tokens or _resolve_setting("SGME_INJECT_MAX_TOKENS", _DEFAULT_MAX_TOKENS))
         except (TypeError, ValueError):
@@ -479,10 +494,10 @@ class SGMEProvider(MemoryProvider):
             {"key": "admin_key",
              "description": "Admin Key（可选：记忆纠错 / wiki 写入 / 三池登记等管理类工具需要）",
              "secret": True, "env_var": "SGME_ADMIN_KEY"},
-            {"key": "inject_mode",
-             "description": "画像注入模式（daily 日常 / coding 编码 / work 工作 / full 全量）",
-             "default": "daily", "choices": ["daily", "coding", "work", "full"],
-             "env_var": "SGME_INJECT_MODE"},
+            {"key": "inject_profile",
+             "description": "画像注入分层（i1 常驻 / i2 信号 / i3 按需；可组合，缺省 i1i2i3）",
+             "default": "i1i2i3", "choices": ["i1", "i2", "i3", "i1i2", "i1i3", "i2i3", "i1i2i3"],
+             "env_var": "SGME_INJECT_PROFILE"},
             {"key": "inject_max_tokens",
              "description": "画像注入 token 预算", "default": 800,
              "type": "integer", "minimum": 100, "maximum": 4000,
@@ -548,7 +563,7 @@ class SGMEProvider(MemoryProvider):
 
         # ③ 非密钥值落盘（密钥由框架写 .env；role_id 走服务端动作，不由本方法回写本地）
         payload: Dict[str, Any] = {}
-        for key in ("base_url", "inject_mode", "inject_max_tokens", "capture_enabled",
+        for key in ("base_url", "inject_profile", "inject_max_tokens", "capture_enabled",
                     "refine_on_end", "agent_id", "custom_role_name", "custom_role_prompt"):
             if key in values:
                 payload[key] = _coerce_local_value(key, values[key])
@@ -743,7 +758,7 @@ class SGMEProvider(MemoryProvider):
         try:
             r = cli.post(
                 f"{self.base_url}/v1/inject",
-                json={"mode": self.inject_mode, "max_tokens": self.inject_max_tokens},
+                json={"profile": self.inject_profile, "max_tokens": self.inject_max_tokens},
                 headers={"X-API-Key": self.agent_key},
             )
             if r.status_code == 200:
@@ -872,8 +887,10 @@ class SGMEProvider(MemoryProvider):
             return
         if cfg.get("base_url"):
             self.base_url = str(cfg["base_url"]).rstrip("/")
-        if cfg.get("inject_mode"):
-            self.inject_mode = str(cfg["inject_mode"])
+        profile_val = cfg.get("inject_profile") or cfg.get("inject_mode")
+        if profile_val:
+            self.inject_profile = _coerce_profile(profile_val)
+            self.inject_mode = self.inject_profile
         try:
             if cfg.get("inject_max_tokens") is not None:
                 self.inject_max_tokens = int(str(cfg["inject_max_tokens"]).strip())
@@ -1161,13 +1178,13 @@ class SGMEProvider(MemoryProvider):
         },
         {
             "name": "sgme_inject",
-            "description": "按场景模式拉取 SGME 画像注入（POST /v1/inject）。"
-                           "模式：daily 日常 / coding 编码（技术栈/踩坑/工作方式）/ work 工作（目标/关系）/ full 全量。"
-                           "低频使用：切换模式会改变注入块，同一会话内请勿反复切换。",
+            "description": "拉取 SGME 画像注入（POST /v1/inject）。按 I1 常驻 / I2 信号 / I3 按需分层；"
+                           "profile 可选单层 i1/i2/i3 或组合（缺省 i1i2i3）。"
+                           "低频使用：切换 profile 会改变注入块，同一会话内请勿反复切换。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "description": "画像模板名（daily/coding/work/full；缺省用插件配置）"},
+                    "profile": {"type": "string", "description": "注入分层：i1 / i2 / i3 及其组合（缺省用插件配置 i1i2i3）"},
                 },
                 "required": [],
             },
@@ -1342,8 +1359,8 @@ class SGMEProvider(MemoryProvider):
         {
             "name": "sgme_review_list",
             "description": "查看 SGME 待审记忆队列：提炼产物置信度不足时打 needs_review=1 闸门，"
-                           "暂不进主注入，需人工逐条放行或拒绝。D-30：7 天未处理的会被自动消化"
-                           "（保守直存），建议定期来看一眼别让队列积压。需管理员 Key。",
+                           "暂不进主注入，需人工逐条放行或拒绝。D-30/D21-22：7 天未处理的会被自动消化"
+                           "（转低权注入或丢弃，不再保守直存），建议定期来看一眼别让队列积压。需管理员 Key。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1382,13 +1399,19 @@ class SGMEProvider(MemoryProvider):
         },
         {
             "name": "sgme_review_auto_resolve",
-            "description": "触发 SGME 待审队列超期自动消化（D-30）：超过 N 天（默认 7）无人处理的待审记忆"
-                           "按保守直存放行——进库但 notes 追加「未经人工确认」标记，可溯源可复查。"
+            "description": "触发 SGME 待审队列超期自动消化（D21-22）：超过 N 天（默认 7）无人处理的待审记忆"
+                           "按 action 处置——low_weight=转 inferred 低权注入（绝不写 confirmed）/"
+                           "discard=软删（可恢复）；action 缺省读服务端配置（出厂 low_weight）。"
                            "服务端定时任务也会执行；本工具用于手动提前消化或核查消化结果。需管理员 Key。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "days": {"type": "integer", "description": "超期天数阈值（默认 7，≥1）"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["low_weight", "discard"],
+                        "description": "显式处置动作（low_weight=低权注入 / discard=软删）；缺省读服务端配置",
+                    },
                 },
                 "required": [],
             },
@@ -1661,7 +1684,7 @@ class SGMEProvider(MemoryProvider):
                 "type": "object",
                 "properties": {
                     "role_id": {"type": "string", "description": "角色 id（sgme_role_list 返回）"},
-                    "inject_mode": {"type": "string", "description": "画像注入模式（daily/coding/work/full；省略不带画像）"},
+                    "inject_mode": {"type": "string", "description": "兼容开关：非空即附加默认 I1/I2/I3 画像（省略不带画像）"},
                 },
                 "required": ["role_id"],
             },
@@ -1918,6 +1941,36 @@ class SGMEProvider(MemoryProvider):
             },
         },
         {
+            "name": "sgme_skill_nomination_list",
+            "description": "技能提名队列（D21-34/D21-39，Agent Key）：route=skill 的 pending 指针"
+                           "（含 age_days）+ 状态计数；查询时服务端按 skills.nominations_retention_days "
+                           "惰性过期（默认 30 天）。看到待采纳的方法后，凭 nomination_id 调 "
+                           "sgme_skill_nomination_adopt 提交 SKILL.md 全文。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "返回条数（默认 50，最大 500）"},
+                },
+                "required": [],
+            },
+        },
+        {
+            "name": "sgme_skill_nomination_adopt",
+            "description": "采纳技能提名（D21-34/D21-39，Agent Key）：凭 nomination_id 提交 SKILL.md "
+                           "全文。content 必填、≤8K、过技能 gates（frontmatter/大小/kebab-case）、"
+                           "frontmatter 禁声明 scripts、且与指针摘录至少一个完整句子重合（≥10 字）；"
+                           "成功 = 指针 adopted + 技能候选 pending（人审 promote 后才进检索主面）；"
+                           "幂等键 = nomination_id。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "nomination_id": {"type": "string", "description": "提名指针 id（sgme_skill_nomination_list 返回）"},
+                    "content": {"type": "string", "description": "SKILL.md 全文（含 frontmatter）"},
+                },
+                "required": ["nomination_id", "content"],
+            },
+        },
+        {
             "name": "sgme_credential_list",
             "description": "列出 SGME 凭据库的键名与元数据（不含值；EP-11，需凭据模块已启用）。"
                            "想知道「有哪些凭据可用」时用；取值走 sgme_credential_get 或 sgme-cred run 注入。",
@@ -2082,17 +2135,17 @@ class SGMEProvider(MemoryProvider):
         })
 
     def _t_inject(self, args: Dict[str, Any]) -> str:
-        """sgme_inject：按场景模式拉取画像（POST /v1/inject）。"""
-        mode = _arg_str(args, "mode") or self.inject_mode
+        """sgme_inject：按 I1/I2/I3 分层拉取画像（POST /v1/inject）。"""
+        profile = _arg_str(args, "profile") or self.inject_profile
         data, err = self._request(
-            "POST", "/v1/inject", json_body={"mode": mode},
+            "POST", "/v1/inject", json_body={"profile": profile},
         )
         if err:
             return self._err(f"画像注入失败: {err}")
         if not isinstance(data, dict):
-            return self._ok({"mode": mode, "blocks": []})
+            return self._ok({"profile": profile, "blocks": []})
         out = dict(data)
-        out.setdefault("mode", mode)
+        out.setdefault("profile", profile)
         return self._ok(out)
 
     def _t_answer(self, args: Dict[str, Any]) -> str:
@@ -2350,10 +2403,15 @@ class SGMEProvider(MemoryProvider):
         return self._ok(data if isinstance(data, dict) else {"memory_id": memory_id, "status": "rejected"})
 
     def _t_review_auto_resolve(self, args: Dict[str, Any]) -> str:
-        """sgme_review_auto_resolve：触发超期待审自动消化（D-30 保守直存）。需管理员 Key。"""
+        """sgme_review_auto_resolve：超期待审处置（D21-22 低权/丢弃）。需管理员 Key。"""
         body: Dict[str, Any] = {}
         if args.get("days") not in (None, ""):
             body["days"] = _arg_int(args.get("days"), 7, minimum=1)
+        action = _arg_str(args, "action")
+        if action:
+            if action not in ("low_weight", "discard"):
+                return self._err("action 只支持 low_weight / discard")
+            body["action"] = action
         data, err = self._request(
             "POST", "/v1/admin/review/auto-resolve", key="admin", json_body=body,
         )
@@ -3033,6 +3091,46 @@ class SGMEProvider(MemoryProvider):
             return self._err(f"技能预检失败（name={name}）: {err}")
         return self._ok(data if isinstance(data, dict) else {"ok": False, "error": "预检响应异常"})
 
+    # ---------- 调用端显式提名通道（D21-34 / D21-39，Agent Key 平级） ----------
+
+    def _t_skill_nomination_list(self, args: Dict[str, Any]) -> str:
+        """sgme_skill_nomination_list：提名队列（pending + 惰性过期，Agent Key）。"""
+        try:
+            limit = int(args.get("limit") or 50)
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 500))
+        data, err = self._request(
+            "GET", "/v1/skills/nominations", params={"limit": limit}
+        )
+        if err:
+            return self._err(f"提名队列读取失败（技能模块可能未启用）: {err}")
+        if not isinstance(data, dict):
+            return self._err("提名队列响应异常")
+        return self._ok(data)
+
+    def _t_skill_nomination_adopt(self, args: Dict[str, Any]) -> str:
+        """sgme_skill_nomination_adopt：采纳提名（指针 adopted + 候选 pending）。"""
+        nomination_id = _arg_str(args, "nomination_id", 100)
+        content = args.get("content")
+        if not nomination_id:
+            return self._err("缺少 nomination_id")
+        if not isinstance(content, str) or not content.strip():
+            return self._err("content（SKILL.md 全文）不能为空")
+        data, err = self._request(
+            "POST",
+            "/v1/skills/nominations/adopt",
+            json_body={"nomination_id": nomination_id, "content": content},
+        )
+        if err:
+            return self._err(
+                f"提名采纳失败（nomination_id={nomination_id}；"
+                "过 gates/禁 scripts/句子重合任一不过即拒）: {err}"
+            )
+        if not isinstance(data, dict):
+            return self._err("提名采纳响应异常")
+        return self._ok(data)
+
     # ---------- 凭据模块（EP-11：读侧两工具，Agent Key 平级） ----------
 
     def _t_credential_list(self, args: Dict[str, Any]) -> str:
@@ -3267,13 +3365,17 @@ def register(ctx=None) -> "SGMEProvider":
     # ① 插件 manifest config（最可靠，双环境一致）
     manifest_cfg = _load_plugin_config()
     base_url = manifest_cfg.get("base_url") or None
-    inject_mode = manifest_cfg.get("inject_mode") or None
+    inject_profile = manifest_cfg.get("inject_profile") or manifest_cfg.get("inject_mode") or None
 
     # ② ctx.get_config() 覆盖（真 PluginContext 场景；_ProviderCollector 会 AttributeError）
     if ctx is not None and hasattr(ctx, "get_config"):
         try:
             base_url = ctx.get_config("base_url") or base_url
-            inject_mode = ctx.get_config("inject_mode") or inject_mode
+            inject_profile = (
+                ctx.get_config("inject_profile")
+                or ctx.get_config("inject_mode")
+                or inject_profile
+            )
         except Exception:
             pass
 
@@ -3286,7 +3388,7 @@ def register(ctx=None) -> "SGMEProvider":
         base_url=base_url,
         agent_key=agent_key,
         admin_key=admin_key,
-        inject_mode=inject_mode,
+        inject_profile=inject_profile,
     )
     if ctx is not None and hasattr(ctx, "register_memory_provider"):
         ctx.register_memory_provider(provider)

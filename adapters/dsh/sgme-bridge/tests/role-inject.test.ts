@@ -15,7 +15,7 @@ import type { SgmeClient, InjectResponse } from '../src/sgme-client.js'
 function makeProfile(): InjectResponse {
   return {
     blocks: [{ title: 'identity', items: [{ content: '用户名：张三' }] }],
-    stats: { mode: 'daily', queries: 1, tokens_est: 10, tier0_present: false },
+    stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 1, tokens_est: 10 },
     tier0: { present: false, content: null },
   }
 }
@@ -74,7 +74,7 @@ function makeRoleClient(opts: {
   return base as unknown as SgmeClient
 }
 
-const CFG = { injectMode: 'daily' as const, injectMaxTokens: 800, searchLimit: 5 }
+const CFG = { injectMode: 'i1i2i3' as const, injectMaxTokens: 800, searchLimit: 5 }
 
 async function flush(): Promise<void> {
   await new Promise((r) => setTimeout(r, 10))
@@ -90,7 +90,7 @@ describe('角色人设自动注入（active_role → role_assemble → 首步注
       messages: any[]
     }
     expect(client.roleActiveGet).toHaveBeenCalled()
-    expect(client.roleAssemble).toHaveBeenCalledWith('companion', 'daily')
+    expect(client.roleAssemble).toHaveBeenCalledWith('companion', 'i1i2i3')
     const text = result.messages[0].content[0].text as string
     expect(text).toContain('【当前沟通角色：伴侣】')
     expect(text).toContain('你是他的伴侣，温柔亲密')
@@ -124,7 +124,7 @@ describe('角色人设自动注入（active_role → role_assemble → 首步注
     ;(client.roleActiveGet as any).mockResolvedValue({ role_id: 'butler' })
     turnStart({ agent: { session: { header: {} } } })
     await flush()
-    expect(client.roleAssemble).toHaveBeenCalledWith('butler', 'daily')
+    expect(client.roleAssemble).toHaveBeenCalledWith('butler', 'i1i2i3')
     // 下一 step：追加切换消息
     const result = (await handler(makePayload(2), vi.fn(async () => makeDecision()))) as {
       messages: any[]

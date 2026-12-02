@@ -20,14 +20,14 @@ import type { SgmeClient, InjectResponse } from '../src/sgme-client.js'
 /** 服务端冷场修复提示（reason=short_replies 的确定性文案）。 */
 const REPAIR_HINT = '对方回得很短，换个具体话题，别追问'
 
-const CFG = { injectMode: 'daily' as const, injectMaxTokens: 800, searchLimit: 5 }
+const CFG = { injectMode: 'i1i2i3' as const, injectMaxTokens: 800, searchLimit: 5 }
 
 // ---------- 最小 mock（与 context-v2.test.ts 同款） ----------
 
 function makeProfile(): InjectResponse {
   return {
     blocks: [{ title: 'identity', items: [{ content: '用户名：张三' }] }],
-    stats: { mode: 'daily', queries: 1, tokens_est: 10, tier0_present: false },
+    stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 1, tokens_est: 10 },
     tier0: { present: false, content: null },
   }
 }
@@ -46,7 +46,7 @@ function makeColdProfile(): InjectResponse {
         signals: { user_avg_len: 1.5, assistant_avg_len: 12, last_user_len: 1 },
       },
     ],
-    stats: { mode: 'daily', queries: 1, tokens_est: 10, tier0_present: false },
+    stats: { profile: 'i1i2i3', layers: ['i1', 'i2', 'i3'], queries: 1, tokens_est: 10 },
     tier0: { present: false, content: null },
   }
 }
@@ -167,7 +167,7 @@ describe('registerContextInjection（D-72 冷场修复）', () => {
     // 恰好额外探测 1 次，携带 history + already_repaired 当前值
     expect(client.inject).toHaveBeenCalledTimes(2)
     const probe = injectCallArgs(client, 1)
-    expect(probe.mode).toBe('daily')
+    expect(probe.profile).toBe('i1i2i3')
     expect(probe.already_repaired).toBe(false)
     expect(probe.history).toEqual([
       { role: 'user', content: '嗯' },

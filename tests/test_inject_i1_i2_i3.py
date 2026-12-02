@@ -375,3 +375,37 @@ def test_unknown_profile_rejected(conns, cfg):
     assert res.ok is False
     assert res.error_code == ERR_INVALID_ARGS
     assert "未知的注入 profile" in (res.message or "")
+
+
+# ---------- 10. D21-31：4 模板降为维度白名单 ----------
+
+
+def test_i2_respects_template_dimension_whitelist(conns, cfg, monkeypatch):
+    """I2 只查模板 memory_types 并集内的维度（白名单剔除 status → 不出现）。"""
+    from sgme.profile import template as template_mod
+
+    mem_conn = conns
+    _insert(mem_conn, "最近在折腾 k8s 部署", ["focus"])
+    _insert(mem_conn, "服务器状态：磁盘告警已处理完毕", ["status"])
+
+    monkeypatch.setattr(
+        template_mod, "load_dimension_whitelist", lambda dimensions=None: {"focus"},
+    )
+
+    res = inject_operation(mem_conn, cfg, profile="i2")
+
+    assert res.ok is True
+    contents = _item_contents(_block_by_kind(res.data["blocks"], "i2"))
+    assert "最近在折腾 k8s 部署" in contents
+    assert "服务器状态：磁盘告警已处理完毕" not in contents
+    assert res.data["stats"]["i2_count"] == 1
+
+
+def test_template_whitelist_union_covers_i2_dimensions():
+    """内置 4 模板的维度白名单并集覆盖 I2 的 focus/status（D21-31）。"""
+    from sgme import config as sgme_config
+    from sgme.profile import template as template_mod
+
+    cfg = sgme_config.load_config()
+    whitelist = template_mod.load_dimension_whitelist(cfg["dimensions"])
+    assert {"focus", "status"} <= whitelist

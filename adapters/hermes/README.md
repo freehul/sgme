@@ -92,7 +92,7 @@ Restart Hermes. Verify with `hermes plugins list` (the sgme row should read
 > **⚠️ 升级插件后必须重启的是 gateway 进程，不是 dashboard / 桌面壳**（2026-10-30 实测踩坑）：
 > 会话实际由 `python -m hermes_cli.main gateway run` 常驻进程处理（`gateway.run: inbound message`
 > 日志即出自它）。只重启 dashboard 或桌面窗口时，gateway 仍持有旧插件字节码，日志会一直写
-> `Memory provider 'sgme' registered (60 tools)`——即使磁盘上的 `__init__.py` 已是新版（61 定义，含默认隐藏的 credential_get）
+> `Memory provider 'sgme' registered (63 tools)`——即使磁盘上的 `__init__.py` 已是新版（64 定义，含默认隐藏的 credential_get）
 > 且 md5 与仓库一致。判定方法：`Get-CimInstance Win32_Process -Filter "Name='python.exe'"` 找
 > `gateway run` 的 PID 与启动时间；重启该进程后再看日志里的工具数是否变化。
 
@@ -110,7 +110,7 @@ same form in the CLI.
 | `base_url` | `http://127.0.0.1:9910` | SGME server address; use a full URL for remote servers |
 | `agent_key` | — | secret; required for remote servers (the dev fallback only ever works on loopback) |
 | `admin_key` | — | secret; optional, unlocks admin tools |
-| `inject_mode` | `daily` | profile injection: `daily` / `coding` / `work` / `full` |
+| `inject_profile` | `i1i2i3` | profile injection layers: `i1` / `i2` / `i3` and combinations |
 | `inject_max_tokens` | `800` | token budget for the injected profile block |
 | `capture_enabled` | `true` | write turns to SGME (off = read-only) |
 | `refine_on_end` | `true` | trigger refinement when a session ends |
@@ -134,9 +134,9 @@ Three ways to manage roles:
 2. **Ask your agent** — `sgme_role_save` / `sgme_role_delete` / `sgme_role_active_set` let the agent write or switch roles for you.
 3. **SGME WebUI → Roles** — full visual card editor (best for long prompts; desktop text fields are brief by nature).
 
-## Tools (60)
+## Tools (63)
 
-60 = 64 MCP-baseline tools − 6 exemptions（append / agent_onboarding / 4 个 skill_candidate_* 管理面）− 1 hidden credential_get + 3 adapter-specific；开启 credential_get 后 61。
+63 = 67 MCP-baseline tools − 6 exemptions（append / agent_onboarding / 4 个 skill_candidate_* 管理面）− 1 hidden credential_get + 3 adapter-specific；开启 credential_get 后 64。
 Key column: **agent** = `SGME_AGENT_KEY`; **admin** = `SGME_ADMIN_KEY`.
 Admin tools state their requirement in their description.
 
@@ -146,7 +146,7 @@ Admin tools state their requirement in their description.
 |---|---|---|
 | `sgme_memory_search` | Unified search across memory + skills (scopes overridable) | agent |
 | `sgme_conversation_search` | Search the raw session layer (“what exactly was said”) — adapter-specific | agent |
-| `sgme_inject` | Pull the profile for a scenario mode (daily / coding / work / full) | agent |
+| `sgme_inject` | Pull the profile by I1/I2/I3 layers (`i1` / `i2` / `i3`, default `i1i2i3`) | agent |
 | `sgme_answer` | Aggregated questions (count / list / temporal) via server-side LLM | agent |
 | `sgme_health` | Health self-check: version, LLM, refinement & vector watermarks | — |
 
@@ -290,7 +290,7 @@ Your memories stay on the SGME server, untouched.
 ## Version & compatibility
 
 - The plugin version tracks the SGME engine version (currently `1.10.6`) — keep bridge and engine on the same minor line.
-- Capability baseline = SGME's MCP tool surface (64 tools); this adapter implements the non-exempt subset, declares 6 exemptions, hides `credential_get` by default, and adds 3 of its own → **60 tools**（开启后 61）。 Drift is checked by `python scripts/adapter_parity.py`.
+- Capability baseline = SGME's MCP tool surface (67 tools); this adapter implements the non-exempt subset, declares 6 exemptions, hides `credential_get` by default, and adds 3 of its own → **63 tools**（开启后 64）。 Drift is checked by `python scripts/adapter_parity.py`.
 
 ## Links
 

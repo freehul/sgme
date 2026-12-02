@@ -110,7 +110,7 @@ def test_inject_default_off(env):
     mem, cfg = env
     _add(mem, "焦点事项")
     assert cfg["inject"]["last_mentions"]["enabled"] is False
-    res = inject_ops.inject(mem, cfg, mode="daily")
+    res = inject_ops.inject(mem, cfg)
     assert res.ok
     assert not [b for b in res.data["blocks"] if b.get("kind") == "last_mentions"]
 
@@ -120,7 +120,7 @@ def test_inject_attaches_block_when_enabled(env):
     _add(mem, "周五要去医院复查", days_ago=1)
     cfg = {**cfg, "inject": {"last_mentions": {
         "enabled": True, "limit": 2, "days": 7, "char_budget": 70}}}
-    res = inject_ops.inject(mem, cfg, mode="daily")
+    res = inject_ops.inject(mem, cfg)
     assert res.ok
     blocks = [b for b in res.data["blocks"] if b.get("kind") == "last_mentions"]
     assert len(blocks) == 1
