@@ -143,9 +143,11 @@ def upsert_slot(
         norm = "" if value is None else str(value).strip()
         chars = len(norm)
 
-    if chars > SLOT_MAX_CHARS:
+    # §30.3：允许卡 spec 用 slot_max 覆盖单槽上限（缺省沿用 SLOT_MAX_CHARS）。
+    slot_limit = int((spec.get("slot_max") or {}).get(slot_key) or SLOT_MAX_CHARS)
+    if chars > slot_limit:
         raise CardLimitError(
-            f"槽位 {card_id}.{slot_key} 超上限（{chars}/{SLOT_MAX_CHARS} 字）"
+            f"槽位 {card_id}.{slot_key} 超上限（{chars}/{slot_limit} 字）"
         )
 
     row = get_card(conn, card_id)

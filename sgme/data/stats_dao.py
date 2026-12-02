@@ -275,9 +275,11 @@ def count_vector_rows(conn: sqlite3.Connection) -> dict[str, int]:
 # 拿它当闸会诱导模型造假；真正判好坏的是 200 条抽样人工评审。
 
 #: 「关于人」的维度（严格的文档口径，v0.3 §7）
+#: health 于 2026-12-02（§30.3 第七卡）加入：慢病/用药/禁忌/体检/关注点都是
+#: 「关于这个人」的属性，计入严格口径的分子/分母。
 PERSON_DIMENSIONS = frozenset({
     "identity", "family", "social", "preferences",
-    "habits", "status", "goals", "values",
+    "habits", "status", "goals", "values", "health",
 })
 
 #: 扩展口径：把「关注 / 能力」也算进来（这些同样是人的属性，但更容易和技术内容

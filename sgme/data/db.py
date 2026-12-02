@@ -782,7 +782,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_to   ON memory_edges(to_id, relation);
 # 不参与自动批量提炼——写入只走「用户对话授权」或「WebUI 编辑」，来源记在 updated_by。
 MEMORY_CARDS_DDL = """
 CREATE TABLE IF NOT EXISTS memory_cards (
-  card_id TEXT PRIMARY KEY,             -- identity/family/routine/preferences/principles/goals
+  card_id TEXT PRIMARY KEY,             -- identity/family/routine/preferences/principles/goals/health
   title TEXT NOT NULL,                  -- 显示名（渲染用）
   slots TEXT NOT NULL,                  -- JSON {slot_key: value | [values]}
   updated_at TEXT NOT NULL,
@@ -806,6 +806,11 @@ CREATE INDEX IF NOT EXISTS idx_card_history_card ON memory_card_history(card_id,
 
 # 槽位 schema（唯一的槽位真源；数据库只存值，不存结构）
 # 一槽一值；family 是多值槽（值可为字符串数组）
+#
+# 七卡（§30.3，2026-12-02）：原 D-79 六卡 + health（健康）＝第七张。
+# health 槽位按 §30.3：慢病 / 用药 / 禁忌 / 体检 / 关注点；本表只定义结构，
+# 槽位级 TTL（体检·关注点可过期）属 §30.8 第 4 步流水 TTL，待拍板后接入。
+# 槽位级 max 覆盖：可在卡 spec 加 "slot_max": {槽位: 字数}；缺省用 SLOT_MAX_CHARS。
 CARD_SCHEMA: dict[str, dict] = {
     "identity": {"title": "基本身份", "slots": ["称呼", "语言", "城市", "时区"]},
     "family": {"title": "家庭", "slots": ["成员"], "multi": ["成员"]},
@@ -813,6 +818,7 @@ CARD_SCHEMA: dict[str, dict] = {
     "preferences": {"title": "偏好", "slots": ["喜欢", "不喜欢", "忌讳"]},
     "principles": {"title": "协作准则", "slots": ["诚实", "计划", "报备", "原件", "检索", "安装"]},
     "goals": {"title": "目标", "slots": ["长期", "中期", "短期"]},
+    "health": {"title": "健康", "slots": ["慢病", "用药", "禁忌", "体检", "关注点"]},
 }
 
 # 硬上限（防退化成段落；超限拒绝写入并记 anomaly_warn）

@@ -103,6 +103,14 @@ def test_extended_ratio_excludes_ideas(mem_conn):
     assert comp["person_covered_extended"] == 1   # 只算 skills，ideas 不算
 
 
+def test_health_dimension_counts_as_person(mem_conn):
+    """§30.3：health 计入「关于人」严格口径（第七卡的健康事实）。"""
+    _add(mem_conn, "h1", ["health"])
+    comp = stats_dao.memory_composition(mem_conn)
+    assert comp["person_covered"] == 1
+    assert comp["person_ratio"] == 1.0
+
+
 def test_health_block_reports_and_warns(mem_conn):
     # 全是技术 → person_ratio=0 < 0.5 → 告警
     _add(mem_conn, "t1", ["tech_stack"])

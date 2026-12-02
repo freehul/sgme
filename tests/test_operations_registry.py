@@ -431,7 +431,7 @@ def test_deactivate_dim_refreshes_cfg_dimensions(conns, cfg):
 # ---------- 5. T-128 维度注册表一致性校验 ----------
 
 def test_dim_consistency_healthy_is_consistent(conns):
-    """健康态（import 自 YAML 的 10 维度全 active）：consistent=True 无差集。"""
+    """健康态（import 自 YAML 的 11 维度全 active）：consistent=True 无差集。"""
     mem_conn, _, _ = conns
     yaml_ids = {d["id"] for d in sgme_config.load_config()["dimensions"]}
     report = memory_dao.check_dimension_consistency(mem_conn, yaml_ids)

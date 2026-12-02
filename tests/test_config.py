@@ -20,16 +20,17 @@ def test_load_config_returns_dict_with_required_keys():
 
 
 def test_dimensions_count():
-    """维度注册表必须含 10 维。
+    """维度注册表必须含 11 维。
 
     沿革：16 → 14（2026-08-18 三池重构移除 projects/tasks，ideas 于
     2026-08-12 加入）→ **13（2026-09-25 T-203 G2：style 语义与 preferences
     重叠，停用并入 preferences）** → **11（2026-12-02 D21-20：删除
     tech_stack / environment，环境事实迁 wiki）** → **10（2026-12-02
-    D21-33：ideas 退出画像维度轴，升为独立创意池）**。
+    D21-33：ideas 退出画像维度轴，升为独立创意池）** → **11（2026-12-02
+    §30.3 卡片化：health 健康维度新增，对应第七张用户卡）**。
     """
     cfg = config.load_config()
-    assert len(cfg["dimensions"]) == 10
+    assert len(cfg["dimensions"]) == 11
 
 
 def test_dimension_fields_complete():
@@ -59,7 +60,7 @@ def test_known_dimension_ids_present():
     cfg = config.load_config()
     ids = {d["id"] for d in cfg["dimensions"]}
     for must in ("identity", "family", "social", "values", "skills",
-                 "preferences", "habits",
+                 "preferences", "habits", "health",
                  "focus", "goals", "status"):
         assert must in ids, f"缺关键维度 {must}"
     assert "projects" not in ids and "tasks" not in ids, "projects/tasks 已移除，不应回潜"
@@ -103,6 +104,10 @@ def test_aliases_contain_known_mappings():
     assert "能力" in cfg["aliases"]["skills"]
     assert "身份" in cfg["aliases"]["identity"]
     assert "状态" in cfg["aliases"]["status"]
+    # §30.3：health / 健康 归 health 维度，不再出现在 status（防归一化歧义）
+    assert "健康" in cfg["aliases"]["health"]
+    assert "health" in cfg["aliases"]["health"]
+    assert "健康" not in cfg["aliases"]["status"]
     # D21-20：tech_stack/environment 别名段已随维度删除
     assert "tech_stack" not in cfg["aliases"] and "environment" not in cfg["aliases"]
 

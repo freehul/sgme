@@ -58,6 +58,18 @@ dimensions:
     description: 用户能力与知识领域（Python 熟练、懂架构设计）。
     boundaries: "vs 偏好：能力=这个人会不会（可验证的能力事实）；偏好=喜欢怎样做事。技术选型/踩坑属 wiki，不入画像维度（D21-20）"
 
+  # health 为第七张用户卡（§30.3，2026-12-02）的维度映射。
+  # 只装用户本人的长期健康事实；维度 TTL 为 null——体检/关注点的槽位级 TTL
+  # 属 §30.8 第 4 步流水 TTL（§30.12 三候选待拍板），不在本维度行表达。
+  - id: health
+    display_name: 健康
+    priority: 50
+    category: 静态
+    time_velocity: static
+    ttl_days: null
+    description: 用户本人长期健康事实：慢病、用药、禁忌、体检与健康关注点。
+    boundaries: "vs 家庭：家人健康与照护安排归家庭，health 只装用户本人；vs 状态：瞬时身体感受（累/头疼）归状态，慢病/用药/禁忌/体检等长期事实归健康"
+
   # tech_stack / environment 已删除（2026-12-02 D21-20）：环境事实不是「这个人」，
   # 内容迁 wiki；历史 memory_tags 与记忆行不动，存量 DB 维度行由启动同步置 active=0。
   # 回滚 = 恢复本文件对应条目 + 将 DB 两行 active 置回 1（整表回滚，见设计总纲 §10.11）。

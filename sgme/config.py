@@ -569,7 +569,35 @@ DEFAULT_CARE_CONFIG = {
     # memories 中 scope=agent + owner_role_id 的最近 N 条；无流水才回退手写
     # 演化层 timeline。开关与 evolution_inject 解耦（可单独关旧载体）。
     "role_stream_inject": {"enabled": True, "items": 8},
+    # ---------- 2026-12-02（Q5 / D-81～D-84）：角色真实化四项提案 ----------
+    # 开关语义（四处统一）：`enabled` 是总闸；`dry_run` 仅在 enabled=true 时有效
+    # （只把观测值放进装配返回体，不拼 system_prompt）。首版**出厂全关**——
+    # 任何卡不得把 enabled 默认改成 true，否则等于替用户打开未验收的行为。
+    #
+    # D-81 关系位置注入：角色级「关系积累量」→ 四档 → 一段第三人称背景。
+    # 只用 role_life_events / 角色流水 / 演化层；无 session↔role 绑定（结构事实）。
+    "relation_state": {"enabled": False, "dry_run": True, "max_chars": 200},
+    # D-82 生成前规则块：既有 4 条禁令前移，紧跟主文、六槽位之前（≤600 字）。
+    "reply_contract": {"enabled": False, "max_chars": 600},
+    # D-84 补充规则 3 条：独立开关，位置紧随【回复规则】（≤300 字）。
+    "reply_rules_extra": {"enabled": False, "max_chars": 300},
+    # D-83 用户反应分类：只分类不接闸、不产注入（首版范围，条件 C）。
+    "reaction_classify": {"enabled": False},
 }
+
+# care 段的子字典键：深合并 + 类型兜底（T-374）。
+# 浅合并会把 `relation_state: {enabled: true}` 里的 dry_run/max_chars 整段吃掉，
+# 表现为「只改一个开关，别的默认值静默消失」——故在这里列全。
+_CARE_SUBDICT_KEYS = frozenset({
+    "profile_inject",
+    "role_stream_inject",
+    "relation_state",
+    "reply_contract",
+    "reply_rules_extra",
+    "reaction_classify",
+})
+_CARE_BOOL_SUBKEYS = frozenset({"enabled", "dry_run"})
+_CARE_INT_SUBKEYS = frozenset({"max_chars", "items"})
 
 # ---------- 2026-11-02 任务 B：角色离线生活（注入侧频率闸） ----------
 # 角色「自己过日子」的产物注入多少：每天最多 daily_max 条、每次装配最多 1 条（硬编码）、
@@ -846,6 +874,13 @@ DEFAULT_REFINE_CONFIG = {
         # 页级置信度门槛（低于此值整页丢弃）
         "confidence_threshold": 0.5,
     },
+    # 卡片化写入契约（§30.5，2026-12-02 第 2 步）：v030 提示词配套的解析/校验开关。
+    # 默认关 = 现 v029 解析链字节不变（旧 schema 字段不被拒）；开 = 输出必须按
+    # card_patches / stream / nominations 三数组契约，任一条不合规整块拒绝重试
+    # （解析层见 engine/card_contract.py；落库与 TTL 属第 4 步，本开关不落库）。
+    "card_contract": {
+        "enabled": False,
+    },
     "refine_on_append": False,
     "batch_scan": {
         "enabled": True,
@@ -1088,6 +1123,15 @@ DEFAULT_DREAM_CONFIG = {
 # 分档阈值用**分位**而非绝对分：9.11.4 实测等权 M 的 p10–max 仅 0.268–0.865，
 # 旧绝对阈值 0.80 / 0.50 会把 86% 打成一档（三档严重不均衡）。
 DEFAULT_TTL_CONFIG = {
+    # T-475 / 设计总纲 §10.11：TTL 按 type_axis 分层（值见 engine.ttl_policy：
+    # inherit=随维度/记忆类型；None=不按时间淘汰；正整数=固定天数）。
+    # state 由 route S0 判 discard，不在此表另造规则。
+    "type_axis_days": {
+        "semantic": None,
+        "episodic": "inherit",
+        "procedural": None,
+        "convention": None,
+    },
     "disposition": {
         "enabled": True,          # 五档处置（关 = 回退 1.x 「到期写 status=expired」）
         "renew_max": 2,           # 续期上限（累计 ≤3 个 TTL 周期）
@@ -1102,6 +1146,23 @@ DEFAULT_TTL_CONFIG = {
         # D-78 第五先验（只加分）：M += surprise_bonus × surprise（0–1）。
         # 0 = 关闭该加分项（回退到 D-78 接线前口径）。
         "surprise_bonus": 0.05,
+        # D-50 v2 权重表（2026-12-02 具名）。2026-12-02 生产快照标定尝试结论：
+        # 不可标定（目标方向未拍板；usage 代理下 M AUC 0.657 < 稳定性单料 0.669，
+        # rc>=7 AUC 0.275）。维持 9.11.5 方案 B 暂定值，待 200 条人工标注重做。
+        "weights": {
+            "dimension_prior": 0.30,
+            "stability": 0.20,
+            "in_degree": 0.15,
+            "detail": 0.10,
+            "content_signal": 0.25,
+        },
+    },
+    # D-73 召回加固幂律参数（2026-12-02 生产快照标定：p50=1→1.5、
+    # p90=7→2.5 反解 coefficient=0.5；max=14 时 2.953<3.0，cap 仅作安全上限）。
+    "recall_aging": {
+        "coefficient": 0.5,
+        "base": 2.0,
+        "cap": 3.0,
     },
 }
 
@@ -1245,7 +1306,29 @@ def _merge_ttl_config(user_cfg: dict | None) -> dict:
     base = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_TTL_CONFIG.items()}
     if not isinstance(user_cfg, dict):
         return base
-    for section in ("disposition", "meaning_anchor"):
+    # T-475：type_axis_days 只认 2.1 四类型；值=None/never（不过期）、
+    # inherit/dimension（随维度）、正整数（固定天数），非法值保留默认。
+    axis_usr = user_cfg.get("type_axis_days")
+    if isinstance(axis_usr, dict):
+        axis_base = base.setdefault("type_axis_days", {})
+        for key, value in axis_usr.items():
+            key = str(key).strip().lower()
+            if key not in axis_base:
+                continue
+            if value is None:
+                axis_base[key] = None
+            elif isinstance(value, bool):
+                continue
+            elif isinstance(value, int):
+                if value > 0:
+                    axis_base[key] = value
+            elif isinstance(value, str):
+                v = value.strip().lower()
+                if v in ("inherit", "dimension"):
+                    axis_base[key] = "inherit"
+                elif v in ("none", "never"):
+                    axis_base[key] = None
+    for section in ("disposition", "meaning_anchor", "recall_aging"):
         usr = user_cfg.get(section)
         if not isinstance(usr, dict):
             continue
@@ -1254,6 +1337,28 @@ def _merge_ttl_config(user_cfg: dict | None) -> dict:
                 continue
             if k == "enabled":
                 base[section][k] = bool(v)
+            elif k == "weights" and isinstance(v, dict):
+                # D-50：只认已知权重键，逐项校验非负；总和由代码表决定，不在这里归一
+                w = dict(base[section].get("weights") or {})
+                for wk in list(w):
+                    if wk not in v:
+                        continue
+                    try:
+                        fw = float(v[wk])
+                    except (TypeError, ValueError):
+                        continue
+                    if fw >= 0.0:
+                        w[wk] = fw
+                base[section]["weights"] = w
+            elif k in ("coefficient", "base", "cap"):
+                # D-73：coefficient>0；base>1；cap>=1.0（1.0 = 不放大）
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                minimum = 0.0 if k == "coefficient" else 1.0
+                if fv > minimum or (k == "cap" and fv >= 1.0):
+                    base[section][k] = fv
             elif k in ("renew_max", "sleep_days", "legacy_renew_periods", "refresh_days"):
                 try:
                     iv = int(v)
@@ -1700,11 +1805,47 @@ def _merge_hot_reload_config(user_cfg: dict | None) -> dict:
 
 
 
+def _care_subvalue(subkey: str, value, default):
+    """care 子字典单键合并：bool/int 做类型兜底，非法值回退默认。
+
+    深合并的理由（T-374）：浅合并会把 `relation_state: {enabled: true}` 的
+    `dry_run` / `max_chars` 整段吃掉，表现为「只改一个开关，其它默认值静默消失」。
+    """
+    if subkey in _CARE_BOOL_SUBKEYS:
+        return value if isinstance(value, bool) else default
+    if subkey in _CARE_INT_SUBKEYS:
+        if isinstance(value, bool):
+            return default
+        try:
+            iv = int(value)
+        except (TypeError, ValueError):
+            return default
+        return iv if iv >= 0 else default
+    return value
+
+
 def _merge_care_config(user_cfg: dict | None) -> dict:
-    """合并 care 段默认值与用户配置。"""
-    base = dict(DEFAULT_CARE_CONFIG)
-    if isinstance(user_cfg, dict):
-        base.update({k: v for k, v in user_cfg.items() if v is not None})
+    """合并 care 段默认值与用户配置（T-374：子字典深合并 + 类型兜底）。"""
+    base = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in DEFAULT_CARE_CONFIG.items()
+    }
+    if not isinstance(user_cfg, dict):
+        return base
+    for k, v in user_cfg.items():
+        if v is None:
+            continue
+        if k in _CARE_SUBDICT_KEYS:
+            if not isinstance(v, dict):
+                continue  # 整段类型非法 → 保留默认，不静默清空
+            cur = dict(base.get(k) or {})
+            for sk, sv in v.items():
+                if sv is None:
+                    continue
+                cur[sk] = _care_subvalue(sk, sv, cur.get(sk))
+            base[k] = cur
+        else:
+            base[k] = v
     return base
 
 
@@ -2089,6 +2230,14 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
                 and 0.0 <= float(conf) <= 1.0):
             dst_rp["confidence_threshold"] = float(conf)
         base["research_pass"] = dst_rp
+    # 卡片化写入契约开关（§30.5，2026-12-02）：与 research_pass 同款的嵌套灰度段。
+    # 只在显式 enabled=true 时开启；缺省/非法值一律 false（旧 v029 路径零变化）。
+    cc = user_cfg.get("card_contract")
+    if isinstance(cc, dict):
+        dst_cc = copy.deepcopy(base["card_contract"])
+        if isinstance(cc.get("enabled"), bool):
+            dst_cc["enabled"] = cc["enabled"]
+        base["card_contract"] = dst_cc
     # 本地提炼档（2026-11-29，P1 内容零出本机）：新段不在合并白名单 → sgme.yaml 里
     # 写了也会被静默丢弃（B121 系列同款缺陷）。逐键显式透传 + 类型校验。
     # ⚠️ base 是 `dict(DEFAULT_REFINE_CONFIG)` 浅拷贝——嵌套字典与模块级默认值共享，
@@ -2562,6 +2711,8 @@ SECTION_KEYS: dict[str, set[str]] = {
         "local_model",
         # T-439（2026-12-02）：调研类会话二次提取（默认关，灰度开关）
         "research_pass",
+        # §30.5（2026-12-02）：卡片化写入契约（默认关）
+        "card_contract",
     },
     "search": {"vector", "rrf", "graph", "routing"},
     "backup": {"dir", "schedule", "raw_cold_days", "remote_dir"},

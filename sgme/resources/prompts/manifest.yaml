@@ -183,6 +183,12 @@ versions:
     created_at: '2026-11-29T00:00:00Z'
     note: 本地提炼档配套提示词（2026-11-29 转正，T-452）：以训练同款 teacher v0.4 为底，补三处——① 软遗忘 forget 条款（训练集未见，A/B 实测遗忘判定 2/5→5/5）；② {{dimensions}} 替换原 10 维硬编码（注册表当时 13 维，2026-12-02 D21-20 后为 11 维）；③ {{sunk_refs}} 已入池清单；并去掉生产渲染器不支持的 {{active_role}}。真实链路验证：6 份生产会话副本在测试环境重放，type_axis/scope 非空 100%、零云端调用（见 docs/plans/验收-本地提炼档-20261129.md）；本地档用 refine.local_model.prompt_version 钉死本版。
     status: approved
+  - version: v030
+    file: versions/l1_extraction/v030.txt
+    sha256: 86791beb9bdc7009a70af5db17a1a4c0d03f5f4169cd5eeb01cd16ccd41ea4fe
+    created_at: '2026-12-02T09:54:58Z'
+    note: §30.5 卡片化写入契约（2026-12-02 起草，candidate 不切 active）：输出改为 card_patches / stream / nominations 三数组，禁止旧单元结构（type/type_axis/顶层 scope/dimensions.primary/facts/certainty/route_reason）；card_patches 钉七卡（含 health）与槽位，stream.tags 只取注册表维度；无内容=三空数组。配套解析校验层 engine/card_contract.py（默认关 refine.card_contract.enabled=false）。激活前置：30 件批次按 §30.7 验收 + 开关灰度；本批只登记不切换，active 仍 v029。
+    status: candidate
   l1_research:
   - version: v001
     file: versions/l1_research/v001.txt
@@ -219,11 +225,15 @@ versions:
     note: T-292 提示词侧反斜杠约束（治本 P8）；示例路径用通用假值以符合数据卫生
   - version: v006
     file: versions/l1_conflict/v006.txt
-    sha256: df9d5b9ea707f138f3d7dcfeec04fe312d53caa64c500ed14226105fbe64a47e
+    sha256: 71315d143a3576772d544576279daa4a100316a4df7957def35efbb484aae068
     created_at: '2026-12-02T08:07:00Z'
     note: D21-21/D21-22 六动作：新增 confirm（同一事实再次出现，CONFIRM 先于近重复判定）
       与 pending_evidence（冲突/证据不足保留候审）。状态 candidate——l1_conflict 仍钉
-      v004；激活需按 B257 走 3 次重复对照，本批只登记不切换。
+      v004。2026-12-02 按 B257 完成三次重复对照（41 批 ×3，zhipu 主位代打；agnes 429）：
+      v006 准确率 11.33/41 vs v004 16.67/41（−13.0pp，极差均 1），跨轮稳定率 90.2%；
+      六动作机制定向 2/2 正确，但四动作语料上 store/update/confirm 边界系统性回退，
+      **未通过，不切 active**；详见 docs/plans/T-482-v006-三次对照-20261202.md。
+      sha256 按 PromptStore 的 read_text 归一换行口径修正（原登记值误用了 CRLF 字节哈希）。
     status: candidate
   l2_scene:
   - version: v001

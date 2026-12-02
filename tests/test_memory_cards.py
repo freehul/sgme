@@ -1,6 +1,7 @@
-"""tests/test_memory_cards.py：core 记忆卡（D-79，2026-11-05）。
+"""tests/test_memory_cards.py：core 记忆卡（D-79 / §30.3，2026-11-05 / 2026-12-02）。
 
 三层记忆分工的 core 层：稳定「人」属性、一槽一值、硬上限、每次注入必带。
+§30.3 起卡集为七张：原六卡 + health（慢病/用药/禁忌/体检/关注点）。
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ import pytest
 
 from sgme.data import db as db_mod
 from sgme.data import memory_card_dao as dao
-from sgme.data.db import CARD_MAX_CHARS, SLOT_MAX_CHARS
+from sgme.data.db import CARD_SCHEMA, SLOT_MAX_CHARS
 from sgme.profile import core_cards
 
 
@@ -100,6 +101,82 @@ def test_render_contains_filled_cards_only(conn):
 def test_list_cards_marks_filled(conn):
     dao.upsert_slot(conn, "identity", "称呼", "测试用户", changed_by="user")
     cards = dao.list_cards(conn)
-    assert len(cards) == 6                        # schema 六张卡全列出
+    assert len(cards) == 7                        # schema 七张卡全列出
     filled = [c["card_id"] for c in cards if c["filled"]]
     assert filled == ["identity"]
+
+
+# ---------- §30.3：health（第七卡） ----------
+
+def test_health_card_schema():
+    """health 入 CARD_SCHEMA：标题 + 五槽位与 §30.3 逐字一致。"""
+    spec = CARD_SCHEMA["health"]
+    assert spec["title"] == "健康"
+    assert spec["slots"] == ["慢病", "用药", "禁忌", "体检", "关注点"]
+    assert len(CARD_SCHEMA) == 7
+
+
+def test_health_card_crud(conn):
+    """health 卡 CRUD 走既有 DAO：写值、覆盖留痕、读回。"""
+    dao.upsert_slot(conn, "health", "慢病", "甲减", changed_by="user")
+    dao.upsert_slot(conn, "health", "用药", "每天早晨服优甲乐 50µg", changed_by="user")
+    card = dao.get_card(conn, "health")
+    assert card is not None
+    assert card["slots"]["慢病"] == "甲减"
+    assert card["slots"]["用药"] == "每天早晨服优甲乐 50µg"
+    assert card["version"] == 2
+
+    dao.upsert_slot(conn, "health", "用药", "优甲乐 75µg", changed_by="user", reason="调药")
+    updated = dao.get_card(conn, "health")
+    assert updated is not None
+    assert updated["slots"]["用药"] == "优甲乐 75µg"
+    hist = dao.list_history(conn, "health")
+    assert hist[0]["old_value"] == "每天早晨服优甲乐 50µg"
+
+
+def test_health_slot_limit_rejected(conn):
+    with pytest.raises(dao.CardLimitError):
+        dao.upsert_slot(conn, "health", "用药", "x" * (SLOT_MAX_CHARS + 1), changed_by="user")
+
+
+def test_health_card_limit_rejected(conn):
+    """health 五槽各 100 字 → 500 > 400，整卡拒绝。"""
+    with pytest.raises(dao.CardLimitError):
+        for slot in ["慢病", "用药", "禁忌", "体检", "关注点"]:
+            dao.upsert_slot(conn, "health", slot, "z" * 100, changed_by="user")
+
+
+def test_health_card_render(conn):
+    """health 单卡渲染进「关于你」块，标题与槽位内容可见。"""
+    dao.upsert_slot(conn, "health", "慢病", "甲减", changed_by="user")
+    dao.upsert_slot(conn, "health", "用药", "每天早上优甲乐", changed_by="user")
+    block = core_cards.build_core_block(conn)
+    assert block is not None
+    assert [i["card_id"] for i in block["block"]["items"]] == ["health"]
+    text = core_cards.render_plain(block)
+    assert "健康" in text and "甲减" in text and "每天早上优甲乐" in text
+
+
+def test_all_seven_cards_render_in_schema_order(conn):
+    """七卡齐填：渲染顺序按 CARD_SCHEMA，七张全在（§30.3 七卡注入）。"""
+    values = {
+        "identity": ("称呼", "测试用户"),
+        "family": ("成员", ["儿子 15 岁"]),
+        "routine": ("起床", "07:30"),
+        "preferences": ("喜欢", "紧凑排版"),
+        "principles": ("诚实", "不编造"),
+        "goals": ("短期", "跑通卡片化"),
+        "health": ("慢病", "甲减"),
+    }
+    for card_id, (slot, value) in values.items():
+        dao.upsert_slot(conn, card_id, slot, value, changed_by="user")
+
+    block = core_cards.build_core_block(conn)
+    assert block is not None
+    ids = [i["card_id"] for i in block["block"]["items"]]
+    assert ids == list(CARD_SCHEMA) == [
+        "identity", "family", "routine", "preferences", "principles", "goals", "health",
+    ]
+    text = core_cards.render_plain(block)
+    for _, (_, value) in values.items():
+        assert (value if isinstance(value, str) else value[0]) in text

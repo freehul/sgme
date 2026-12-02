@@ -35,7 +35,7 @@ router = APIRouter()
 
 @router.get("/v1/admin/cards/schema")
 def cards_schema(_: str = Depends(require_agent_key)):
-    """槽位定义（六张卡各自允许哪些槽位、多值槽有哪些、字数上限）。"""
+    """槽位定义（七张卡各自允许哪些槽位、多值槽有哪些、字数上限）。"""
     return run_operation(schema_operation)
 
 

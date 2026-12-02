@@ -265,3 +265,30 @@ def test_single_layer_profiles(conns, cfg):
     assert "用户会 Rust 异步运行时调优" in _block_items(r3.data["blocks"])
 
 
+# ---------- 7. §30.3 七卡注入：health 卡进 core 块 ----------
+
+
+def test_health_card_injected_via_core_block(conns, cfg):
+    """health 卡写库后，注入返回的 core_cards 块必须带出健康信息。"""
+    from sgme.data import memory_card_dao
+
+    mem_conn, _session_conn, _ = conns
+    memory_card_dao.upsert_slot(
+        mem_conn, "health", "慢病", "甲减", changed_by="user",
+    )
+    memory_card_dao.upsert_slot(
+        mem_conn, "health", "用药", "每天早晨服优甲乐 50µg", changed_by="user",
+    )
+
+    res = inject_operation(mem_conn, cfg, profile="i1i2i3")
+
+    assert res.ok is True
+    assert res.data is not None
+    core = _block_by_kind(res.data["blocks"], "core_cards")
+    assert core is not None and core["present"] is True
+    contents = [it["content"] for it in core["items"]]
+    assert any("甲减" in c for c in contents)
+    assert any("优甲乐" in c for c in contents)
+    assert core["items"][0]["card_id"] == "health"
+
+

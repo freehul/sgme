@@ -640,7 +640,7 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "near_dup_list", "description": "近似重复隔离区列表（灰区待人工复核；每条带 matched_content 供左右对照，2026-11-05 补通道）"},
     {"name": "near_dup_discard", "description": "丢弃一条近似重复（不写进记忆池；reason 可选，落 discard_reason 留痕）"},
     {"name": "near_dup_restore", "description": "放行一条近似重复（补录进记忆池 + 向量即时回填；supersede=true 时替代旧记忆、新记忆用人工确认档 priority=80）"},
-    {"name": "card_list", "description": "core 记忆卡列表（D-79）：六张卡的人属性 + 槽位定义 + 字数上限；注入每次必带的就是这些"},
+    {"name": "card_list", "description": "core 记忆卡列表（D-79/§30.3）：七张卡的人属性 + 槽位定义 + 字数上限；注入每次必带的就是这些"},
     {"name": "card_update", "description": "写 core 记忆卡的一个槽位（覆盖式，旧值进历史；value=null 清除）；只装「人」不装「事」，需用户授权"},
     {"name": "card_history", "description": "core 记忆卡修改历史（谁在何时改了什么、为什么）"},
     {"name": "refine_status", "description": "提炼进度：待提炼/已完成/失败计数 + 水位 + 最近失败"},
@@ -1346,10 +1346,10 @@ def build_mcp_server():
     @mcp.tool()
     @tool
     def card_list() -> str:
-        """core 记忆卡列表（D-79）：六张卡的人属性 + 槽位定义 + 字数上限。
+        """core 记忆卡列表（D-79/§30.3）：七张卡的人属性 + 槽位定义 + 字数上限。
 
         这是「每次注入必带」的那批信息——关于用户本人的稳定事实（家庭、作息、
-        偏好、协作准则、目标、身份）。未填的卡也会列出（filled=false）。
+        偏好、协作准则、目标、身份、健康）。未填的卡也会列出（filled=false）。
         """
         from sgme.operations.cards import list_cards, schema
         import json
