@@ -2,6 +2,7 @@
 #
 # 用途：各 agent 配置文件（CLAUDE.md / AGENTS.md / .cursorrules …）里的
 #       <!-- SGME:RULES vN BEGIN --> … <!-- SGME:RULES END --> 区块由本文件生成。
+#       同步命令：python scripts/sgme_rules_sync.py <配置文件...>  （--check 只校验）
 # 纪律：
 #   1. 本文件是唯一真源；配置里只放「版本号 + 一行摘要」，不放全文。
 #   2. level=H 必须填 verify（可代码校验）；填不出 verify 的，一律降为 C。

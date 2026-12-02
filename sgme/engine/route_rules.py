@@ -20,8 +20,9 @@
     decide_route(item):
         content 为空 / item 非法                → PENDING_ROUTE
         ① ideas 标签 或 type=想法/idea          → PENDING_ROUTE idea_requires_user   # 不许 discard
-        ② Q3 raw 产物：命令行 / 报错栈 / 代码原文 → discard raw_artifact
-        ③ type=state（一次性中间态）            → discard state_not_longterm（§3.4 第一类）
+        ② type=state（一次性中间态）            → discard state_not_longterm（§3.4 冻结四类之一）
+        ③ Q3 raw 产物：命令行 / 报错栈 / 代码原文 → PENDING_ROUTE raw_artifact_pending_route
+                                                  （D21-29：超出冻结四类，不得自造 discard）
         ④ 旧标签 projects/tasks / 项目类型      → project project_status（§10.2 矩阵）
         ⑤ Q1 绑情境（scope ∈ user/agent/project 或「我的…」self 归属）：
               type=convention / 约束·习惯       → constraint（Q1a，§2.5 铁律独立层）
@@ -29,11 +30,16 @@
               type=semantic / episodic          → memory
               type 缺失（2.0 存量）：约束措辞 → constraint；时间锚 → memory；其余 → memory
           # 绑情境的事实/属性一律 memory（§2.4 查表：semantic+user/agent/project → Memory）
-        ⑥ Q2 不绑情境 → 形态判定（N-4 优先级：经历 > 方法 > 事实）：
+        ⑥ Q2 不绑情境 → 有 type_axis 时先按 §2.4 联合查表直判：
+              semantic  + none                  → wiki（semantic_none）
+              episodic  + none                  → memory episodic（episodic_none，G-B1 例外）
+              procedural+ none                  → skill（procedural_none）
+              convention+ none                  → PENDING_ROUTE illegal_combination（12 格表无此格）
+          # 类型轴缺失（2.0 存量）才走形态启发式（N-4 优先级：经历 > 方法 > 事实）：
               第一人称 + 时间锚                  → memory episodic（G-B1 无主经历例外）
               步骤连接词 / 可执行动作 / 可验证产出 → skill（§5.4 方法判据）
-              助手主动科普（未回答用户提问）      → discard assistant_lecture（Q3）
-              事实句式（是/属于/指的是…）        → wiki
+              助手主动科普（未回答用户提问）      → PENDING_ROUTE assistant_lecture_pending_route
+              事实句式（是/属于/指的是…）        → wiki（fact_form）
         ⑦ 第四类 discard（无信息量块，§3.4 用户裁定②）：
               四条判据【全不命中】才 discard：①第一人称代词 ②系动词（是/有/在/会/能）
               ③步骤连接词（先/再/然后/最后）④URL 或文件路径；
@@ -87,6 +93,16 @@ PENDING_ROUTE: str = "PENDING_ROUTE"
 ROUTE_VALUES: tuple[str, ...] = (
     "memory", "wiki", "skill", "project", "discard", "constraint",
 )
+
+#: D21-29：discard 的四个冻结来源（V2.2 §3.4）——机器锁，超出即 PENDING_ROUTE。
+#: 值 = `decide_route` 返回的 route_reason；`forget_request` / `near_duplicate` 由
+#: 规则层后续接线（S0 / 近重复拦截），此处先登记来源，禁止在别处新造 discard 原因。
+DISCARD_REASONS: frozenset[str] = frozenset({
+    "state_not_longterm",   # 来源 1：type=state（一次性中间态）
+    "forget_request",       # 来源 2：用户明确要求忘记（S0，T-451 接线中）
+    "near_duplicate",       # 来源 3：近重复且被隔离（相似度 ≥0.92 且主条存在）
+    "no_information",       # 来源 4：无信息量块（四条字符级判据全不命中）
+})
 
 # ---------- 类型轴归一（双轴并存期：2.1 type_axis 优先，2.0 七值兼容） ----------
 _TYPE_ALIASES: dict[str, str] = {
@@ -286,6 +302,17 @@ def _is_information_free(content: str) -> bool:
     return True
 
 
+def _discard(reason: str, confidence: float) -> tuple[str, str, float]:
+    """唯一的 discard 出口（D21-29 机器锁）：来源不在冻结四类 → 自动降为 PENDING_ROUTE。
+
+    新增 discard 来源必须先在 ``DISCARD_REASONS`` 登记并过设计审查；漏登记不会
+    静默丢弃，而是 fail-closed 进人工分类队列（「超出即 PENDING_ROUTE」）。
+    """
+    if reason not in DISCARD_REASONS:
+        return (PENDING_ROUTE, reason, 0.5)
+    return ("discard", reason, confidence)
+
+
 def decide_route(item: dict) -> tuple[str, str, float]:
     """零 LLM 判定一条候选信息的六值路由（B-1 唯一判定流程，见模块 docstring）。
 
@@ -323,13 +350,14 @@ def decide_route(item: dict) -> tuple[str, str, float]:
     if "ideas" in tags or type_axis == "idea":
         return (PENDING_ROUTE, "idea_requires_user", 1.0)
 
-    # ② Q3：命令原文 / 报错栈 / 代码原文 → discard（§3.4 第二类）
-    if _is_raw_artifact(content):
-        return ("discard", "raw_artifact", 0.9)
-
-    # ③ type=state：一次性中间态不落长期（§2.3；§3.4 第一类 discard 来源）
+    # ② type=state：一次性中间态不落长期（§2.3；§3.4 冻结来源 1）
     if type_axis == "state":
-        return ("discard", "state_not_longterm", 0.9)
+        return _discard("state_not_longterm", 0.9)
+
+    # ③ Q3：命令原文 / 报错栈 / 代码原文 —— D21-29 起不属于冻结四类，不许 discard，
+    #    落 PENDING_ROUTE 交人工（route_reason 保留判据来源，供误判率统计）。
+    if _is_raw_artifact(content):
+        return (PENDING_ROUTE, "raw_artifact_pending_route", 0.6)
 
     # ④ 项目状态（§10.2 矩阵：旧标签 projects/tasks / 项目类型）→ project
     if type_axis == "project" or tags & {"projects", "tasks"}:
@@ -357,25 +385,40 @@ def decide_route(item: dict) -> tuple[str, str, float]:
             return ("memory", "episodic_bound_form", 0.8)
         return ("memory", "semantic_bound_form", 0.8)
 
-    # ⑥ Q2：不绑情境 → 看形态（N-4 优先级：经历 > 方法 > 事实）
+    # ⑥ 不绑情境：有 2.1 type 时先按 §2.4 联合查表直判（类型轴优先于形态启发式）。
+    #    D21-28：convention 只允许 user/agent/project，与 none 组合是非法格，不猜。
+    if type_axis == "semantic":
+        return ("wiki", "semantic_none", 0.9)
+    if type_axis == "episodic":
+        # G-B1：无主经历例外，episodic 允许 scope=none 落 memory（记 source_ref）
+        return ("memory", "episodic_none", 0.9)
+    if type_axis == "procedural":
+        # §2.4：procedural+none → Skill（方法归属 → 提名指针），不依赖步骤词命中
+        return ("skill", "procedural_none", 0.9)
+    if type_axis == "convention":
+        return (PENDING_ROUTE, "illegal_combination", 0.5)
+
+    # ⑦ 类型轴缺失（2.0 存量）→ Q2 形态判定（N-4 优先级：经历 > 方法 > 事实）
     if _is_episodic_form(content):
         # G-B1：无主经历例外，episodic 允许 scope=none 落 memory（记 source_ref）
         return ("memory", "episodic_form", 0.8)
     if _is_procedural_form(content):
         return ("skill", "procedural_form", 0.8)
     if _is_assistant_lecture(item, content):
-        return ("discard", "assistant_lecture", 0.85)
+        # D21-29：助手科普不属于冻结四类 → PENDING_ROUTE，不许自造 discard 来源
+        return (PENDING_ROUTE, "assistant_lecture_pending_route", 0.6)
     if _is_fact_form(content):
         return ("wiki", "fact_form", 0.8)
 
-    # ⑦ 第四类 discard（无信息量块）：四条全不命中才 discard，任一命中 → PENDING_ROUTE
+    # ⑧ 第四类 discard（无信息量块）：四条全不命中才 discard，任一命中 → PENDING_ROUTE
     #    （§3.4 用户裁定②：判不了的一律 PENDING_ROUTE，不许 discard）
     if _is_information_free(content):
-        return ("discard", "no_information", 0.85)
+        return _discard("no_information", 0.85)
     return (PENDING_ROUTE, "unclassified", 0.5)
 
 
 __all__ = [
+    "DISCARD_REASONS",
     "PENDING_ROUTE",
     "ROUTE_VALUES",
     "decide_route",

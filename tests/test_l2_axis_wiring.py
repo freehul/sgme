@@ -97,3 +97,19 @@ def test_route_derived_from_axis(monkeypatch, type_, scope, content, want, dims)
     items = _parse(dims, [_unit(type_, scope, content=content)])
     out = l2_extraction._apply_route_derive([dict(i) for i in items])
     assert out[0].get("route") == want
+
+
+def test_active_prompt_declares_convention_enum():
+    """D21-28 契约：激活提示词与解析枚举同步包含五值（含 convention）。"""
+    import yaml
+    from pathlib import Path
+    import sgme
+
+    root = Path(sgme.__file__).resolve().parent / "resources" / "prompts"
+    manifest = yaml.safe_load((root / "manifest.yaml").read_text(encoding="utf-8"))
+    active = manifest["stages"]["l1_extraction"]["active"]
+    assert active.startswith("v"), active
+    prompt = (root / "versions" / "l1_extraction" / f"{active}.txt").read_text(encoding="utf-8")
+    assert "semantic|episodic|procedural|convention|state" in prompt
+    assert "convention=对 agent" in prompt
+    assert l2_extract._AXIS_TYPES == {"semantic", "episodic", "procedural", "convention", "state"}

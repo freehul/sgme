@@ -7,9 +7,10 @@
 2. ideas 标签 / 想法类型 → PENDING_ROUTE（G-B3：不许 discard）
 3. 非法组合（procedural+user）→ PENDING_ROUTE（不猜）
 4. Q2 形态判据：方法=步骤连接词/可执行动作；经历=第一人称+时间锚；事实=事实句式 → wiki
-5. Q3：助手主动科普 → discard（assistant_lecture）；命令/报错栈/代码原文 → discard（raw_artifact）
+5. D21-29：discard 只认冻结四类；助手科普 / raw 产物超出四类 → PENDING_ROUTE
 6. 第四类 discard：四条判据全不命中才 discard；任一命中（URL/路径）→ PENDING_ROUTE
-7. 非法输入不抛（None / 非字典 / 空正文 → PENDING_ROUTE）
+7. D21-28 联合查表：convention 只允许 user/agent/project；convention/procedural+none 不落 Skill
+8. 非法输入不抛（None / 非字典 / 空正文 → PENDING_ROUTE）
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ def test_semantic_none_wiki():
         "type": "semantic", "scope": "none",
         "content": "SQLite 的 WAL 模式指的是一种并发日志机制",
     })
-    assert route == "wiki" and reason == "fact_form"
+    assert route == "wiki" and reason == "semantic_none"
 
 
 def test_episodic_all_scopes_memory():
@@ -57,7 +58,7 @@ def test_procedural_none_skill():
         "type": "procedural", "scope": "none",
         "content": "先备份再迁移，最后重启服务并确认状态正常",
     })
-    assert route == "skill" and reason == "procedural_form"
+    assert route == "skill" and reason == "procedural_none"
 
 
 def test_convention_user_agent_constraint():
@@ -77,6 +78,48 @@ def test_procedural_bound_is_illegal_combo_pending():
         "content": "先备份再迁移",
     })
     assert route == PENDING_ROUTE and reason == "illegal_combination"
+
+
+# ---------- D21-28：类型轴 + scope 联合查表（有 type 时以表为准，不被启发式插队） ----------
+
+def test_convention_bound_never_skill():
+    """约束层独立：convention 绑情境时即便带步骤词也只进 Constraint，不进 Skill。"""
+    route, reason, _ = decide_route({
+        "type": "convention", "scope": "user",
+        "content": "改代码前先给我列文件清单，然后再动手",
+    })
+    assert route == "constraint" and reason == "convention_bound"
+
+
+def test_convention_none_is_illegal_combination():
+    """convention 只允许 user/agent/project；scope=none → 非法组合，不猜（§2.4 12 格表）。"""
+    for content in ("所有回复必须用中文", "改代码前先给我列文件清单"):
+        route, reason, _ = decide_route({"type": "convention", "content": content})
+        assert route == PENDING_ROUTE and reason == "illegal_combination", content
+
+
+def test_procedural_none_skill_by_table():
+    """procedural+none → Skill（查表直判，不依赖步骤词命中）。"""
+    route, reason, _ = decide_route({
+        "type": "procedural", "scope": "none", "content": "git rebase 冲突处理",
+    })
+    assert route == "skill" and reason == "procedural_none"
+
+
+def test_semantic_none_wiki_by_table():
+    """semantic+none → wiki（查表直判，不依赖事实句式命中）。"""
+    route, reason, _ = decide_route({
+        "type": "semantic", "scope": "none", "content": "深色模式对眼睛更友好",
+    })
+    assert route == "wiki" and reason == "semantic_none"
+
+
+def test_episodic_none_memory_by_table():
+    """episodic+none → memory（G-B1 无主经历例外，查表直判）。"""
+    route, reason, _ = decide_route({
+        "type": "episodic", "scope": "none", "content": "那次事故只能整夜回滚",
+    })
+    assert route == "memory" and reason == "episodic_none"
 
 
 # ---------- ideas → PENDING_ROUTE（不许 discard） ----------
@@ -137,15 +180,15 @@ def test_fact_form_wiki():
     assert route == "wiki" and reason == "fact_form"
 
 
-# ---------- Q3：助手科普 / raw 产物 ----------
+# ---------- D21-29：discard 只认冻结四类，超出一律 PENDING_ROUTE ----------
 
-def test_assistant_lecture_discard():
-    """助手主动科普（用户没问）→ discard（assistant_lecture）。"""
+def test_assistant_lecture_goes_pending_not_discard():
+    """助手主动科普超出冻结四类 → PENDING_ROUTE（D21-29，不许自造 discard 来源）。"""
     route, reason, _ = decide_route({
         "speaker": "assistant",
         "content": "Redis 是一种内存键值数据库，通常用作缓存层",
     })
-    assert route == "discard" and reason == "assistant_lecture"
+    assert route == PENDING_ROUTE and reason == "assistant_lecture_pending_route"
 
 
 def test_assistant_first_person_not_lecture():
@@ -156,15 +199,46 @@ def test_assistant_first_person_not_lecture():
     assert route == "memory"  # 第一人称+时间锚 → episodic
 
 
-def test_raw_artifact_discard():
-    """报错栈 / 命令原文 / 代码原文 → discard（raw_artifact）。"""
+def test_raw_artifact_goes_pending_not_discard():
+    """报错栈 / 命令原文 / 代码原文超出冻结四类 → PENDING_ROUTE（D21-29）。"""
     for content in (
         "Traceback (most recent call last):\n  File \"main.py\", line 1",
         "npm install -g pnpm",
         "```python\nprint('hello')\n```",
     ):
         route, reason, _ = decide_route({"content": content})
-        assert route == "discard" and reason == "raw_artifact", content
+        assert route == PENDING_ROUTE and reason == "raw_artifact_pending_route", content
+
+
+def test_discard_reasons_are_within_frozen_four():
+    """机器锁：任何 discard 的 route_reason 必须落在冻结四类内（D21-29）。"""
+    from sgme.engine.route_rules import DISCARD_REASONS
+
+    assert DISCARD_REASONS == frozenset({
+        "state_not_longterm", "forget_request", "near_duplicate", "no_information",
+    })
+    samples = [
+        {"type": "state", "content": "这次临时用了 curl 而不是 python"},
+        {"content": "完成"},
+        {"content": "　　"},  # 全角空白
+        {"content": "npm install -g pnpm"},
+        {"speaker": "assistant", "content": "Redis 是一种内存键值数据库"},
+        {"content": "Traceback (most recent call last):\n  File \"main.py\", line 1"},
+        {"tags": ["ideas"], "content": "做个机器人"},
+        {"type": "convention", "content": "所有回复必须用中文"},
+    ]
+    for item in samples:
+        route, reason, _ = decide_route(item)
+        if route == "discard":
+            assert reason in DISCARD_REASONS, (item, reason)
+
+
+def test_unregistered_discard_reason_fails_closed():
+    """未在 DISCARD_REASONS 登记的来源不得 discard，自动降 PENDING_ROUTE（D21-29 机器锁）。"""
+    from sgme.engine.route_rules import _discard
+
+    route, reason, _ = _discard("made_up_source", 0.9)
+    assert route == PENDING_ROUTE and reason == "made_up_source"
 
 
 # ---------- 第四类 discard（§3.4：四条全不命中才 discard） ----------
