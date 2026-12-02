@@ -550,6 +550,9 @@ export function registerTools(
   ctx.tools.register(createSkillGetTool(client))
   ctx.tools.register(createSkillListTool(client, defaultLimit))
   ctx.tools.register(createSkillColdstartTool(client))
+  // 调用端显式提名通道（D21-34 / D21-39，对齐 MCP skill_nomination_*）
+  ctx.tools.register(createSkillNominationListTool(client))
+  ctx.tools.register(createSkillNominationAdoptTool(client))
   // SGME 1.2.2 对齐（T-166+）：聚合答案 / 健康 / 统计 / 信号清空 / 配置 / 提炼 / 技能写侧
   ctx.tools.register(createAnswerTool(client))
   ctx.tools.register(createHealthTool(client))
@@ -827,6 +830,105 @@ export function createSkillColdstartTool(client: SgmeClient) {
           ? `\n\n（常驻热集：${resp.hotset.map((s) => s.name).join(', ')}）`
           : ''
       return parts.join('\n\n') + hotNote
+    },
+  })
+}
+
+/**
+ * 创建 skill_nomination_list 工具（调用端显式提名队列，D21-34 / D21-39）。
+ *
+ * route=skill 只出提名建议（skill_nominations 指针，不落记忆池）；agent 在此
+ * 看到待采纳的方法后，用 skill_nomination_adopt 凭 nomination_id 提交 SKILL.md 全文。
+ */
+export function createSkillNominationListTool(client: SgmeClient) {
+  return defineTool({
+    name: 'skill_nomination_list',
+    description: [
+      '查看 SGME 技能提名队列（route=skill 的 pending 指针，D21-34/D21-39），含等待天数与状态计数。',
+      '查询时服务端按保留期（默认 30 天）惰性过期；看到可复用的排障步骤/操作流程后，',
+      '凭 nomination_id 调 skill_nomination_adopt 提交 SKILL.md 全文——提名只是建议，采纳才建候选。',
+    ].join(' '),
+    parameters: {
+      limit: {
+        type: 'number',
+        description: '返回条数（默认 50，最大 500）',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value as string }],
+    },
+    async execute(args, _exec) {
+      const a = args as unknown as { limit?: number }
+      const resp = await client.skillNominationList(a.limit ?? 50)
+      if (!resp) {
+        return '[skill_nomination_list 失败：SGME Gateway 不可达或技能模块未启用，稍后重试]'
+      }
+      const statusText = Object.entries(resp.by_status ?? {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join('，')
+      const items = Array.isArray(resp.items) ? resp.items : []
+      if (items.length === 0) {
+        return `[skill_nomination_list 无待采纳提名（pending=0${statusText ? `；${statusText}` : ''}；` +
+          `本次惰性过期 ${resp.expired_this_call} 条，保留 ${resp.retention_days} 天）]`
+      }
+      const lines = items.map((n, i) => {
+        const age = typeof n.age_days === 'number' ? `，已等待 ${n.age_days} 天` : ''
+        const excerpt = String(n.content_excerpt ?? '').replace(/\s+/g, ' ').slice(0, 160)
+        return `## ${i + 1}. ${n.nomination_id}（${n.status}${age}）\n来源：${n.source_ref}\n${excerpt}`
+      })
+      return `[skill_nomination_list 共 ${resp.count ?? items.length} 条 pending` +
+        `${statusText ? `（${statusText}）` : ''}；本次惰性过期 ${resp.expired_this_call} 条]\n\n` +
+        lines.join('\n\n') +
+        '\n\n（选定后调 skill_nomination_adopt 凭 nomination_id 提交 SKILL.md 全文）'
+    },
+  })
+}
+
+/**
+ * 创建 skill_nomination_adopt 工具（采纳提名，D21-34 / D21-39）。
+ *
+ * 成功 = 指针 adopted + 技能候选 pending（人审 promote 后才进检索主面）；
+ * content 必填、≤8K、过技能 gates、frontmatter 禁声明 scripts、且与指针摘录
+ * 至少一个完整句子重合（≥10 字）；幂等键 = nomination_id。
+ */
+export function createSkillNominationAdoptTool(client: SgmeClient) {
+  return defineTool({
+    name: 'skill_nomination_adopt',
+    description: [
+      '采纳一条技能提名（D21-34/D21-39）：凭 nomination_id 提交 SKILL.md 全文。',
+      'content 必填、≤8K、过技能 gates（frontmatter/大小/kebab-case）、frontmatter 禁声明 scripts，',
+      '且与提名摘录至少一个完整句子重合（≥10 字）；成功只建候选 pending，人审 promote 后才进检索主面。',
+      '幂等键 = nomination_id；重复采纳返回既有候选（already_adopted）。',
+    ].join(' '),
+    parameters: {
+      nomination_id: {
+        type: 'string',
+        required: true,
+        description: '提名指针 id（skill_nomination_list 返回）',
+      },
+      content: {
+        type: 'string',
+        required: true,
+        description: 'SKILL.md 全文（含 frontmatter；必须基于摘录原文，不可凭空编造）',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value as string }],
+    },
+    async execute(args, _exec) {
+      const a = args as unknown as { nomination_id: string; content: string }
+      const resp = await client.skillNominationAdopt(a.nomination_id, a.content)
+      if (!resp) {
+        return `[skill_nomination_adopt 失败：Gateway 不可达，或 nomination_id 不存在/非 pending，` +
+          `或 content 未过门禁（frontmatter/≤8K/kebab-case/禁 scripts/与摘录 ≥10 字句子重合）]`
+      }
+      const idem = resp.already_adopted ? '（幂等重放）' : ''
+      const skill = resp.skill_name ? ` skill=${resp.skill_name}` : ''
+      const candidate = typeof resp.candidate_id === 'number' ? ` candidate_id=${resp.candidate_id}` : ''
+      return `[skill_nomination_adopt 已采纳${idem}：nomination_id=${resp.nomination_id}${skill}${candidate} ` +
+        `status=${resp.candidate_status ?? 'pending'}（候选待人审 promote，未进检索主面）]`
     },
   })
 }

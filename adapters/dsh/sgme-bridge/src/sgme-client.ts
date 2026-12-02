@@ -162,6 +162,41 @@ export interface SkillsColdstartResponse {
   manual: { page_id: string; title: string; content: string } | null
 }
 
+/** 提名指针条目（GET /v1/skills/nominations item；D21-34 / D21-39）。 */
+export interface SkillNominationItem {
+  nomination_id: string
+  source_ref: string
+  chunk_id?: string | null
+  content_hash?: string | null
+  status: string
+  created_at: string
+  adopted_at?: string | null
+  content_excerpt?: string | null
+  age_days?: number | null
+}
+
+/** 提名队列响应（GET /v1/skills/nominations，Agent Key）。 */
+export interface SkillNominationListResponse {
+  items: SkillNominationItem[]
+  count: number
+  by_status: Record<string, number>
+  expired_this_call: number
+  retention_days: number
+}
+
+/** 提名采纳响应（POST /v1/skills/nominations/adopt，Agent Key）。 */
+export interface SkillNominationAdoptResponse {
+  ok: boolean
+  nomination_id: string
+  skill_name?: string | null
+  adopted_at?: string | null
+  already_adopted?: boolean
+  candidate_id?: number
+  candidate_created?: boolean
+  candidate_status?: string
+  candidate_duplicate_of?: string
+}
+
 /**
  * 技能小节名归一化（供 skillGet 的 section 参数使用）。
  *
@@ -1173,6 +1208,39 @@ export class SgmeClient {
     const [data, err] = await this.get<SkillsColdstartResponse>('/v1/skills/coldstart', 'agent')
     if (err) {
       console.warn(`[sgme-bridge] skillColdstart failed: ${err}`)
+      return null
+    }
+    return data
+  }
+
+  // ---------- 调用端显式提名通道（D21-34 / D21-39，Agent Key） ----------
+
+  /** 提名队列（GET /v1/skills/nominations；pending 指针 + 惰性过期）。失败返回 null。 */
+  async skillNominationList(limit = 50): Promise<SkillNominationListResponse | null> {
+    const params = new URLSearchParams({ limit: String(limit) })
+    const [data, err] = await this.get<SkillNominationListResponse>(
+      `/v1/skills/nominations?${params.toString()}`,
+      'agent',
+    )
+    if (err) {
+      console.warn(`[sgme-bridge] skillNominationList failed: ${err}`)
+      return null
+    }
+    return data
+  }
+
+  /** 采纳提名（POST /v1/skills/nominations/adopt）：指针 adopted + 候选 pending。失败返回 null。 */
+  async skillNominationAdopt(
+    nominationId: string,
+    content: string,
+  ): Promise<SkillNominationAdoptResponse | null> {
+    const [data, err] = await this.post<SkillNominationAdoptResponse>(
+      '/v1/skills/nominations/adopt',
+      { nomination_id: nominationId, content },
+      'agent',
+    )
+    if (err) {
+      console.warn(`[sgme-bridge] skillNominationAdopt failed: ${err}`)
       return null
     }
     return data

@@ -171,15 +171,10 @@ passthrough:
     channel: mcp_raw
     tools: [skill_nomination_list, skill_nomination_adopt]
     reason: "同上（通用 mcp_raw 直调通道）"
-  # hermes 已在本批实现两工具（sgme_skill_nomination_list /
-  # sgme_skill_nomination_adopt，HTTP 桥接同端点）。dsh 为静态工具清单适配器、
-  # 没有 mcp_raw 逃生口，且本批与 D21-31 适配器改造并行（同一批文件），
-  # MCP 壳留待下一批；调用端可直接走 HTTP 同机制端点（Agent Key）：
-  # GET /v1/skills/nominations + POST /v1/skills/nominations/adopt。
-  dsh:
-    channel: HTTP /v1/skills/nominations（Agent Key）
-    tools: [skill_nomination_list, skill_nomination_adopt]
-    reason: "静态工具清单未封装本批 MCP 壳；调用端直走同机制 HTTP 端点（GET 列表 / POST adopt，Agent Key），语义与 MCP 工具一致"
+  # hermes 已实现两工具（sgme_skill_nomination_list /
+  # sgme_skill_nomination_adopt，HTTP 桥接同端点）；dsh 已在 T-479/D21-34 残余项
+  # 补静态工具壳（skill_nomination_list / skill_nomination_adopt，src/tools.ts），
+  # 与 MCP 面平级，不再走 passthrough。
 
 # ---------- 基线之外的自有工具（登记，不算漂移）----------
 extra:
