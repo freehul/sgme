@@ -221,7 +221,8 @@ def test_subject_others_kept():
 def test_certainty_missing_defaults_confirmed_for_fact_derivation():
     out = _validate_item(_item(derivation="fact"), DIMS)
     assert out is not None
-    assert out["certainty"] in {"confirmed", "tentative", "discussing"}
+    # T-471：2.1 写侧三值（v029 起 stated→reported / inferred 保留）
+    assert out["certainty"] in {"confirmed", "reported", "inferred"}
 
 
 # ---------- 6. 逐条语言判定 ----------

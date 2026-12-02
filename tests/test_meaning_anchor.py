@@ -65,6 +65,40 @@ def test_content_signal_orders_long_term_over_one_off():
     assert 0.0 <= one_off <= 1.0 and 0.0 <= long_term <= 1.0
 
 
+def test_weights_override_changes_m_and_defaults_unchanged():
+    """D-50 权重表可覆盖；缺省仍为 0.30/0.20/0.15/0.10/0.25。"""
+    common = dict(
+        content="用户是独立开发者，长期用 Python。",
+        occurred_at=_iso(100),
+        updated_at=_iso(0),
+        in_degree=2,
+        max_in_degree=10,
+    )
+    base = ma.compute_m(dimension_prior=ma.DIMENSION_PRIOR["identity"], **common)
+    zero_prior = ma.compute_m(
+        dimension_prior=ma.DIMENSION_PRIOR["identity"],
+        weights={"dimension_prior": 0.0, "stability": 0.2, "in_degree": 0.15,
+                 "detail": 0.10, "content_signal": 0.25},
+        **common,
+    )
+    assert zero_prior < base
+    assert ma.DEFAULT_WEIGHTS == {
+        "dimension_prior": 0.30, "stability": 0.20, "in_degree": 0.15,
+        "detail": 0.10, "content_signal": 0.25,
+    }
+    assert "2026-12-02" in ma.WEIGHTS_PROVENANCE
+
+
+def test_meaning_anchor_weights_config_override():
+    """ttl.meaning_anchor.weights 覆盖；非法值逐项回落默认。"""
+    cfg = {"ttl": {"meaning_anchor": {"weights": {"dimension_prior": 0.1}}}}
+    w = ma._meaning_anchor_weights(cfg)
+    assert w["dimension_prior"] == 0.1
+    assert w["stability"] == 0.20
+    bad = {"ttl": {"meaning_anchor": {"weights": {"dimension_prior": -1}}}}
+    assert ma._meaning_anchor_weights(bad)["dimension_prior"] == 0.30
+
+
 # ---------- 主料方向（9.11.5 回归锁） ----------
 
 

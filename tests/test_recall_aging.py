@@ -60,6 +60,44 @@ def test_multiplier_custom_cap():
     assert compute_ttl_multiplier(1000, cap=1.0) == pytest.approx(1.0)
 
 
+def test_multiplier_custom_coefficient_and_base():
+    """D-73 标定参数可覆盖：coefficient/base 生效且仍受 cap 约束。"""
+    # base=10、coefficient=1：n=99 → 1 + log10(100)*1 = 3.0（cap）
+    assert compute_ttl_multiplier(99, cap=3.0, coefficient=1.0, base=10.0) == pytest.approx(3.0)
+    # 同参数 n=9 → 1 + log10(10) = 2.0
+    assert compute_ttl_multiplier(9, cap=3.0, coefficient=1.0, base=10.0) == pytest.approx(2.0)
+    # 非法参数回落默认：base=1 不可用 → 退回 base=2、c=0.5
+    assert compute_ttl_multiplier(7, base=1.0) == pytest.approx(2.5)
+
+
+def test_resolve_params_defaults_and_override():
+    """ttl.recall_aging 缺省 0.5/2/3.0；合法覆盖生效，非法值回落。"""
+    from sgme.engine.recall_aging import resolve_params
+
+    assert resolve_params(None) == {"coefficient": 0.5, "base": 2.0, "cap": 3.0}
+    cfg = {"ttl": {"recall_aging": {"coefficient": 0.4, "base": 2.0, "cap": 2.5}}}
+    assert resolve_params(cfg) == {"coefficient": 0.4, "base": 2.0, "cap": 2.5}
+    bad = {"ttl": {"recall_aging": {"coefficient": -1, "base": 1, "cap": 0}}}
+    assert resolve_params(bad) == {"coefficient": 0.5, "base": 2.0, "cap": 3.0}
+
+
+def test_merge_ttl_config_accepts_calibrated_keys():
+    """配置合并层认 ttl.recall_aging 与 meaning_anchor.weights（D-73/D-50）。"""
+    from sgme.config import _merge_ttl_config
+
+    merged = _merge_ttl_config({
+        "recall_aging": {"coefficient": 0.4, "base": 2.0, "cap": 2.5},
+        "meaning_anchor": {"weights": {"stability": 0.1, "bogus": 9}},
+    })
+    assert merged["recall_aging"] == {"coefficient": 0.4, "base": 2.0, "cap": 2.5}
+    assert merged["meaning_anchor"]["weights"]["stability"] == 0.1
+    assert "bogus" not in merged["meaning_anchor"]["weights"]
+    # 默认权重表不被用户配置原地污染
+    from sgme.config import DEFAULT_TTL_CONFIG
+
+    assert DEFAULT_TTL_CONFIG["meaning_anchor"]["weights"]["stability"] == 0.20
+
+
 def test_multiplier_returns_float():
     """契约：返回 float。"""
     assert isinstance(compute_ttl_multiplier(7), float)

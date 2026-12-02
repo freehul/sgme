@@ -29,7 +29,7 @@ from sgme.server.app import create_app
 
 AGENT_HEADERS = {"X-API-Key": "test-agent-key"}
 
-SLOTS = {"情绪反应": "难过时话变少", "语言风格": "短句为主"}
+SLOTS = {"情绪反应": "难过时话变少；示例：「我在，慢慢说。」禁忌：不追问。", "语言风格": "短句为主；示例：「先说结论。」"}
 
 
 @pytest.fixture()

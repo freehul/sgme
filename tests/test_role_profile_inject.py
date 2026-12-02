@@ -13,12 +13,12 @@ from sgme.data import db
 from sgme.operations import care as care_ops
 
 SLOTS = {
-    "语言风格": "短句为主，先给结论",
-    "情绪反应": "难过时话变少",
-    "价值观取舍": "诚实优先于安慰",
-    "社交姿态": "熟人话多，生人先观察",
-    "冲突处理": "先听完再表态",
-    "亲密表达": "用行动表达，不说软话",
+    "语言风格": "短句为主，先给结论；示例：「先说结论。」禁忌：不堆敬语。",
+    "情绪反应": "难过时话变少；示例：「我在。」",
+    "价值观取舍": "诚实优先于安慰；示例：「这话不好听，但我认。」",
+    "社交姿态": "熟人话多，生人先观察；示例：「你定。」",
+    "冲突处理": "先听完再表态；示例：「我听完了。」",
+    "亲密表达": "用行动表达，不说软话；示例：「汤在锅里。」",
 }
 
 
@@ -86,7 +86,7 @@ def test_profile_inject_disabled(roles_dir, tmp_path):
 
 
 def test_max_chars_truncates(roles_dir, tmp_path):
-    big = {**SLOTS, "语言风格": "短句" * 200}
+    big = {**SLOTS, "语言风格": "短句" * 200 + "；示例：「短句。」禁忌：不堆敬语。"}
     _create(slots=big)
     cfg = sgme_config.load_config()
     cfg["care"] = {**cfg.get("care", {}), "profile_inject": {"enabled": True, "max_chars": 40}}
@@ -97,7 +97,7 @@ def test_max_chars_truncates(roles_dir, tmp_path):
 
 
 def test_render_replaces_macros_in_slots(roles_dir, tmp_path):
-    _create(slots={**SLOTS, "亲密表达": "对{{user}}用行动表达"})
+    _create(slots={**SLOTS, "亲密表达": "对{{user}}用行动表达；示例：「汤在锅里。」"})
     mem = db.connect_memory(tmp_path / "data")
     try:
         cfg = sgme_config.load_config()
