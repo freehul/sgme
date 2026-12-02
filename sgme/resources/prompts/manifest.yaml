@@ -191,9 +191,9 @@ versions:
     status: candidate
   - version: v031
     file: versions/l1_extraction/v031.txt
-    sha256: 6763298e3fc5405c7f30c28def7f48f9e465bd58aa839d8a1aeef14594b1fc41
+    sha256: 96e71cc7af88ce133bfc1cadbc1430d1ef95d8b73e2abb7487558c01de9abb14
     created_at: '2026-12-02T14:29:03Z'
-    note: 2.1 与人相关优先 + 三硬伤修正（2026-12-02 起草，candidate 不切 active）：基座 v029（原件不动），① 开场与判定 1 补「优先提炼用户本人/偏好/关系/目标/情绪；纯技术事实与可复用做法分流 wiki/skills，不算记忆池主体」；② 任务指令 ≠ 已完成事实（无明确结果不得写 done，拿不准 type=state + route_reason=pending_task）；③ 软遗忘收紧（只有明确「别再提/忘掉/不要记」才触发，forget 字样/配置描述不算）；④ 同一单元禁止拼接两个以上不同时间/主题的事实，多事实拆多单元；⑤ 输出结构后补「route 由系统按 type/scope 派生，模型不填」。冒烟（sgme-q3s8，15 样本 ×2 版）：幻觉遗忘已修正；裸「完成 X」仍写 done（模型词法先验，需解析层兜底）；单句多事实部分拆分、多轮汇报全拆；v029 对 8 / 部分 1 / 错 6，v031 对 11 / 部分 3 / 错 1。产物见 tmp/eval_v031/compare.md。active 仍 v029。
+    note: 2.1 与人相关优先 + 三硬伤修正（2026-12-02 起草，candidate 不切 active）：基座 v029（原件不动），① 优先提炼用户本人/偏好/关系/目标/情绪，技术内容分流 wiki/skills；② 任务指令不等于已完成事实（无明确结果 type 取 state，即使内容是操作步骤也不判 procedural）；③ 软遗忘收紧；④ 多事实拆多单元。冒烟 v029 8/15 vs v031 11/15。T-484 压缩 7923→5456 字符，NAS 同款复跑 raw 11/15、解析后 13/15。active 仍 v029。
     status: candidate
   l1_research:
   - version: v001
