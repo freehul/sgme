@@ -2376,11 +2376,18 @@ def build_mcp_server():
         parsed = parse_skill_md(content)
         meta = dict(parsed["meta"])
         try:
-            result = skills_store.write_skill(name, meta, parsed["body"], source_dirs)
+            result = skills_store.write_skill(name, meta, parsed["body"], source_dirs,
+                                              cfg=cfg)
         except skills_store.StoreError as e:
             return json.dumps({"error": f"技能写入失败: {e.message}", "code": "ERR_INTERNAL"},
                               ensure_ascii=False)
         if not result.get("ok"):
+            if result.get("code") == "skill_frozen":
+                # T-478：写侧冻结闸（与 promote 的 ERR_SKILL_FROZEN 同码同文案口径）
+                return json.dumps(
+                    {"error": skills_store.FROZEN_MESSAGE, "code": "ERR_SKILL_FROZEN"},
+                    ensure_ascii=False,
+                )
             return json.dumps(
                 {"error": result.get("code"), "violations": result.get("violations", [])},
                 ensure_ascii=False,
@@ -2407,11 +2414,17 @@ def build_mcp_server():
         if not source_dirs:
             return json.dumps({"error": "skills.source_dirs 未配置，无法删除技能"}, ensure_ascii=False)
         try:
-            result = skills_store.remove_skill(name, hard=hard, force=force, source_dirs=source_dirs)
+            result = skills_store.remove_skill(name, hard=hard, force=force,
+                                               source_dirs=source_dirs, cfg=cfg)
         except skills_store.StoreError as e:
             return json.dumps({"error": f"技能删除失败: {e.message}", "code": "ERR_INTERNAL"},
                               ensure_ascii=False)
         if not result.get("ok"):
+            if result.get("code") == "skill_frozen":
+                return json.dumps(
+                    {"error": skills_store.FROZEN_MESSAGE, "code": "ERR_SKILL_FROZEN"},
+                    ensure_ascii=False,
+                )
             return json.dumps(
                 {
                     "error": result.get("code"),
@@ -2445,11 +2458,17 @@ def build_mcp_server():
         if not source_dirs:
             return json.dumps({"error": "skills.source_dirs 未配置，无法改名"}, ensure_ascii=False)
         try:
-            result = skills_store.rename_skill(name, new_name, source_dirs, registry_path=registry_path)
+            result = skills_store.rename_skill(name, new_name, source_dirs,
+                                               registry_path=registry_path, cfg=cfg)
         except skills_store.StoreError as e:
             return json.dumps({"error": f"技能改名失败: {e.message}", "code": "ERR_INTERNAL"},
                               ensure_ascii=False)
         if not result.get("ok"):
+            if result.get("code") == "skill_frozen":
+                return json.dumps(
+                    {"error": skills_store.FROZEN_MESSAGE, "code": "ERR_SKILL_FROZEN"},
+                    ensure_ascii=False,
+                )
             return json.dumps(
                 {"error": result.get("code"), "violations": result.get("violations", [])},
                 ensure_ascii=False,
@@ -2570,13 +2589,18 @@ def build_mcp_server():
             )
         try:
             result = skills_store.write_skill_file(
-                name, relpath, content, source_dirs, **_asset_quota(section)
+                name, relpath, content, source_dirs, cfg=cfg, **_asset_quota(section)
             )
         except skills_store.StoreError as e:
             return json.dumps(
                 {"error": f"附件写入失败: {e.message}", "code": "ERR_INTERNAL"}, ensure_ascii=False
             )
         if not result.get("ok"):
+            if result.get("code") == "skill_frozen":
+                return json.dumps(
+                    {"error": skills_store.FROZEN_MESSAGE, "code": "ERR_SKILL_FROZEN"},
+                    ensure_ascii=False,
+                )
             not_found = result.get("code") == "not_found"
             return json.dumps(
                 {

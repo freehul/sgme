@@ -340,18 +340,35 @@ def delete_skill(conn: sqlite3.Connection, name: str) -> None:
     conn.execute("DELETE FROM skill_uses WHERE src=? OR dst=?", (name, name))
 
 
-def set_status(conn: sqlite3.Connection, name: str, status: str) -> bool:
-    """改技能生命周期状态（active / deprecated / tombstone）。
+def set_status(
+    conn: sqlite3.Connection,
+    name: str,
+    status: str,
+    *,
+    enforce_transition: bool = True,
+) -> bool:
+    """改技能生命周期状态（五态状态机 + 2.0 存量 active/tombstone）。
 
     软删/恢复的入口用它，让删除动作**立即**在检索层生效，而不必等下一次
     sync_index 才把 frontmatter 的 deprecated 标记带进库。
     返回是否命中一行；老库没有 status 列时直接返回 False（不抛错）。
+
+    T-477：``status`` 走 ``data.skill_status`` 白名单 + 迁移表校验——
+    ``candidate → approved`` 这类跳级、``approved → candidate`` 这类回退
+    一律 ``ValueError``（同值幂等放行）。``enforce_transition=False`` 仅供
+    迁移/回填脚本在已知历史态时绕过（默认必须校验）。
     """
-    if status not in ("active", "deprecated", "tombstone"):
-        raise ValueError(f"非法状态: {status}")
+    from sgme.data import skill_status
+
+    target = skill_status.validate_status(status)
     if not _has_status_column(conn):
         return False
-    cur = conn.execute("UPDATE skills SET status=? WHERE name=?", (status, name))
+    row = conn.execute("SELECT status FROM skills WHERE name=?", (name,)).fetchone()
+    if row is None:
+        return False
+    if enforce_transition:
+        skill_status.validate_transition(row[0] or skill_status.STATUS_ACTIVE, target)
+    cur = conn.execute("UPDATE skills SET status=? WHERE name=?", (target, name))
     return cur.rowcount > 0
 
 
@@ -494,8 +511,14 @@ def _list_conds(
     category: str | None,
     include_tombstone: bool,
     include_deprecated: bool,
+    include_drafts: bool = False,
 ) -> tuple[list[str], list[Any]]:
-    """L0 列表的过滤条件（list_skills 的两条分支共用，保证口径一致）。"""
+    """L0 列表的过滤条件（list_skills 的两条分支共用，保证口径一致）。
+
+    T-477：``include_drafts=False``（默认）时排除草稿（candidate）与失败反例件
+    （rejected）——D-89「检索默认不返回草稿」对列表同样成立；管理面显式传
+    ``include_drafts=True`` 才可见。
+    """
     conds: list[str] = []
     params: list[Any] = []
     if category:
@@ -505,6 +528,8 @@ def _list_conds(
         conds.append("COALESCE(status,'active') != 'tombstone'")
     if not include_deprecated and _has_status_column(conn):
         conds.append("COALESCE(status,'active') != 'deprecated'")
+    if not include_drafts and _has_status_column(conn):
+        conds.append("COALESCE(status,'active') NOT IN ('candidate','rejected')")
     return conds, params
 
 
@@ -540,6 +565,7 @@ def list_skills(
     include_tombstone: bool = False,
     include_deprecated: bool = True,
     hot_first: list[str] | None = None,
+    include_drafts: bool = False,
 ) -> list[dict[str, Any]]:
     """L0 索引列表（轻量投影，不含 content；按名排序，支持 category 过滤）。
 
@@ -548,6 +574,7 @@ def list_skills(
     ``include_deprecated=False`` 时连 deprecated 一起排除——面向 Agent 的列表
     走这个口径（停用件不该出现在可选项里）；管理面/追溯保持默认 True。
     老库没有 status 列时按 active 处理（COALESCE 兜底）。
+    T-477：``include_drafts=False``（默认）排除 candidate / rejected（D-89）。
 
     B0（2.1）热名单优先（``hot_first``）：
     - 非空且 ``offset == 0`` → 先按**给定顺序**输出这批名字（跳过不在库/墓碑/
@@ -555,7 +582,9 @@ def list_skills(
     - 空/None → 行为与旧实现**逐条一致**（零回归）；``offset > 0`` → 忽略热名单，
       纯字典序分页（分页不重复不遗漏）。
     """
-    conds, params = _list_conds(conn, category, include_tombstone, include_deprecated)
+    conds, params = _list_conds(
+        conn, category, include_tombstone, include_deprecated, include_drafts
+    )
     hot = [str(n).strip() for n in (hot_first or []) if str(n).strip()]
 
     if hot and offset == 0:
@@ -591,9 +620,12 @@ def list_skills(
 
 def count_skills(
     conn: sqlite3.Connection, category: str | None = None, include_tombstone: bool = False,
-    include_deprecated: bool = True,
+    include_deprecated: bool = True, include_drafts: bool = False,
 ) -> int:
-    """技能总数（可选按 category 过滤；与 list_skills 口径一致，默认排除墓碑）。"""
+    """技能总数（可选按 category 过滤；与 list_skills 口径一致，默认排除墓碑）。
+
+    T-477：``include_drafts=False``（默认）排除 candidate / rejected。
+    """
     sql = "SELECT COUNT(*) AS n FROM skills"
     conds: list[str] = []
     params: list[Any] = []
@@ -604,6 +636,8 @@ def count_skills(
         conds.append("COALESCE(status,'active') != 'tombstone'")
     if not include_deprecated and _has_status_column(conn):
         conds.append("COALESCE(status,'active') != 'deprecated'")
+    if not include_drafts and _has_status_column(conn):
+        conds.append("COALESCE(status,'active') NOT IN ('candidate','rejected')")
     if conds:
         sql += " WHERE " + " AND ".join(conds)
     return int(conn.execute(sql, params).fetchone()["n"])
@@ -653,6 +687,9 @@ def fts_search(
 
     ``include_deprecated=False``（默认）时排除 ``status='deprecated'`` 的技能：
     软删只是「停用」，停用件不该继续抢占召回位；``skill_get`` 仍可按名取全文。
+    T-477：默认只返回在役态（active / verified / approved）——草稿 candidate
+    与失败反例件 rejected 不进召回（D-89）；``include_deprecated=True`` 时
+    仅放宽退役/墓碑，草稿与 rejected 仍被排除（管理面请走 list_skills）。
     """
     terms = fts_query_terms(query)
     if not terms:
@@ -670,8 +707,15 @@ def fts_search(
     if category:
         sql += " AND s.category=?"
         params.append(category)
-    if not include_deprecated and _has_status_column(conn):
-        sql += " AND COALESCE(s.status,'active')='active'"
+    if _has_status_column(conn):
+        # T-477：草稿/失败件恒不进召回；include_deprecated 只放宽退役/墓碑
+        if include_deprecated:
+            sql += " AND COALESCE(s.status,'active') NOT IN ('candidate','rejected')"
+        else:
+            sql += (
+                " AND COALESCE(s.status,'active') IN"
+                " ('active','verified','approved')"
+            )
     sql += " ORDER BY score ASC LIMIT ?"  # bm25() 返回负值，越小越相关
     params.append(limit)
     return [_row_to_skill(r) for r in conn.execute(sql, params).fetchall()]

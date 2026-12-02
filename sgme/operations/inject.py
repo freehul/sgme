@@ -164,6 +164,7 @@ def _query_i2_dimension(
     days: int,
     limit: int,
     agent_id: str | None = None,
+    owner_role_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """I2 单维度窗口查询（纯 SQL 零 LLM）：updated_at（TTL 起算列对齐）≥ now-days。
 
@@ -174,6 +175,8 @@ def _query_i2_dimension(
       （含 2.0 别名排除）由 enum_alias 单点维护，不复制进 SQL
     - **agent scope（T-460）下推 SQL（LIMIT 前）**——复用 data/search 的单点
       谓词；默认 None 不过滤（scope 关闭时行为不变）
+    - **owner_role_id（T-474）下推 SQL**——``scope='agent'`` 只留该角色条目；
+      None（未设角色）→ 排除全部 agent 条目（§10.10：无角色不注入角色地盘）
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
@@ -183,6 +186,14 @@ def _query_i2_dimension(
     if agent_id is not None:
         scope_sql = " AND " + search_data.agent_scope_sql("m.agent_tag")
         params.append(agent_id)
+    # T-474：角色归属过滤（LIMIT 前）——有角色只留本人，无角色排除全部 agent 条目
+    cols = {r[1] for r in mem_conn.execute("PRAGMA table_info(memories)")}
+    if {"scope", "owner_role_id"} <= cols:
+        if owner_role_id is not None:
+            scope_sql += " AND (COALESCE(m.scope,'') != 'agent' OR m.owner_role_id = ?)"
+            params.append(owner_role_id)
+        else:
+            scope_sql += " AND COALESCE(m.scope,'') != 'agent'"
     params.append(limit)
     try:
         rows = mem_conn.execute(
@@ -406,11 +417,11 @@ def _inject_layered(
                     )
 
         # N-7：role 缺失（无 active 角色）→ I1 不含角色基线行 + stats.role_missing
-        role_missing = False
-        if want_i1:
-            if role_id is None:
-                role_id = _resolve_active_role_id()
-            role_missing = role_id is None
+        # T-474：role_id 同时是读侧 scope=agent 的归属过滤主体（I2/I3 共用），
+        # 故无论 profile 是否含 I1 都解析一次（读运行数据，零网络）。
+        if role_id is None:
+            role_id = _resolve_active_role_id()
+        role_missing = role_id is None
 
         # ---------- I1 常驻（零 LLM + LRU 缓存；先扣预算、不可截尾） ----------
         i1: dict[str, Any] = {"blocks": [], "cache_key": None, "tokens_est": 0}
@@ -468,14 +479,14 @@ def _inject_layered(
             focus_rows = (
                 _query_i2_dimension(
                     mem_conn, "focus", i2_focus_days, I2_SEGMENT_LIMIT,
-                    agent_id=scope_agent,
+                    agent_id=scope_agent, owner_role_id=role_id,
                 )
                 if "focus" in whitelist else []
             )
             status_rows = (
                 _query_i2_dimension(
                     mem_conn, "status", i2_status_days, I2_SEGMENT_LIMIT,
-                    agent_id=scope_agent,
+                    agent_id=scope_agent, owner_role_id=role_id,
                 )
                 if "status" in whitelist else []
             )
@@ -497,6 +508,9 @@ def _inject_layered(
                 lifecycle_active=rf["lifecycle_active"],
                 # T-460：I3 按需段同样按请求方 agent 过滤
                 agent_id=scope_agent,
+                # T-474：I3 按角色归属过滤（无角色 → 排除 scope=agent 条目）
+                owner_role_id=role_id,
+                role_scope=True,
             )
             # §7.3 C-4：I3 同样只取「用户自己的记忆」（route_effective 归一）
             i3_rows = [

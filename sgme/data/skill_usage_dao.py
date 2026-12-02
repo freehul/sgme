@@ -3,6 +3,13 @@
 数据流：入口层埋点 → ``record_skill_usage()``（按日聚合 upsert 累加）
 → ``GET /v1/admin/skills/usage`` 查询。
 
+T-477 追加 **per-use 证据台账** ``skill_usage``（同库 memory.db，见
+``db.py`` 的 ``SKILL_USAGE_EVENTS_DDL``）：``record_skill_outcome`` 逐次记录
+``outcome``（success/failure/unknown）+ ``evidence_ref``（任务标识）+
+``raw_sha256``（正文版本锚点）；``verified_evidence`` 按「≥3 个不同任务成功且
+无失败反例」计算 verified 判据。与 ``skill_usage_daily`` 正交：日聚合回答
+「用了多少次」，台账回答「这次用得对不对」。
+
 与 ``api_usage_daily``（T-163，接口维度）**正交并存**，互不替代：
 - api_usage_daily 回答「哪个端点 / MCP 工具被调用多少次」——name 是路由模板
   （``/v1/skills/{name}``），**具体技能名被归一化丢弃**；
@@ -133,3 +140,146 @@ def prune_skill_usage(conn: sqlite3.Connection, keep_days: int = 400) -> int:
     cur = conn.execute("DELETE FROM skill_usage_daily WHERE day < ?", (cutoff,))
     conn.commit()
     return cur.rowcount or 0
+
+
+# ---------- T-477：per-use 使用证据台账（skill_usage，verified 判据底座） ----------
+
+#: 单次使用结果枚举（真源）：成功 / 失败反例 / 未知（仅留痕，不参与判据）
+OUTCOMES: tuple[str, ...] = ("success", "failure", "unknown")
+
+#: verified 判据：≥3 个不同任务（evidence_ref 全等去重）成功，期间无失败反例
+VERIFIED_MIN_EVIDENCE = 3
+
+#: note 长度上限（与 skill_usage_daily 同口径）
+OUTCOME_NOTE_MAX = 160
+
+
+def record_skill_outcome(
+    conn: sqlite3.Connection,
+    skill: str,
+    outcome: str,
+    evidence_ref: str | None = None,
+    *,
+    raw_sha256: str | None = None,
+    caller: str | None = None,
+    note: str | None = None,
+    ts: str | None = None,
+) -> int:
+    """记录一次技能使用结果（per-use 行，append-only）；返回 ``usage_id``。
+
+    Args:
+        conn: memory.db 连接（本函数自 commit）。
+        skill: 技能名（必填，strip 后非空）。
+        outcome: ``success`` / ``failure`` / ``unknown``；非法 → ``ValueError``。
+        evidence_ref: 任务/来源稳定标识——verified 判据按它全等去重；None 只留痕。
+        raw_sha256: 使用时的正文版本锚点（设计总纲：verified 统计对象 = raw_sha256，
+            正文覆盖后 sha 变 → 计数清零重计）。None = 未锚定，不参与判据。
+        caller: 调用方标识（agent_id / default / ...）。
+        note: 诊断摘要（截断 ``OUTCOME_NOTE_MAX``；**真实路径不入库**）。
+        ts: ISO UTC 时间戳（默认当前；测试可注入）。
+    """
+    name = str(skill or "").strip()
+    if not name:
+        raise ValueError("skill 不能为空")
+    oc = str(outcome or "").strip().lower()
+    if oc not in OUTCOMES:
+        raise ValueError(f"非法 outcome: {outcome!r}（合法值: {list(OUTCOMES)}）")
+    ev = str(evidence_ref).strip() if evidence_ref is not None else None
+    sha = str(raw_sha256).strip() if raw_sha256 is not None else None
+    note_v = note[:OUTCOME_NOTE_MAX] if isinstance(note, str) else None
+    cur = conn.execute(
+        """
+        INSERT INTO skill_usage
+            (skill, raw_sha256, outcome, evidence_ref, caller, note, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (name, sha or None, oc, ev or None, caller, note_v, ts or _now_iso()),
+    )
+    conn.commit()
+    return int(cur.lastrowid or 0)
+
+
+def query_skill_outcomes(
+    conn: sqlite3.Connection,
+    skill: str | None = None,
+    outcome: str | None = None,
+    limit: int = 200,
+) -> list[dict]:
+    """按技能/结果查使用证据（新→旧）。"""
+    sql = (
+        "SELECT usage_id, skill, raw_sha256, outcome, evidence_ref, caller, note,"
+        " created_at FROM skill_usage WHERE 1=1"
+    )
+    params: list = []
+    if skill:
+        sql += " AND skill = ?"
+        params.append(str(skill).strip())
+    if outcome:
+        oc = str(outcome).strip().lower()
+        if oc not in OUTCOMES:
+            raise ValueError(f"非法 outcome: {outcome!r}（合法值: {list(OUTCOMES)}）")
+        sql += " AND outcome = ?"
+        params.append(oc)
+    sql += " ORDER BY created_at DESC, usage_id DESC LIMIT ?"
+    params.append(max(1, int(limit)))
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def verified_evidence(
+    conn: sqlite3.Connection,
+    skill: str,
+    raw_sha256: str | None = None,
+) -> dict:
+    """计算某技能（某正文版本）的 verified 证据状态。
+
+    Args:
+        conn: memory.db 连接。
+        skill: 技能名。
+        raw_sha256: 正文版本锚点；None → 统计该技能全部版本（跨版本合并，
+            仅供概览；判据必须传当前 ``skills.raw_sha256``）。
+
+    Returns:
+        ``{skill, raw_sha256, distinct_evidence, success_count, failure_count,
+        required, eligible}``：
+        - ``distinct_evidence`` = outcome='success' 且 evidence_ref 非空的
+          去重任务数（evidence_ref 全等去重；同任务多次成功只算一次）；
+        - ``failure_count`` = outcome='failure' 的行数（任一失败反例即否决）；
+        - ``eligible`` = distinct_evidence ≥ 3 且 failure_count == 0。
+    """
+    name = str(skill or "").strip()
+    rows = None
+    if raw_sha256 is None:
+        rows = conn.execute(
+            "SELECT outcome, evidence_ref, raw_sha256 FROM skill_usage WHERE skill = ?",
+            (name,),
+        ).fetchall()
+    else:
+        sha = str(raw_sha256).strip()
+        rows = conn.execute(
+            "SELECT outcome, evidence_ref, raw_sha256 FROM skill_usage"
+            " WHERE skill = ? AND raw_sha256 = ?",
+            (name, sha),
+        ).fetchall()
+
+    evidence: set[str] = set()
+    success_count = 0
+    failure_count = 0
+    for r in rows:
+        oc = str(r["outcome"] or "").strip().lower()
+        if oc == "success":
+            success_count += 1
+            ev = str(r["evidence_ref"] or "").strip()
+            if ev:
+                evidence.add(ev)
+        elif oc == "failure":
+            failure_count += 1
+    distinct = len(evidence)
+    return {
+        "skill": name,
+        "raw_sha256": (str(raw_sha256).strip() if raw_sha256 is not None else None),
+        "distinct_evidence": distinct,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "required": VERIFIED_MIN_EVIDENCE,
+        "eligible": distinct >= VERIFIED_MIN_EVIDENCE and failure_count == 0,
+    }

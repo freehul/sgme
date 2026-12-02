@@ -533,6 +533,7 @@ def search(
     skills_conn: sqlite3.Connection | None = None,
     agent_id: str | None = None,
     caller: str | None = None,
+    owner_role_id: str | None = None,
 ) -> OperationResult:
     """混合检索：记忆池（BM25+向量+RRF）+ wiki 知识库页面
     + L0 原始层会话（raw_files 索引，ST-33）+ 技能（git 源 SKILL.md，ST-36 M2，
@@ -623,6 +624,13 @@ def search(
     # 两条链路都在 operations 层收敛到同一个值；scope 关闭 → None（不过滤）。
     scope_agent = search_mod.agent_scope_filter_agent_id(cfg, agent_id or caller)
 
+    # T-474（§10.10 读侧）：角色归属过滤主体。显式传优先；缺省读 active_role
+    # 运行数据（与 inject/timeline 同源）。未设角色 → None = 不返回 scope=agent 条目。
+    if owner_role_id is None:
+        from sgme.data.scope_guard import resolve_active_role_id
+
+        owner_role_id = resolve_active_role_id()
+
     results: list[dict] = []
     try:
         # 层 1：memory 记忆池（BM25 + 向量 + RRF，v0.6 路由逐行等价）
@@ -640,6 +648,8 @@ def search(
                 agent_id=scope_agent,
                 since=since,  # T6 / D-26：occurred_at 绝对时间窗
                 until=until,
+                # T-474：scope=agent 按角色归属硬过滤（None → 不返回 agent 条目）
+                owner_role_id=owner_role_id,
             )
             # 2.1 §7.3 C-4：memory 源只保留「用户自己的记忆」
             # （route_effective 归一，含 2.0 别名 skill_candidate/wiki_candidate 排除）

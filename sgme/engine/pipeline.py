@@ -48,6 +48,8 @@ _APPEND_REFINE_LAST: dict[str, float] = {}
 _ZERO_STATS = {
     "stored": 0, "skipped": 0, "updated": 0, "merged": 0, "archived": 0,
     "l15_error": None, "fallback": False, "supersession_rejected": 0,
+    # T-474：scope=agent 写侧拒绝数（批处理丢弃 + 计数，不静默）
+    "scope_rejected": 0,
 }
 
 
@@ -113,6 +115,29 @@ def persist_memories(
             if not m.get("agent_tag"):
                 m["agent_tag"] = agent_tag
 
+    # T-474（§10.10 写侧对称）：scope=agent 必须带 owner_role_id 且与当前
+    # active-role 一致。批处理路径的处置 = **丢弃 + 计数**（不猜归属、不炸整块，
+    # 也不静默——scope_rejected 进 stats）；API 写端点仍按 422 拒绝。
+    scope_rejected = 0
+    if refine_result.memories:
+        from sgme.data import scope_guard as scope_guard_mod
+
+        kept_scope, dropped_scope = scope_guard_mod.filter_agent_scope_units(
+            refine_result.memories,
+            active_role=scope_guard_mod.resolve_active_role_id(),
+        )
+        if dropped_scope:
+            scope_rejected = len(dropped_scope)
+            logger.warning(
+                "scope=agent 写侧拒绝 %d 条（无 active-role 或 owner 不一致；不落库）",
+                scope_rejected,
+            )
+            refine_result.memories = kept_scope
+            if not refine_result.memories:
+                stats = dict(_ZERO_STATS)
+                stats["scope_rejected"] = scope_rejected
+                return stats
+
     # ST-39 T-139 Guardrail 写前：敏感记忆 block=丢弃 / mask=脱敏改写（默认关=灰度）
     grd = (cfg.get("guardrail") or {})
     if grd.get("enabled", False) and refine_result.memories:
@@ -159,6 +184,7 @@ def persist_memories(
             logger.warning("L1.5 失败降级直存: %s", l15_res.error)
             stats = _fallback_direct_store(refine_result, mem_conn, cfg, src_refs,
                                            prompt_version=prompt_version)
+            stats["scope_rejected"] = scope_rejected
             # ST-58/T-291：降级直存 = L1.5 冲突检测被跳过，此前 62 天 937 次全静默，
             # 事后无补检入口。补发 anomaly_warn（与 refine.py 的 deepseek 告警同型，
             # 失败不阻塞主流程）。
@@ -179,6 +205,8 @@ def persist_memories(
                 "l15_error": None,
                 "fallback": False,
                 "supersession_rejected": 0,
+                # T-474：写侧 scope 拒绝数（无主 agent 单元丢弃计数）
+                "scope_rejected": scope_rejected,
                 # 本地档护栏观测（2026-11-29，口径 P1）：只在进程内透传，不落库；
                 # 云端档下恒为 0（resolve_conflicts 不进入这几条分支）。
                 "local_decisions": getattr(l15_res, "local_decisions", 0),
@@ -204,6 +232,7 @@ def persist_memories(
         logger.warning("L1.5 异常降级直存: %s", e)
         stats = _fallback_direct_store(refine_result, mem_conn, cfg, src_refs,
                                        prompt_version=prompt_version)
+        stats["scope_rejected"] = scope_rejected
         # ST-58/T-291：同上下，异常路径的降级直存也要留痕（此前全静默）
         _publish_fallback_warn(
             mem_conn, file_id, reason=f"l15_exception: {e}",

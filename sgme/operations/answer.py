@@ -21,6 +21,7 @@ import sqlite3
 from typing import Any, Callable
 
 from sgme.data.search import search_memories
+from sgme.data.scope_guard import resolve_active_role_id
 from sgme.llm import chain as llm_chain
 from sgme.llm import provider as llm_provider
 from sgme.llm.cost_meter import record_call_usage
@@ -162,6 +163,8 @@ def answer(
         mem_conn, session_conn,
         query=retrieval_query, limit=limit,
         include_sources=False, cfg=cfg,
+        # T-474：聚合答案同属读侧——按当前角色过滤 scope=agent（无角色则不含）
+        owner_role_id=resolve_active_role_id(),
     )
 
     pv = PromptStore().get(_stage_for(qtype))

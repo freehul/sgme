@@ -87,6 +87,10 @@ FILES = {
     "l3_adjudicate": S / "engine" / "l3_adjudicate.py",
     "l2_split": S / "engine" / "l2_split.py",
     "l3_rules": S / "engine" / "l3_rules.py",
+    # T-477：技能五态状态机 + 使用证据台账（D-89 skills 草稿态收口）
+    "skill_status": S / "data" / "skill_status.py",
+    "skill_usage_dao": S / "data" / "skill_usage_dao.py",
+    "skills_dao": S / "data" / "skills_dao.py",
     "route_rules": S / "engine" / "route_rules.py",   # D-31：L2 route 价值判断断言用
     "l1_conflict_prompt": S / "resources" / "prompts" / "l1_conflict.txt",  # D-29：LLM 裁决口径
     "dream": S / "engine" / "dream.py",
@@ -1281,10 +1285,20 @@ def _(self):
 def _(self):
     # 可判核心：routing 自动写 wiki 落 status='draft'（T2）→ wiki_dao.promote_page
     # 草稿转正（S4）→ 检索默认 WHERE status='active' 不返草稿。
+    # T-477（2026-12-02）：skills 草稿态补齐——五态白名单（candidate/verified/
+    # approved/rejected）+ 检索/列表默认不返回草稿 + skill_usage 证据台账
+    # （outcome/evidence_ref，verified 判据可计算）。wiki 侧三断言口径不变。
     return [
         ("自动写入落 draft", *has("routing", 'status="draft"')),
         ("草稿转正函数", *has("wiki_dao", "def promote_page", "status='draft'")),
         ("检索默认过滤非 active", *has("wiki_dao", "WHERE status='active'")),
+        ("skills 五态白名单（含草稿/verified/approved/rejected）", *has(
+            "skill_status", "STATUS_CANDIDATE", "STATUS_VERIFIED",
+            "STATUS_APPROVED", "STATUS_REJECTED")),
+        ("skills 检索/列表默认排除草稿", *has("skills_dao", "include_drafts")),
+        ("skill_usage 证据台账可算 verified", *has(
+            "skill_usage_dao", "def record_skill_outcome", "evidence_ref",
+            "def verified_evidence")),
     ]
 
 

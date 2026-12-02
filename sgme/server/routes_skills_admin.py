@@ -45,6 +45,18 @@ def _source_dirs(request: Request) -> list[str]:
     return list(sec.get("source_dirs") or [])
 
 
+def _raise_if_frozen(request: Request) -> None:
+    """T-478 写侧冻结闸（入口层）：``skills.write_enabled=false`` → 409 ERR_SKILL_FROZEN。
+
+    放在端点最前（含旧 hub 回退分支），保证冻结期任何写路径（含无 source_dirs
+    的兼容通道）都先被挡下；store 层同口径再兜一层（MCP 等直调路径）。
+    """
+    from sgme.skills import store as skills_store
+
+    if skills_store.write_frozen(request.app.state.cfg or {}):
+        raise api_error("ERR_SKILL_FROZEN", skills_store.FROZEN_MESSAGE)
+
+
 def _registry_path(request: Request) -> str | None:
     """墓碑登记文件路径（cfg.skills.tombstone_registry 可覆盖默认）。"""
     cfg = request.app.state.cfg or {}
@@ -252,6 +264,7 @@ def put_skill(
     from sgme.skills.indexer import validate_name
     from sgme.skills import store as skills_store
 
+    _raise_if_frozen(request)
     dirs = _source_dirs(request)
 
     # 兼容回退：未配置 skills.source_dirs → 旧 hub 直写（无门禁，行为同 routes_admin
@@ -279,10 +292,13 @@ def put_skill(
 
     try:
         result = skills_store.write_skill(name, meta, body_text, dirs,
-                                          skip_limits=skip_limits)
+                                          skip_limits=skip_limits,
+                                          cfg=request.app.state.cfg or {})
     except skills_store.StoreError as e:
         raise api_error("ERR_INTERNAL", f"技能写入失败: {e.message}") from e
     if not result.get("ok"):
+        if result.get("code") == "skill_frozen":
+            raise api_error("ERR_SKILL_FROZEN", skills_store.FROZEN_MESSAGE)
         if result.get("code") == "lint_failed":
             raise api_error("ERR_LINT_FAILED", "准入门禁拦截，请修正后重试",
                             {"violations": result.get("violations", [])})
@@ -314,6 +330,7 @@ def put_skill_file(
     """
     from sgme.skills import store as skills_store
 
+    _raise_if_frozen(request)
     dirs = _source_dirs(request)
     if not dirs:
         raise api_error("ERR_INVALID_ARGS",
@@ -325,11 +342,14 @@ def put_skill_file(
 
     try:
         result = skills_store.write_skill_file(name, relpath, content, dirs,
+                                               cfg=request.app.state.cfg or {},
                                                **_asset_quota(request))
     except skills_store.StoreError as e:
         raise api_error("ERR_INTERNAL", f"资产写入失败: {e.message}") from e
     if not result.get("ok"):
         details = {"violations": result.get("violations", [])}
+        if result.get("code") == "skill_frozen":
+            raise api_error("ERR_SKILL_FROZEN", skills_store.FROZEN_MESSAGE)
         if result.get("code") == "not_found":
             raise api_error("ERR_NOT_FOUND", f"技能不存在: {name}", details)
         raise api_error("ERR_INVALID_ARGS", "资产写入被拒", details)
@@ -353,6 +373,7 @@ def delete_skill(
     """
     from sgme.skills import store as skills_store
 
+    _raise_if_frozen(request)
     dirs = _source_dirs(request)
 
     # 兼容回退：旧 hub 物理删除（幂等，返回 {"deleted": bool}，同 routes_admin 旧端点）；
@@ -366,10 +387,13 @@ def delete_skill(
         return {"deleted": deleted}
 
     try:
-        result = skills_store.remove_skill(name, hard=hard, force=force, source_dirs=dirs)
+        result = skills_store.remove_skill(name, hard=hard, force=force, source_dirs=dirs,
+                                           cfg=request.app.state.cfg or {})
     except skills_store.StoreError as e:
         raise api_error("ERR_INTERNAL", f"技能删除失败: {e.message}") from e
     if not result.get("ok"):
+        if result.get("code") == "skill_frozen":
+            raise api_error("ERR_SKILL_FROZEN", skills_store.FROZEN_MESSAGE)
         if result.get("code") == "referenced":
             raise api_error("ERR_REFERENCED_BY_USES",
                             "删除被拒：存在入向 uses 引用（可加 force=true 强制删除）",
@@ -407,6 +431,7 @@ def rename_skill(
     if request.method != "PUT":
         mark_deprecated(response, "POST is deprecated; use PUT /v1/admin/skills/{name}/rename")
 
+    _raise_if_frozen(request)
     dirs = _source_dirs(request)
     if not dirs:
         raise api_error("ERR_INVALID_ARGS",
@@ -416,11 +441,14 @@ def rename_skill(
         raise api_error("ERR_INVALID_ARGS", "缺少 new_name")
     try:
         result = skills_store.rename_skill(name, new_name, dirs,
-                                           registry_path=_registry_path(request))
+                                           registry_path=_registry_path(request),
+                                           cfg=request.app.state.cfg or {})
     except skills_store.StoreError as e:
         raise api_error("ERR_INTERNAL", f"技能改名失败: {e.message}") from e
     if not result.get("ok"):
         details = {"violations": result.get("violations", [])}
+        if result.get("code") == "skill_frozen":
+            raise api_error("ERR_SKILL_FROZEN", skills_store.FROZEN_MESSAGE)
         if result.get("code") == "not_found":
             raise api_error("ERR_NOT_FOUND", f"旧名不存在: {name}", details)
         if result.get("code") == "conflict":

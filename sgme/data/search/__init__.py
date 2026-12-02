@@ -561,6 +561,7 @@ def search_memories(
     agent_id: str | None = None,
     since: str | None = None,
     until: str | None = None,
+    owner_role_id: str | None = None,
 ) -> list[dict]:
     """检索：FTS5 BM25 + 维度标签过滤 + 向量检索 + 图召回（ST-38 T-134）+ RRF 融合 + trace。
 
@@ -572,6 +573,11 @@ def search_memories(
     - trace: memory_sources 展开 → raw_files.path
     - since/until（D-26 / T6）：occurred_at 绝对 ISO8601 时间窗过滤，NULL 视为未知排除；
       BM25/LIKE 在 SQL 内过滤，向量/图候选在融合前补过滤
+    - owner_role_id（T-474 §10.10 读侧）：scope='agent' 的条目只保留
+      ``owner_role_id = 当前角色``；未设角色（None）→ 不返回任何 agent 条目。
+      与 agent_tag（T-140，多 agent）正交：那是「哪个 agent 实例」，这是「哪个角色」。
+      过滤在 RRF 融合后统一做（与 _filter_expired 同位置）——三路召回（BM25/向量/图）
+      共用一处 SQL 复核，避免分散 SQL 漏改（§10.10「SQL 层硬过滤」）。
     - 返回 [{rank, score, source, memory_id, content, dimensions, priority, updated_at, trace, routes}]
 
     实现：双路召回委托 `recall_routes`（纯重构，对外行为不变），
@@ -619,6 +625,10 @@ def search_memories(
         )
     if graph_active and "graph" not in routes:
         routes.append("graph")
+
+    # T-474（§10.10 读侧）：scope=agent 硬过滤——只留当前角色自己的条目；
+    # 未设角色 → 不返回任何 agent 条目（不裸传别的角色的基线与流水）。
+    results = _filter_by_owner_role(mem_conn, results, owner_role_id)
 
     # ST-39 T-138：有效期间过滤（valid_to 过期不召回；NULL=永久有效零影响；
     # 存量记忆全 NULL → 与 T-138 前行为一致，T-129 基线天然无回归）
@@ -850,6 +860,61 @@ def _filter_agent_scope(mem_conn: sqlite3.Connection, results: list[dict],
         if not r.get("memory_id")
         or agent_scope_visible(tag_by_id.get(r["memory_id"]), agent_id)
     ]
+
+
+ROLE_SCOPE_AGENT = "agent"
+
+
+def agent_owner_visible(
+    scope: str | None, owner_role_id: str | None, role_id: str | None
+) -> bool:
+    """T-474：单条记忆的角色作用域可见性（读侧单点口径）。
+
+    规则（§10.10）：
+    - 非 ``scope='agent'``（含 NULL 存量）→ 对任何调用方可见；
+    - ``scope='agent'`` → 仅当请求方有角色且 ``owner_role_id`` 与之全等；
+      未设角色（role_id=None/空）→ 一律不可见（不裸传角色地盘）。
+    """
+    if (scope or "").strip().lower() != ROLE_SCOPE_AGENT:
+        return True
+    role = (role_id or "").strip()
+    if not role:
+        return False
+    return (owner_role_id or "").strip() == role
+
+
+def _filter_by_owner_role(
+    mem_conn: sqlite3.Connection, results: list[dict], owner_role_id: str | None
+) -> list[dict]:
+    """T-474：召回后按角色归属硬过滤（SQL 复核，调用方无需 gate）。
+
+    与 ``_filter_agent_scope``（T-140，agent_tag 多实例隔离）正交并存：
+    本函数管「哪个角色」（scope=agent + owner_role_id），那条管「哪个 agent 实例」。
+    无 ``memory_id`` 的条目（core 记忆卡等非 memories 行）原样放行。
+    """
+    if not results:
+        return results
+    ids = [r["memory_id"] for r in results if r.get("memory_id")]
+    if not ids:
+        return results
+    ph = ", ".join("?" * len(ids))
+    rows = mem_conn.execute(
+        f"SELECT memory_id, scope, owner_role_id FROM memories WHERE memory_id IN ({ph})",
+        ids,
+    ).fetchall()
+    scope_by_id = {
+        r["memory_id"]: (r["scope"], r["owner_role_id"]) for r in rows
+    }
+    kept: list[dict] = []
+    for r in results:
+        mid = r.get("memory_id")
+        if not mid:
+            kept.append(r)
+            continue
+        scope, owner = scope_by_id.get(mid, (None, None))
+        if agent_owner_visible(scope, owner, owner_role_id):
+            kept.append(r)
+    return kept
 
 
 def _filter_expired(mem_conn: sqlite3.Connection, results: list[dict]) -> list[dict]:

@@ -33,8 +33,11 @@ DEFAULT_SKILLS_CONFIG = {
     # 向量缓存策略：lazy（内容 SHA 变化才重嵌）/ refresh（每次全量重嵌，测试用）
     "vector_cache_policy": DEFAULT_CACHE_POLICY,
     # ---- 2.1 新增（方案 V2.2 §5.4 / 整改意见 §七-B，WP1 2026-11-25）----
-    # 写侧总闸：false = 冻结一切写（新增/覆盖/晋升/删除），读侧零影响。
+    # 写侧总闸：false = 冻结一切写（新增/覆盖/晋升/删除/改名），读侧零影响。
     # **默认 true（不冻结）**——新增键不得改变既有行为。
+    # 消费点（T-478）：skills/store.write_frozen → write_skill / write_skill_file /
+    # remove_skill / rename_skill（入口层同口径 409 ERR_SKILL_FROZEN）+
+    # operations/skill_candidates 的 promote 分支（B4 既有闸）。
     "write_enabled": DEFAULT_WRITE_ENABLED,
     # L0 常驻热度名单（技能名）；空 = 旧行为（纯 budget 截断，名单不插队）
     "hot_names": list(DEFAULT_HOT_NAMES),

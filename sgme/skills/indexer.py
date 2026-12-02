@@ -18,6 +18,8 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sgme.data import skill_status
+
 # 技能清单文件（约定同 Hermes / progressive-skill）
 SKILL_FILE = "SKILL.md"
 # 名称白名单：字母/数字/下划线/中划线/点（防路径穿越，镜像 skills_hub._validate_name）
@@ -183,22 +185,25 @@ def _record_from_meta(
     )
 
 
-_VALID_STATUSES = ("active", "deprecated", "tombstone")
+_VALID_STATUSES = skill_status.VALID_STATUSES
 
 
 def _status_from_meta(meta: dict) -> str:
-    """frontmatter → 生命周期状态。
+    """frontmatter → 生命周期状态（五态 + 2.0 存量 active/deprecated/tombstone）。
 
     ``deprecated: true`` 优先（remove_skill 软删写的就是这个标记），否则读
     ``status`` 字段；非法值回落 active，保证老库/手写 frontmatter 不炸。
+    T-477：白名单与 DAO 同源（``data.skill_status.VALID_STATUSES``），
+    candidate / verified / approved / rejected 均可由 frontmatter 声明
+    （sync_index 只在新插入行生效；库内状态升级不被同步覆盖）。
     """
     deprecated = meta.get("deprecated")
     if isinstance(deprecated, str):
         deprecated = deprecated.strip().lower() in ("true", "1", "yes", "y")
     if deprecated:
-        return "deprecated"
+        return skill_status.STATUS_DEPRECATED
     raw = str(meta.get("status", "") or "").strip().lower()
-    return raw if raw in _VALID_STATUSES else "active"
+    return raw if raw in _VALID_STATUSES else skill_status.STATUS_ACTIVE
 
 
 #: SKILL.md 默认权限位（0o644）；Windows 侧无 POSIX 语义时按此值回填，**不得**因此拒绝加载

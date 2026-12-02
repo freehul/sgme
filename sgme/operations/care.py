@@ -907,8 +907,19 @@ def record_role_experience(
                 "occurred_at_source": "explicit" if occurred_at else "fallback",
                 "needs_review": 0,
             },
+            # T-474：admin 显式写入通道——owner 必填（上方已给 role_id），
+            # 允许与当前 active-role 不同（管理面按 role_id 指定归属，不猜）
+            enforce_scope=True,
+            is_admin=True,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
+        from sgme.data.scope_guard import ScopeViolation
+
+        if isinstance(e, ScopeViolation):
+            # T-474：写侧鉴权失败按 422 语义回执（不被兜底成 500）
+            from sgme.operations.errors import ERR_ROLE_SCOPE
+
+            return OperationResult.fail(ERR_ROLE_SCOPE, e.message)
         return OperationResult.fail(ERR_INTERNAL, f"角色流水写入失败: {e}")
     return OperationResult.succeed({
         "role_id": role_id,

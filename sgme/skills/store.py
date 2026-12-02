@@ -73,6 +73,33 @@ def _reject(code: str, messages: list[str]) -> dict:
     return {"ok": False, "code": code, "violations": list(messages), "warnings": []}
 
 
+# ---------- T-478：写侧冻结闸（skills.write_enabled） ----------
+# 与 operations/skill_candidates.py 的 promote 闸同源口径（B4）：显式 False 才算
+# 冻结（缺键 / 缺段 / cfg=None 一律按不冻结，保持旧调用方行为）。
+# 消费点 = store 的全部写入口（新增/覆盖/资产/删除/改名）——此前只有 promote 消费，
+# skill_put 等写路径能绕过冻结闸。
+FROZEN_CODE = "skill_frozen"
+FROZEN_MESSAGE = (
+    "技能写侧已冻结（skills.write_enabled=false）：新增/覆盖/资产/删除/改名一律拒绝；"
+    "恢复写入请把 config/sgme.yaml 的 skills.write_enabled 改回 true 后重试"
+)
+
+
+def write_frozen(cfg: dict | None) -> bool:
+    """``cfg['skills']['write_enabled']`` 显式为 False 才算冻结。"""
+    if not isinstance(cfg, dict):
+        return False
+    section = cfg.get("skills")
+    if not isinstance(section, dict):
+        return False
+    return section.get("write_enabled") is False
+
+
+def _frozen() -> dict:
+    """冻结期统一回执（ok=False + code='skill_frozen'，入口层映射 ERR_SKILL_FROZEN/409）。"""
+    return _reject(FROZEN_CODE, [FROZEN_MESSAGE])
+
+
 # ---------- git 基元（镜像 sgme/skills_hub/__init__.py 的 _run_git 无 shell 参数数组写法） ----------
 
 
@@ -346,6 +373,7 @@ def write_skill(
     query_vec=None,
     existing_vectors: dict[str, list[float]] | None = None,
     skip_limits: bool = False,
+    cfg: dict | None = None,
 ) -> dict:
     """写入技能（新建或覆盖更新）：lint → 查重 → 落盘 → commit。
 
@@ -359,11 +387,16 @@ def write_skill(
         skip_limits: 放宽大小类限制（PR-7「先整体入库」裁决）——超 8K 原子上限
             从拒绝降为警告放行；必填/pattern 枚举等语义违规仍拒绝。仅迁移批量
             入库场景使用，日常写入保持默认严格。
+        cfg: 运行时配置（T-478）；``skills.write_enabled=false`` → 返回
+            ``code='skill_frozen'``，零落盘副作用。``None``（旧调用方）不冻结。
 
     Returns:
         成功 ``{"ok": True, "warnings": [...], "committed": bool, "path": str}``；
-        拒绝 ``{"ok": False, "code": "lint_failed"|"duplicate", "violations": [...]}``。
+        拒绝 ``{"ok": False, "code": "lint_failed"|"duplicate"|"skill_frozen", "violations": [...]}``。
     """
+    # T-478：写侧总闸（零副作用，先于任何落盘/查重）
+    if write_frozen(cfg):
+        return _frozen()
     warnings: list[str] = []
     with write_critical():
         # 0) 落盘目录解析：首个「存在且为 git 仓」的 source_dir（T-220——
@@ -538,7 +571,8 @@ def _validate_asset_relpath(relpath: str) -> str:
 
 def write_skill_file(name: str, relpath: str, content: str, source_dirs: list[str],
                      max_file_bytes: int = 0, max_total_bytes: int = 0,
-                     max_files: int = 0, mode: int | None = None) -> dict:
+                     max_files: int = 0, mode: int | None = None,
+                     cfg: dict | None = None) -> dict:
     """写入技能资产文件（ST-45）：路径白名单 → 配额 → 落盘 → commit。
 
     与 :func:`write_skill` 同返回口径（ok / code / violations），供
@@ -558,8 +592,12 @@ def write_skill_file(name: str, relpath: str, content: str, source_dirs: list[st
     Returns:
         成功 ``{"ok": True, "path", "bytes", "mode", "committed"}``；
         失败 ``{"ok": False, "code", "violations"}``，code ∈
-        ``invalid_name`` / ``invalid_path`` / ``not_found`` / ``quota_exceeded``。
+        ``invalid_name`` / ``invalid_path`` / ``not_found`` / ``quota_exceeded`` /
+        ``skill_frozen``（T-478：write_enabled=false）。
     """
+    # T-478：写侧总闸（零副作用）
+    if write_frozen(cfg):
+        return _frozen()
     try:
         safe_name = validate_name(name)
     except ValueError as e:
@@ -616,7 +654,8 @@ def write_skill_file(name: str, relpath: str, content: str, source_dirs: list[st
 
 
 def remove_skill(name: str, hard: bool = False, force: bool = False,
-                 source_dirs: list[str] | None = None) -> dict:
+                 source_dirs: list[str] | None = None,
+                 cfg: dict | None = None) -> dict:
     """删除技能：先扫入向引用，再软删（默认）/硬删（hard=True）。
 
     入向引用两级信号（设计 v0.2.1）：
@@ -625,8 +664,11 @@ def remove_skill(name: str, hard: bool = False, force: bool = False,
 
     Returns:
         成功 ``{"ok": True, "mode": "soft"|"hard", "warnings": [...], "committed": bool}``；
-        拒绝 ``{"ok": False, "code": "referenced"|"not_found", ...}``。
+        拒绝 ``{"ok": False, "code": "referenced"|"not_found"|"skill_frozen", ...}``。
     """
+    # T-478：写侧总闸（零副作用；冻结期连删除/改名也拒绝——设计 §七-B4「冻结一切写」）
+    if write_frozen(cfg):
+        return _frozen()
     try:
         name = validate_name(name)
     except ValueError as e:
@@ -688,7 +730,8 @@ def remove_skill(name: str, hard: bool = False, force: bool = False,
 
 
 def rename_skill(old: str, new: str, source_dirs: list[str],
-                 registry_path: str | Path | None = None) -> dict:
+                 registry_path: str | Path | None = None,
+                 cfg: dict | None = None) -> dict:
     """改名：永不原地改名——写新名完整副本 + 旧位置留墓碑指向新名 + commit。
 
     墓碑 SKILL.md 只含 frontmatter ``superseded_by: <new>``；
@@ -696,8 +739,11 @@ def rename_skill(old: str, new: str, source_dirs: list[str],
 
     Returns:
         成功 ``{"ok": True, "old", "new", "warnings", "committed"}``；
-        拒绝 ``{"ok": False, "code": "not_found"|"conflict"|"lint_failed", ...}``。
+        拒绝 ``{"ok": False, "code": "not_found"|"conflict"|"lint_failed"|"skill_frozen", ...}``。
     """
+    # T-478：写侧总闸（零副作用）
+    if write_frozen(cfg):
+        return _frozen()
     try:
         old = validate_name(old)
         new = validate_name(new)

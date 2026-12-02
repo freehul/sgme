@@ -54,7 +54,13 @@ from pathlib import Path
 from typing import Any
 
 from sgme.data.skill_gate import check_removal, validate_uses  # noqa: F401  T-402 门禁公开入口
-from sgme.operations.errors import ERR_INVALID_ARGS, ERR_NOT_FOUND, InvalidArgs, OperationResult
+from sgme.operations.errors import (
+    ERR_INTERNAL,
+    ERR_INVALID_ARGS,
+    ERR_NOT_FOUND,
+    InvalidArgs,
+    OperationResult,
+)
 from sgme.skills.bm25 import SkillsBm25
 from sgme.skills.indexer import SkillRecord, index_all, parse_skill_md, validate_name
 
@@ -1810,7 +1816,11 @@ def search_skills_db(
         row = meta.get(name)
         # 生命周期过滤：向量路 / 名字直达都可能带回已停用（软删）的技能，
         # 与 FTS 路同口径排除；skill_get 仍可按名取全文，不影响恢复与追溯。
-        if str((row or {}).get("status") or "active") != "active":
+        # T-477：改为「在役态白名单」——active / verified / approved 可召回，
+        # candidate（草稿）与 rejected（失败反例）同样不召回（D-89）。
+        from sgme.data import skill_status
+
+        if not skill_status.is_retrievable((row or {}).get("status")):
             continue
         # B0：raw 指纹不一致的技能不进召回（拒绝服务口径落到检索层 = 不推荐）
         if _raw_drifted(skills_conn, name):
@@ -1847,3 +1857,126 @@ def _raw_drifted(skills_conn: sqlite3.Connection | None, name: str) -> bool:
         logger.warning("技能 raw 指纹不一致，跳过召回: name=%s reason=%s", name, reason)
         return True
     return False
+
+
+# ---------- T-477：五态状态机（verified 判据可计算） ----------
+
+
+def evaluate_verified(
+    skills_conn: sqlite3.Connection,
+    usage_conn: sqlite3.Connection,
+    name: str,
+) -> OperationResult:
+    """计算某技能当前正文版本的 verified 证据状态（跨库只读）。
+
+    设计总纲「Skill 状态机」：``verified`` 判据 = 同一 ``raw_sha256`` 正文版本在
+    ≥3 次**不同任务**（``evidence_ref`` 全等去重）中被使用且结果正确，期间无失败
+    反例；统计对象 = ``raw_sha256``，正文覆盖后 sha 变 → 计数清零重计。
+
+    Args:
+        skills_conn: skills.db 连接（读 ``raw_sha256`` / 当前 status）。
+        usage_conn: memory.db 连接（读 ``skill_usage`` 证据台账）。
+        name: 技能名。
+
+    Returns:
+        OperationResult(ok=True)，data = ``skill_usage_dao.verified_evidence`` 结果
+        + ``status``（当前生命周期态）。技能不存在 → ERR_NOT_FOUND。
+    """
+    from sgme.data import skill_status, skill_usage_dao, skills_dao
+
+    skill = str(name or "").strip()
+    if not skill:
+        return OperationResult.fail(ERR_INVALID_ARGS, "技能名不能为空")
+    row = skills_dao.get_skill(skills_conn, skill)
+    if row is None:
+        return OperationResult.fail(ERR_NOT_FOUND, f"技能不存在: {skill}")
+    raw_sha = str(row.get("raw_sha256") or "").strip() or None
+    try:
+        stats = skill_usage_dao.verified_evidence(usage_conn, skill, raw_sha256=raw_sha)
+    except sqlite3.Error as e:
+        # 老库未跑 T-477 迁移（无 skill_usage 表）→ 明确报错，不假装「判据 0」
+        return OperationResult.fail(ERR_INTERNAL, f"skill_usage 台账不可读: {e}")
+    stats["status"] = skill_status.normalize_status(row.get("status"))
+    return OperationResult.succeed(stats)
+
+
+def advance_skill_status(
+    skills_conn: sqlite3.Connection,
+    usage_conn: sqlite3.Connection | None,
+    name: str,
+    target: str,
+    *,
+    reviewer: str | None = None,
+) -> OperationResult:
+    """按五态状态机推进技能状态（唯一状态写入口）。
+
+    - 迁移合法性由 ``data.skill_status.validate_transition`` 判定，非法 → ERR_INVALID_ARGS；
+    - ``candidate → verified`` **必须**过判据：``usage_conn`` 非空 + 当前
+      ``raw_sha256`` 证据 eligible（≥3 个不同任务成功、无失败反例）；
+      否则拒绝且状态不变（verified 不是人工口头授予的）；
+    - ``verified → approved`` 是人审动作（reviewer 仅回执留痕，不改库——审批人列
+      属后续 WebUI 台账）；
+    - ``approved → deprecated`` 退役；``candidate/verified/approved → rejected``
+      失败反例。
+
+    Returns:
+        OperationResult(ok=True)：``{name, from, to, changed, evidence?}``；
+        技能不存在 → ERR_NOT_FOUND；迁移非法/证据不足 → ERR_INVALID_ARGS。
+    """
+    from sgme.data import skill_status, skill_usage_dao, skills_dao
+
+    skill = str(name or "").strip()
+    if not skill:
+        return OperationResult.fail(ERR_INVALID_ARGS, "技能名不能为空")
+    row = skills_dao.get_skill(skills_conn, skill)
+    if row is None:
+        return OperationResult.fail(ERR_NOT_FOUND, f"技能不存在: {skill}")
+    current = skill_status.normalize_status(row.get("status"))
+    try:
+        target_n = skill_status.validate_transition(current, target)
+    except ValueError as e:
+        return OperationResult.fail(ERR_INVALID_ARGS, str(e))
+    if current == target_n:
+        return OperationResult.succeed(
+            {"name": skill, "from": current, "to": target_n, "changed": False}
+        )
+
+    evidence: dict[str, Any] | None = None
+    if target_n == skill_status.STATUS_VERIFIED:
+        if usage_conn is None:
+            return OperationResult.fail(
+                ERR_INVALID_ARGS,
+                "candidate → verified 需要 memory.db 连接统计使用证据（skill_usage）",
+            )
+        raw_sha = str(row.get("raw_sha256") or "").strip() or None
+        try:
+            evidence = skill_usage_dao.verified_evidence(
+                usage_conn, skill, raw_sha256=raw_sha
+            )
+        except sqlite3.Error as e:
+            return OperationResult.fail(ERR_INTERNAL, f"skill_usage 台账不可读: {e}")
+        if not evidence.get("eligible"):
+            return OperationResult.fail(
+                ERR_INVALID_ARGS,
+                "verified 判据不足：需 ≥3 个不同任务成功且无失败反例（当前 "
+                f"{evidence.get('distinct_evidence')} 个 / 失败 {evidence.get('failure_count')} 次）",
+                details=evidence,
+            )
+
+    changed = skills_dao.set_status(
+        skills_conn, skill, target_n, enforce_transition=False
+    )
+    if not changed:
+        return OperationResult.fail(ERR_NOT_FOUND, f"技能不存在或状态列不可写: {skill}")
+    skills_conn.commit()
+    data: dict[str, Any] = {
+        "name": skill,
+        "from": current,
+        "to": target_n,
+        "changed": True,
+    }
+    if evidence is not None:
+        data["evidence"] = evidence
+    if reviewer:
+        data["reviewer"] = reviewer
+    return OperationResult.succeed(data)
