@@ -175,7 +175,13 @@ def validate_role_card(data: dict[str, Any]) -> list[str]:
 
 
 def _validate_profile(profile: Any) -> list[str]:
-    """校验 extensions.sgme_profile（基线层五件套）；返回错误列表，空 = 合法。"""
+    """校验 extensions.sgme_profile（基线层五件套）；返回错误列表，空 = 合法。
+
+    D-69（2026-12-02）补硬校验：personality_slots 一旦提供，每个槽位必须是
+    非空字符串且含示例台词（「示例」或「例：/例:」）；整卡至少一条「禁忌」。
+    只校验已提供的槽位（老卡未写 profile 时仍允许），避免把「未配置」误判为
+    「做工不合格」；内置四卡的六槽位完整性由 verify_decisions / 发布门禁锁。
+    """
     if not isinstance(profile, dict):
         return [f"extensions.{PROFILE_EXT_KEY} 必须是对象"]
     errs: list[str] = []
@@ -193,12 +199,31 @@ def _validate_profile(profile: Any) -> list[str]:
         if not isinstance(slots, dict):
             errs.append(f"extensions.{PROFILE_EXT_KEY}.personality_slots 必须是对象")
         else:
-            for k in slots:
+            taboo_hits = 0
+            for k, v in slots.items():
                 if k not in PERSONALITY_SLOTS:
                     errs.append(
                         f"extensions.{PROFILE_EXT_KEY}.personality_slots 多余槽位: {k}"
                         f"（允许: {PERSONALITY_SLOTS}）"
                     )
+                    continue
+                if not isinstance(v, str) or not v.strip():
+                    errs.append(
+                        f"extensions.{PROFILE_EXT_KEY}.personality_slots.{k} 必须是非空字符串"
+                    )
+                    continue
+                if "示例" not in v and "例：" not in v and "例:" not in v:
+                    errs.append(
+                        f"extensions.{PROFILE_EXT_KEY}.personality_slots.{k} 缺示例台词"
+                        "（D-69：每槽 = 定义 + 示例台词 + 禁忌）"
+                    )
+                if "禁忌" in v:
+                    taboo_hits += 1
+            if slots and taboo_hits == 0:
+                errs.append(
+                    f"extensions.{PROFILE_EXT_KEY}.personality_slots 至少要有 1 条「禁忌」"
+                    "（D-69 六槽位做工）"
+                )
     return errs
 
 

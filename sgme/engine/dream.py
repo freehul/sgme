@@ -136,7 +136,7 @@ def _step_extract(
 # ③ 生命周期：TTL 主动标记 + 冷归档
 # ======================================================================
 
-def _mark_expired_ttl(mem_conn: sqlite3.Connection) -> int:
+def _mark_expired_ttl(mem_conn: sqlite3.Connection, cfg: dict | None = None) -> int:
     """TTL 主动标记：超 TTL 的 active 动态维度记忆 → expired。
 
     边界与查询层一致（§2.2 A 一致性保证）：
@@ -153,7 +153,10 @@ def _mark_expired_ttl(mem_conn: sqlite3.Connection) -> int:
     （不在 Python 侧比时间，避免时区解释漂移）。
     ``forget_request`` 记忆豁免放大——遗忘请求必须按原期生效。
     """
-    from sgme.engine.recall_aging import compute_ttl_multiplier
+    from sgme.engine.recall_aging import compute_ttl_multiplier, resolve_params
+
+    ra = resolve_params(cfg)
+    ra_coef, ra_base, ra_cap = ra["coefficient"], ra["base"], ra["cap"]
 
     candidates = mem_conn.execute(
         """
@@ -173,7 +176,9 @@ def _mark_expired_ttl(mem_conn: sqlite3.Connection) -> int:
         if memory_type == "forget_request":
             multiplier = 1.0
         else:
-            multiplier = compute_ttl_multiplier(int(recall_count or 0))
+            multiplier = compute_ttl_multiplier(
+                int(recall_count or 0), cap=ra_cap, coefficient=ra_coef, base=ra_base
+            )
         effective_ttl = float(ttl_days) * multiplier
         hit = mem_conn.execute(
             "SELECT 1 FROM memories WHERE memory_id=? AND status='active' "
@@ -589,7 +594,7 @@ def _run_dream_locked(
                     "Dream TTL 五档: %s（休眠转归档 %s 条）", disp_stats, archived_extra
                 )
             else:
-                expired_count = _mark_expired_ttl(mem_conn)
+                expired_count = _mark_expired_ttl(mem_conn, cfg=cfg)
         except Exception as e:
             logger.exception("Dream TTL 主动标记失败（该阶段中止）: %s", e)
             stage_errors.append(f"TTL 主动标记失败: {e}")

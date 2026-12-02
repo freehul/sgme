@@ -67,6 +67,24 @@ DIMENSION_PRIOR: dict[str, float] = {
 }
 DEFAULT_PRIOR = 0.55  # 未知/多标签全部缺失时的中性值
 
+#: D-50 v2 主料权重表（2026-12-02 具名；标定尝试见 WEIGHTS_PROVENANCE）。
+#: 合计 0.75，加分项另计（feeling/recall 封顶 0.10 + D-78 surprise 独立）。
+DEFAULT_WEIGHTS: dict[str, float] = {
+    "dimension_prior": 0.30,
+    "stability": 0.20,
+    "in_degree": 0.15,
+    "detail": 0.10,
+    "content_signal": 0.25,
+}
+
+#: 2026-12-02 标定尝试（生产只读快照）的结论与来源；改默认权重必须同批改这里。
+WEIGHTS_PROVENANCE = (
+    "2026-12-02｜source=tmp/audit_212/memory_snapshot.db｜"
+    "结论=不可标定：目标「该不该长期保留」未拍板；usage 代理下当前 M AUC 0.657 "
+    "低于稳定性单料 0.669，rc>=7 AUC 0.275（方向相反）；无人工标注金标准。"
+    "维持 9.11.5 方案 B 暂定权重，待用户拍板方向后用 200 条人工标注重做。"
+)
+
 # 内容信号词表（零成本；命中即计数，不做语义理解）
 LONG_TERM_KEYWORDS: tuple[str, ...] = (
     "一直", "总是", "从来", "从不", "每次", "通常", "固定", "习惯", "原则", "底线",
@@ -115,6 +133,23 @@ def content_signal(content: str) -> float:
     return max(0.0, min(1.0, score))
 
 
+def _resolve_weights(weights: dict | None) -> dict[str, float]:
+    """合并权重表：缺省/非法/负数逐项回落 ``DEFAULT_WEIGHTS``（不归一）。"""
+    out = dict(DEFAULT_WEIGHTS)
+    if not isinstance(weights, dict):
+        return out
+    for key in out:
+        if key not in weights:
+            continue
+        try:
+            val = float(weights[key])
+        except (TypeError, ValueError):
+            continue
+        if val >= 0.0:
+            out[key] = val
+    return out
+
+
 def compute_m(
     *,
     content: str,
@@ -127,15 +162,21 @@ def compute_m(
     recall_count: int = 0,
     surprise: float | None = None,
     surprise_bonus: float = DEFAULT_SURPRISE_BONUS,
+    weights: dict | None = None,
     now: datetime | None = None,
 ) -> float:
     """单条记忆的意义锚 M（0–1）。纯函数，便于单测与离线回放。
+
+    权重表 ``weights`` 缺省 = ``DEFAULT_WEIGHTS``（0.30/0.20/0.15/0.10/0.25）；
+    可经 ``ttl.meaning_anchor.weights`` 覆盖。非法/缺键逐项回落默认，权重
+    不做归一（保持设计表原值；总和 0.75 + 加分项）。
 
     D-78 第五先验（2026-12-02）：``surprise``（0–1，同类型分位）作**只加分**项——
     ``M += surprise_bonus × surprise``。只加分不加不减：未计算（None）与 0 等价，
     不会因先验缺失把旧记忆的分压低。``surprise_bonus=0`` 即关闭该加分项。
     """
     now = now or _now()
+    w = _resolve_weights(weights)
     # ① 维度先验
     prior = max(0.0, min(1.0, dimension_prior))
 
@@ -160,11 +201,11 @@ def compute_m(
     csig = content_signal(content)
 
     m = (
-        0.30 * prior
-        + 0.20 * stability
-        + 0.15 * indeg
-        + 0.10 * detail
-        + 0.25 * csig
+        w["dimension_prior"] * prior
+        + w["stability"] * stability
+        + w["in_degree"] * indeg
+        + w["detail"] * detail
+        + w["content_signal"] * csig
     )
     # 加分项（封顶 0.10）：情绪先验 + 使用证据
     bonus = 0.0
@@ -229,6 +270,17 @@ def _surprise_bonus_weight(cfg: dict | None) -> float:
     return weight if 0.0 <= weight <= 1.0 else DEFAULT_SURPRISE_BONUS
 
 
+def _meaning_anchor_weights(cfg: dict | None) -> dict[str, float]:
+    """读 ``ttl.meaning_anchor.weights``（D-50 权重表覆盖）；缺省用 DEFAULT_WEIGHTS。"""
+    if not isinstance(cfg, dict):
+        return dict(DEFAULT_WEIGHTS)
+    try:
+        node = ((cfg.get("ttl") or {}).get("meaning_anchor") or {}).get("weights")
+    except AttributeError:
+        return dict(DEFAULT_WEIGHTS)
+    return _resolve_weights(node)
+
+
 def recompute(
     conn: sqlite3.Connection,
     *,
@@ -242,12 +294,13 @@ def recompute(
         conn: memory.db 连接。
         only_null: 只补 NULL 行（梦境每日任务用；全量回填走脚本 --apply）。
         now: 注入时钟（测试用）。
-        cfg: 运行时配置；读 ttl.meaning_anchor.surprise_bonus（D-78 第五先验权重）。
+        cfg: 运行时配置；读 ttl.meaning_anchor.surprise_bonus / weights。
     """
     now = now or _now()
     deg = _in_degree_map(conn)
     max_deg = max(deg.values()) if deg else 0
     surprise_bonus = _surprise_bonus_weight(cfg)
+    weights = _meaning_anchor_weights(cfg)
 
     where = "m.status='active'"
     if only_null:
@@ -278,6 +331,7 @@ def recompute(
             # D-78 第五先验：落库的分位/绝对值直接消费（NULL → None，不编造分数）
             surprise=(float(r["surprise"]) if r["surprise"] is not None else None),
             surprise_bonus=surprise_bonus,
+            weights=weights,
             now=now,
         )
         updates.append((m_value, str(r["memory_id"])))

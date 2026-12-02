@@ -28,7 +28,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from sgme.engine import meaning_anchor
-from sgme.engine.recall_aging import compute_ttl_multiplier, record_disposition
+from sgme.engine.recall_aging import compute_ttl_multiplier, record_disposition, resolve_params
 
 logger = logging.getLogger("sgme.engine.ttl_disposition")
 
@@ -119,6 +119,9 @@ def dispose(conn: sqlite3.Connection, cfg: dict | None = None, *, now: datetime 
     low = float(dcfg["tier_low_ratio"])
     renew_max = int(dcfg["renew_max"])
     legacy_periods = float(dcfg["legacy_renew_periods"])
+    # D-73（2026-12-02 标定）：幂律参数走 ttl.recall_aging；缺省 0.5/2/3.0
+    ra = resolve_params(cfg)
+    ra_coef, ra_base, ra_cap = ra["coefficient"], ra["base"], ra["cap"]
 
     # 阈值：分位现算（不足 3 条有锚记忆时退回等权中性 0.5 / 0.35，避免全表误判）
     hi_th, lo_th = meaning_anchor.tier_thresholds(conn, high_ratio=high, low_ratio=low)
@@ -159,11 +162,11 @@ def dispose(conn: sqlite3.Connection, cfg: dict | None = None, *, now: datetime 
         if modality in ("planned", "wished"):
             continue
 
-        # D-73 加固：有效性放大与续期共享 3× 上限（用户 10-30 拍板）
+        # D-73 加固：有效性放大与续期共享 ra_cap 上限（默认 3×；2026-12-02 标定）
         mult = 1.0 if str(row["memory_type"] or "") == "forget_request" else compute_ttl_multiplier(
-            int(row["recall_count"] or 0)
+            int(row["recall_count"] or 0), cap=ra_cap, coefficient=ra_coef, base=ra_base
         )
-        effective_ttl = ttl_days * min(mult, 1.0 + renew_count, 3.0)
+        effective_ttl = ttl_days * min(mult, 1.0 + renew_count, ra_cap)
         expire_dt = _add_days(base_dt, effective_ttl)
         if expire_dt > now:
             continue  # 0′ 未到期：不处置、不写审计

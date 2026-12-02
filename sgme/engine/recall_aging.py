@@ -4,8 +4,9 @@
 （recall_count 越大），有效期按幂律放大——热度即生命力，常被消费的记忆
 不应机械地按同一 TTL 过期出池；上限 3×，防「滚雪球式永生」。
 
-- ``compute_ttl_multiplier``：纯计算。系数 = 1 + log2(1+recall_count)*0.5，
-  截断到 cap（默认 3.0）；单调递增、有上限；recall_count<=0 归一（1.0）。
+- ``compute_ttl_multiplier``：纯计算。系数 = 1 + min(cap-1,
+  log(1+recall_count)/log(base) * coefficient)；默认 coefficient=0.5、
+  base=2、cap=3.0。单调递增、有上限；recall_count<=0 归一（1.0）。
 - ``apply_recall_aging``：读 memory_stats.recall_count 与 memories.memory_type，
   返回放大后的 ttl_days。``forget_request`` 类型**豁免**（永不放大）——
   「用户要求遗忘」的清理指令若被「记得要去删」这个动作本身续命，
@@ -13,6 +14,19 @@
 - ``ensure_ttl_disposition_table`` / ``record_disposition``：审计表
   ttl_disposition 逐次记录 TTL 处置（过期判定/续期/锚定/休眠/归档），
   供 Dream 日报与运维排查回溯「每条记忆为何活/为何死」。
+
+## 2026-12-02 标定（生产只读快照 tmp/audit_212/memory_snapshot.db）
+
+active 7,071 条中 1,116 条有 recall_count（15.78%）：p50=1、p75/p90=7、
+p99=8、max=14。按两个分位锚点反解：
+- p50=1 → 1.5×：c = 0.5 / log2(2) = 0.5
+- p90=7 → 2.5×：c = 1.5 / log2(8) = 0.5
+max=14 → 1+0.5×log2(15)=2.953 < 3.0；cap 在快照 0 条触发，只作防永生上限。
+结论：保留 coefficient=0.5 / base=2 / cap=3.0（标定报告
+`docs/eval/D-50-D-73-标定报告-20261202.md`）。
+
+边界：快照 max=14 是重建后统计被截断的结果（2026-10-30 旧分布 max=541），
+cap 的尾部行为无法在本快照验证；30 天后统计抬升需复标。
 
 边界：本模块只计算与审计，**不写 memories 表**——放大结果如何落库、
 何时与 dream._mark_expired_ttl 联动，由接线方负责（职责分离）。
@@ -26,8 +40,56 @@ from datetime import UTC, datetime
 
 logger = logging.getLogger("sgme.engine.recall_aging")
 
+#: D-73 标定后的默认参数（2026-12-02，生产只读快照）
+DEFAULT_COEFFICIENT = 0.5
+DEFAULT_BASE = 2.0
+DEFAULT_CAP = 3.0
+
+#: 标定来源与日期（verify_decisions 的存在性断言用；改参数必须同批改这里）
+CALIBRATION = {
+    "date": "2026-12-02",
+    "source": "tmp/audit_212/memory_snapshot.db",
+    "n_active": 7071,
+    "n_with_stats": 1116,
+    "p50": 1,
+    "p90": 7,
+    "max": 14,
+    "note": "p50/p90 锚点反解 coefficient=0.5；cap 在快照 0 条触发，仅作安全上限",
+}
+
 # forget_request 豁免判定依据的 memory_type 值（memories.memory_type）
 _FORGET_REQUEST_TYPE = "forget_request"
+
+
+def resolve_params(cfg: dict | None) -> dict:
+    """从运行时配置读 D-73 参数（``ttl.recall_aging``），缺省回落标定默认值。
+
+    只接受正数且 base>1；非法值一律回落默认，不猜用户意图。
+    """
+    base_cfg = {
+        "coefficient": DEFAULT_COEFFICIENT,
+        "base": DEFAULT_BASE,
+        "cap": DEFAULT_CAP,
+    }
+    if not isinstance(cfg, dict):
+        return base_cfg
+    node = ((cfg.get("ttl") or {}).get("recall_aging") or {}) if isinstance(cfg.get("ttl"), dict) else {}
+    if not isinstance(node, dict):
+        return base_cfg
+    for key in ("coefficient", "base", "cap"):
+        if key not in node:
+            continue
+        try:
+            val = float(node[key])
+        except (TypeError, ValueError):
+            continue
+        if key == "coefficient" and val > 0.0:
+            base_cfg[key] = val
+        elif key == "base" and val > 1.0:
+            base_cfg[key] = val
+        elif key == "cap" and val >= 1.0:
+            base_cfg[key] = val
+    return base_cfg
 
 # ttl_disposition 合法处置集（契约固定五值；大小写敏感，不静默纠错）
 VALID_DISPOSITIONS = frozenset({"valid_expired", "renewed", "anchor", "sleeping", "archived"})
@@ -52,23 +114,40 @@ def _now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def compute_ttl_multiplier(recall_count: int, cap: float = 3.0) -> float:
+def compute_ttl_multiplier(
+    recall_count: int,
+    cap: float = DEFAULT_CAP,
+    coefficient: float = DEFAULT_COEFFICIENT,
+    base: float = DEFAULT_BASE,
+) -> float:
     """幂律放大系数：命中越多放大越大，封顶 cap。
 
-    公式：``1 + min(cap - 1, log2(1 + recall_count) * 0.5)``。
-    锚点：n=0→1.0、n=1→1.5、n=3→2.0、n=7→2.5、n≥15→3.0（默认 cap）。
+    公式：``1 + min(cap - 1, ln(1+recall_count)/ln(base) * coefficient)``。
+    默认参数（2026-12-02 按快照 p50/p90 锚点标定）：coefficient=0.5、base=2、
+    cap=3.0。锚点：n=0→1.0、n=1→1.5、n=3→2.0、n=7→2.5、n=14→2.953、
+    n≥15→3.0（默认 cap）。
 
     Args:
         recall_count: 累计命中次数（memory_stats.recall_count；<=0 视为未命中）。
         cap: 放大上限（默认 3.0）；cap=1.0 时恒为 1.0（min 项归零）。
+        coefficient: 幂律系数（默认 0.5，须 >0）。
+        base: 对数底数（默认 2.0，须 >1）。
 
     Returns:
         float 放大系数，范围 [1.0, cap]，单调递增。
     """
     if recall_count <= 0:
         return 1.0
-    grow = math.log2(1 + recall_count) * 0.5
-    return 1.0 + min(cap - 1.0, grow)
+    try:
+        coef = float(coefficient)
+        b = float(base)
+        top = float(cap)
+    except (TypeError, ValueError):
+        coef, b, top = DEFAULT_COEFFICIENT, DEFAULT_BASE, DEFAULT_CAP
+    if coef <= 0 or b <= 1.0 or top < 1.0:
+        coef, b, top = DEFAULT_COEFFICIENT, DEFAULT_BASE, DEFAULT_CAP
+    grow = math.log(1.0 + recall_count) / math.log(b) * coef
+    return 1.0 + min(top - 1.0, grow)
 
 
 def apply_recall_aging(conn: sqlite3.Connection, memory_id: str, base_ttl_days: int) -> dict:
