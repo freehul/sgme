@@ -365,12 +365,16 @@ def test_t201_persona_and_fact_unrestricted(cfg):
     assert l2_extraction.violation_counts()["episodic_degraded"] == 0
 
 
-def test_t201_degradation_survives_refine_file_normalization(raw_dir, mem_conn, session_conn, cfg):
+def test_t201_degradation_survives_refine_file_normalization(raw_dir, mem_conn, session_conn, cfg, monkeypatch):
     """全链回归（照 B147 先例）：降级后的维度能穿过 refine 归一化层存活到落库前。
 
     B147 教训：归一化层手写字段白名单曾漏 facts → 生产全库静默丢弃。
     本用例守住「_validate_item 的维度修正不会被归一化层吃掉」。
     """
+    from sgme.engine import route_guard
+
+    # 本测试验证归一化链，与守卫无关——enforce 默认下夹具会被 R3 丢弃，隔离
+    monkeypatch.setattr(route_guard, "_read_cfg", lambda: ("shadow", dict.fromkeys(route_guard.ALL_RULES, True)))
     fid = _setup_raw_file(raw_dir, session_conn, file_id="t201-episodic")
     body = json.dumps([
         {"content": "用户今天把 D 盘 45 个目录整理成 33 个",

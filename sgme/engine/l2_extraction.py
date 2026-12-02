@@ -656,12 +656,226 @@ def _validate_item(item: Any, dimensions: list[dict]) -> dict | None:
 _parse_item = _validate_item
 
 
+# ---------- T-485 解析层确定性兜底（v031 冒烟实证，2026-12-02） ----------
+# 背景（tmp/eval_v031/smoke_v031.json）：q3s8 两个词法先验提示词治不了——
+# ① 裸任务标题被写成已完成；② 单句多事实被强行合并成一个单元。
+# 提示词管引导、代码管兜底：这里加两道**确定性**后处理，不引入任何 LLM 调用。
+
+#: 任务标题动词（content 必须以这些词开头才可能是「裸任务标题」）
+_TASK_TITLE_VERBS = ("完成", "实现", "修复", "解决", "对账", "收口")
+#: 工单号（T-482 / B-257 / D-30；全角/半角括号不影响正文匹配）
+_TICKET_NO_RE = re.compile(r"[TBD]-\d+")
+#: 结果词白名单：出现任一即视为「已有结果/结论」，不再强制 planned。
+#: 这是**词法**白名单，不做语义判断——「未通过」同样命中「通过」，
+#: 故「完成 T-482：三次对照未通过，不切」保持原样（T-485 明确要求）。
+_RESULT_WORD_RE = re.compile(
+    # 结果词白名单。负向环视排除条件从句：「通过后/通过就/通过前」是条件不是结果；
+    # 「不通过」仅当后接「就」时是条件，否则（如「三次对照不通过」）是结果。
+    # 注意 (?![后就前]) 是字符类负向环视，不是字面序列——写 (?!后就前) 会形同虚设。
+    r"已完成|已通过|未通过|实测|通过(?![后就前])|不通过(?!就)|passed|✅|已落地|已提交"
+)
+
+_TASK_PLANNED_NOTE = "task_planned_postprocess"
+_MULTI_FACT_UNRESOLVED_NOTE = "multi_fact_unresolved"
+
+#: 多事实连接词：出现任一才尝试拆分（避免把普通逗号句整片切开）
+_MULTI_FACT_CONNECTOR_RE = re.compile(r"另外|还有|同时|也|以及|并修复|＋|\+")
+#: 分句边界字符（中英文逗号/分号/句号/加号；括号内的不算，见 `_split_clauses`）
+_CLAUSE_SEPS = "，,；;。＋+"
+#: 拆出的子句去掉承接连词前缀（「另外还有4.9万条…」→「4.9万条…」）
+_CLAUSE_LEAD_RE = re.compile(r"^(?:另外|还有|同时|此外|以及|并且|而且)\s*")
+#: 独立谓词的词法信号（只求确定性，不求语言学完备；子句还须 ≥8 字）
+_PREDICATE_RE = re.compile(
+    r"完成|实现|修复|解决|对账|收口|构建|回填|通过|失败|落地|提交|核对|记账|部署|"
+    r"更新|新增|删除|添加|移除|启动|停止|运行|测试|验证|检查|处理|支持|使用|"
+    r"改成|改为|切换|切\s*active|有了|好了|计划|准备|需要|打算|未|待"
+)
+
+#: 拆句最短子句长度（T-485：<8 字视为信息不足，整条不拆转待审）
+_MIN_CLAUSE_CHARS = 8
+
+
+def _item_content(item: dict) -> str:
+    """取待判定正文：校验后的 item 用 ``content``，原始 2.0 单元用 ``main_event.content``。"""
+    raw = item.get("content")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    main = item.get("main_event")
+    if isinstance(main, dict) and isinstance(main.get("content"), str):
+        return str(main.get("content")).strip()
+    return ""
+
+
+def _append_note(item: dict, note: str) -> None:
+    """追加 notes 标记（已有内容保留，不覆盖；重复标记幂等）。"""
+    prev = str(item.get("notes") or "").strip()
+    if note in prev:
+        return
+    item["notes"] = f"{prev} | {note}" if prev else note
+
+
+def _enforce_task_planned(item: dict) -> dict:
+    """裸任务标题强制 ``modality=planned``（T-485 实现一）。
+
+    判据（纯词法、确定性）：
+    1. content 以任务动词开头（完成/实现/修复/解决/对账/收口）；
+    2. 含工单号 ``T-\\d+`` / ``B-\\d+`` / ``D-\\d+``（全角半角括号均适用）；
+    3. 整句不含结果词（含「未通过」——它包含「通过」，词法白名单一律放过）。
+
+    只强制 modality，不动 derivation：``VALID_DERIVATION`` 只有
+    fact/reconstructed/inferred，没有 planned 合法值；硬塞非法值会被
+    ``_normalize_enum`` 回落 fact，反而抹掉模型原值。
+
+    防误伤（两条硬边界）：
+    - 无工单号的一般陈述句（「我完成了晨跑五公里」）不动；
+    - 已含结果词的标题（「完成 T-482：三次对照未通过」）不动。
+
+    幂等：已是 planned 直接返回，拆句后再次经过本函数不会重复打标。
+    """
+    content = _item_content(item)
+    if not content:
+        return item
+    if str(item.get("modality") or "").strip().lower() == "planned":
+        return item
+    if not content.startswith(_TASK_TITLE_VERBS):
+        return item
+    if not _TICKET_NO_RE.search(content):
+        return item
+    if _RESULT_WORD_RE.search(content):
+        return item
+    item["modality"] = "planned"
+    # 标记（route_reason 是 2.0 既有字段；不新建落库列，避免白名单四连锁）
+    item["route_reason"] = item.get("route_reason") or _TASK_PLANNED_NOTE
+    logger.info("T-485 裸任务标题强制 planned: %s", content[:60])
+    return item
+
+
+def _split_unit(item: dict, content: str) -> dict:
+    """按子句复制出一个独立单元（T-485 实现二）。
+
+    - 除 content 外字段照复制（route/dimensions 不在本层动，分流派生交给
+      route_derive 层）；
+    - occurred_at 保持原值（同一句里的事实共享时间锚）；
+    - facts 不复制（原三元组属于合并句，拆开后无法确定归属；保留会重复计入）；
+    - ``l2_facts_json`` 是 facts 的序列化镜像，同步清空；
+    - ``_l2_unit`` 是原单元建边用的 ephemeral 元数据，拆分后不再对应原单元，
+      保留会在 L3 建出错误 belongs_to/causes 边，故丢弃。
+    """
+    new = copy.deepcopy(item)
+    if isinstance(new.get("content"), str) or "main_event" not in new:
+        new["content"] = content
+    main = new.get("main_event")
+    if isinstance(main, dict):
+        main["content"] = content
+    new["facts"] = []
+    new.pop("l2_facts_json", None)
+    # W01 单元上下文键在 l2_edges.UNIT_META_KEY（ephemeral，仅进程内传递）：
+    # 拆分后一条原单元对应多条记忆，保留会让 L3 按原 main_content 建错边，故丢弃。
+    from sgme.engine.l2_edges import UNIT_META_KEY
+
+    new.pop(UNIT_META_KEY, None)
+    # 拆出的单条事实默认不进待审队列（needs_review 字段在 1.x item 里可能缺席，
+    # 这里补齐 0 使拆分结果与 2.0 路径同形）
+    new.setdefault("needs_review", int(item.get("needs_review") or 0))
+    return new
+
+
+def _split_clauses(content: str) -> list[str]:
+    """按**顶层**分句边界切分（括号内的逗号不是边界，避免误拆补充说明）。
+
+    实测（v031 冒烟 ERR-MERGE-4IN1 第二单元）：
+    「还有4.9万条向量待回填（计划，尚未执行）」按裸正则切会把括号里的逗号
+    当成边界，切出 5 字的残句 → 误判 needs_review。括号内的逗号属于同一事实
+    的补充说明，必须在深度 0 才切。
+    """
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in content:
+        if ch in "（(【[":
+            depth += 1
+        elif ch in "）)】]":
+            depth = max(0, depth - 1)
+        if ch in _CLAUSE_SEPS and depth == 0:
+            out.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    out.append("".join(buf))
+    return [p for p in (part.strip() for part in out) if p]
+
+
+def _split_multi_fact(item: dict) -> list[dict]:
+    """单句多事实按分句拆分；拆不干净则打 ``needs_review=1``（T-485 实现二）。
+
+    规则：
+    - content 含连接词（另外/还有/同时/也/以及/并修复/＋/+）才尝试；
+    - 按标点/加号切分句，每个子句须 ≥8 字且含独立谓词词法信号；
+    - 全部合格 → 拆成多个单元，origin 丢弃（所有子句都被新单元覆盖）；
+    - 任一子句不合格 → 不拆，原 item 标 needs_review=1 + notes 记
+      ``multi_fact_unresolved``，进 D-30 待审队列（不丢、不进主注入）。
+
+    边界：连接词只出现在**单子句内部**（如「L3记账修复也好了」的「也」、
+    「完成文档核对并修复12处」的「并修复」）时，没有可确定的分句边界，
+    不视为合并多事实——除非存在强分隔符「＋/+」，那本身就是显式分隔。
+
+    幂等：拆出的子句已去掉承接连词前缀；单子句再进本函数不会重复拆。
+    """
+    content = _item_content(item)
+    if not content or not _MULTI_FACT_CONNECTOR_RE.search(content):
+        return [item]
+    clauses = [
+        _CLAUSE_LEAD_RE.sub("", part.strip()).strip(" ：:、")
+        for part in _split_clauses(content)
+    ]
+    clauses = [c for c in clauses if c]
+    if len(clauses) < 2:
+        # 没有分句边界：强分隔符（＋/+）出现却切不出两段 → 拆不了，转待审；
+        # 否则只是单句里带了「也/并修复」，不是合并多事实，不动。
+        if not re.search(r"[＋+]", content):
+            return [item]
+        item["needs_review"] = 1
+        _append_note(item, _MULTI_FACT_UNRESOLVED_NOTE)
+        logger.info("T-485 单句多事实无法拆分，转待审: %s", content[:60])
+        return [item]
+    bad = [c for c in clauses if len(c) < _MIN_CLAUSE_CHARS or not _PREDICATE_RE.search(c)]
+    if bad:
+        item["needs_review"] = 1
+        _append_note(item, _MULTI_FACT_UNRESOLVED_NOTE)
+        logger.info(
+            "T-485 单句多事实无法拆分（子句过短/无谓词 %d/%d），转待审: %s",
+            len(bad), len(clauses), content[:60],
+        )
+        return [item]
+    units = [_split_unit(item, clause) for clause in clauses]
+    logger.info("T-485 单句多事实拆分 %d → %d 条: %s", len(clauses), len(units), content[:60])
+    return units
+
+
+def _postprocess_items(items: list[dict]) -> list[dict]:
+    """对解析结果跑 T-485 两道确定性后处理（先强制 planned，再拆多事实）。
+
+    顺序有意：先定任务标题的 modality，拆分出的单元复制该值——避免拆完再判
+    时子句前缀（「另外还有…」）破坏任务句式匹配。
+    """
+    out: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        _enforce_task_planned(item)
+        out.extend(_split_multi_fact(item))
+    return out
+
+
 def parse_extraction_output(text: str, dimensions: list[dict]) -> list[dict]:
     """解析 L1 输出为记忆列表。
 
     严格 JSON 数组 + 字段校验。失败抛 RefineError。
     语言判定不在这里做：块级守门（`_lang_mismatch`）与逐条剔除
     （`_drop_lang_drift_items`）都在提取链里、按「重试优先」的顺序执行。
+
+    T-485：校验通过后跑 `_postprocess_items`（裸任务标题强制 planned +
+    单句多事实拆分/待审），两道都是纯规则、零 LLM。
     """
     try:
         data = _extract_json_array(text)
@@ -672,7 +886,7 @@ def parse_extraction_output(text: str, dimensions: list[dict]) -> list[dict]:
         v = _parse_item(item, dimensions)
         if v is not None:
             result.append(v)
-    return result
+    return _postprocess_items(result)
 
 
 #: L0 会话文本里的工具段（`# <ts> tool` 起，到下一个 `# <ts> <role>` 之前）
@@ -1481,7 +1695,11 @@ def _parse_extraction_output(
             parse_scene_output(text, dimensions, unit_key_prefix=unit_key_prefix),
             dimensions,
         )
+        # T-485：2.0 默认路径不过 parse_extraction_output，后处理必须在这里补挂，
+        # 否则两道兜底只在 SGME_L2_SCHEMA=1 的 1.x 路径生效（生产默认路径死代码）。
+        items = _postprocess_items(items)
     else:
+        # 1.x 解析器内部已跑 _postprocess_items，此处不再重复（避免二次拆句）
         items = parse_extraction_output(text, dimensions)
     return _apply_route_guard(items)
 

@@ -171,8 +171,10 @@ def test_schema_switch_defaults_to_1_x(monkeypatch):
 
 
 def test_schema_switch_2_0_parses_2_0_payload(monkeypatch):
-    from sgme.engine import l2_extraction
+    from sgme.engine import l2_extraction, route_guard
 
+    # 本测试验证 schema 切换解析，与守卫无关——enforce 默认下夹具会被 R3 丢弃，隔离
+    monkeypatch.setattr(route_guard, "_read_cfg", lambda: ("shadow", dict.fromkeys(route_guard.ALL_RULES, True)))
     monkeypatch.setenv("SGME_L2_SCHEMA", "2.0")
     payload = json.dumps(_unit(), ensure_ascii=False)
     items = l2_extraction._parse_extraction_output(payload, DIMS)
