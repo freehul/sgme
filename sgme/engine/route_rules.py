@@ -95,11 +95,11 @@ ROUTE_VALUES: tuple[str, ...] = (
 )
 
 #: D21-29：discard 的四个冻结来源（V2.2 §3.4）——机器锁，超出即 PENDING_ROUTE。
-#: 值 = `decide_route` 返回的 route_reason；`forget_request` / `near_duplicate` 由
-#: 规则层后续接线（S0 / 近重复拦截），此处先登记来源，禁止在别处新造 discard 原因。
+#: 值 = `decide_route` 返回的 route_reason；`forget_request` 已由 T-472 在 S0 接线，
+#: `near_duplicate` 由近重复拦截接线；此处登记来源，禁止在别处新造 discard 原因。
 DISCARD_REASONS: frozenset[str] = frozenset({
     "state_not_longterm",   # 来源 1：type=state（一次性中间态）
-    "forget_request",       # 来源 2：用户明确要求忘记（S0，T-451 接线中）
+    "forget_request",       # 来源 2：用户明确要求忘记（S0，T-472 已接线）
     "near_duplicate",       # 来源 3：近重复且被隔离（相似度 ≥0.92 且主条存在）
     "no_information",       # 来源 4：无信息量块（四条字符级判据全不命中）
 })
@@ -313,6 +313,35 @@ def _discard(reason: str, confidence: float) -> tuple[str, str, float]:
     return ("discard", reason, confidence)
 
 
+def _is_forget_request(item: dict) -> bool:
+    """S0 软遗忘判据（D-68 / T-472）：任一显式信号成立即遗忘请求。
+
+    覆盖三种来路，避免只认一种键造成「L2 已判、规则层不认」：
+
+    1. ``memory_type == "forget_request"``：L2 解析后的主路径（``_validate_item``
+       在 forget.topic/kind 非空时强制改类型）；
+    2. ``forget`` 字典里 topic/kind 非空：模型原样输出、尚未归一化时；
+    3. ``forget_topic`` / ``forget_kind`` 列：已落库行做 shadow 对比时。
+
+    空占位 ``{"topic": None, "kind": None}`` 不算（模型习惯性填写，D-68 两次
+    实测都踩过）；``type`` 也接受 ``forget_request``——``routing._shadow_item``
+    会用 memory_type 兜底填充 type。
+    """
+    if str(item.get("memory_type") or "").strip().lower() == "forget_request":
+        return True
+    if str(item.get("type_axis") or item.get("type") or "").strip().lower() == "forget_request":
+        return True
+    forget = item.get("forget")
+    if isinstance(forget, dict) and any(
+        str(forget.get(k) or "").strip() for k in ("topic", "kind")
+    ):
+        return True
+    return bool(
+        str(item.get("forget_topic") or "").strip()
+        or str(item.get("forget_kind") or "").strip()
+    )
+
+
 def decide_route(item: dict) -> tuple[str, str, float]:
     """零 LLM 判定一条候选信息的六值路由（B-1 唯一判定流程，见模块 docstring）。
 
@@ -322,7 +351,9 @@ def decide_route(item: dict) -> tuple[str, str, float]:
             - ``type_axis`` / ``type``（str）：2.1 五值或 2.0 七值，type_axis 优先；
             - ``scope``（str）：user / agent / project / none；
             - ``tags`` / ``dimensions``（list[str] | str）：标签（ideas / projects / tasks）；
-            - ``speaker`` / ``source_role`` / ``role``（str）：说话方（assistant 科普判定）。
+            - ``speaker`` / ``source_role`` / ``role``（str）：说话方（assistant 科普判定）；
+            - ``memory_type`` / ``forget`` / ``forget_topic`` / ``forget_kind``：软遗忘
+              信号（S0 短路，见 ``_is_forget_request``）。
 
     Returns:
         ``(route, reason, confidence)`` 三元组：
@@ -341,6 +372,12 @@ def decide_route(item: dict) -> tuple[str, str, float]:
     content = str(item.get("content") or "").strip()
     if not content:
         return (PENDING_ROUTE, "empty_content", 0.5)
+
+    # Ⓢ S0 软遗忘短路（T-472）：用户明确要求忘记 → 直接 discard（来源 2）。
+    # 必须排在 ideas / state / 全部形态判据之前——遗忘请求是用户指令，
+    # 任何标签或类型都不能把它放回长期池；规则层直接判，不依赖 L2 兜底。
+    if _is_forget_request(item):
+        return _discard("forget_request", 0.95)
 
     tags = _collect_tags(item)
     type_axis = _normalize_type(item.get("type_axis") or item.get("type"))

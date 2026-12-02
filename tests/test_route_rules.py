@@ -255,6 +255,56 @@ def test_any_negation_hit_goes_pending():
     assert route == PENDING_ROUTE and reason == "unclassified"
 
 
+# ---------- T-472：S0 软遗忘请求短路（来源 2）----------
+
+def test_forget_request_memory_type_discards_at_s0():
+    """memory_type=forget_request 在规则层直接 discard，不再依赖 L2/LLM 兜底。"""
+    route, reason, conf = decide_route({
+        "memory_type": "forget_request",
+        "content": "用户要求不再主动提及某主题（内容已按遗忘请求处理）",
+    })
+    assert route == "discard" and reason == "forget_request"
+    assert conf >= 0.9
+
+
+def test_forget_payload_with_topic_discards_at_s0():
+    """结构化 forget.topic / forget.kind 非空 → 遗忘请求（空占位不算）。"""
+    route, reason, _ = decide_route({
+        "content": "用户要求不再主动提及某主题",
+        "forget": {"topic": "前公司名称", "kind": "detail"},
+    })
+    assert route == "discard" and reason == "forget_request"
+
+
+def test_forget_topic_column_discards_at_s0():
+    """落库行只有 forget_topic/forget_kind 两列时也要认（shadow 对比路径）。"""
+    route, reason, _ = decide_route({
+        "content": "用户要求不再主动提及某主题",
+        "forget_topic": "某个话题",
+    })
+    assert route == "discard" and reason == "forget_request"
+
+
+def test_empty_forget_placeholder_is_not_forget_request():
+    """模型习惯性填 {'topic': None, 'kind': None} 的空占位不是遗忘请求。"""
+    route, reason, _ = decide_route({
+        "type": "semantic", "scope": "user",
+        "content": "用户偏好全程中文沟通",
+        "forget": {"topic": None, "kind": None},
+    })
+    assert route == "memory" and reason == "semantic_bound"
+
+
+def test_forget_request_wins_over_ideas_and_state():
+    """S0 先于 ① ideas / ② state：遗忘请求绝不能因标签或类型被放回长期池。"""
+    for item in (
+        {"memory_type": "forget_request", "tags": ["ideas"], "content": "用户不想再提这个想法"},
+        {"memory_type": "forget_request", "type_axis": "state", "content": "用户要求忘记刚才的偏好"},
+    ):
+        route, reason, _ = decide_route(item)
+        assert route == "discard" and reason == "forget_request", item
+
+
 # ---------- 非法输入不抛 ----------
 
 def test_invalid_inputs_return_pending_not_raise():

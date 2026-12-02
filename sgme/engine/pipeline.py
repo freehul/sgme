@@ -317,6 +317,10 @@ def _fallback_direct_store(
             m.get("ttl_days"),
             m.get("dimension_ids", m.get("dimensions", [])),
             dimensions,
+            memory_type=m.get("memory_type"),
+            # T-475：降级直存同样按 type_axis 分层（与 _store_memory 同口径）
+            type_axis=m.get("type_axis"),
+            type_axis_days=(cfg.get("ttl") or {}).get("type_axis_days"),
         )
         mid = memory_dao.insert_memory(
             mem_conn,

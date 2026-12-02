@@ -81,10 +81,13 @@ CERTAINTY_VALUES: tuple[str, ...] = ("inferred", "reported", "confirmed")
 #: 2.0 存量 → 2.1 值。``tentative``（含糊/未确认）与 ``discussing``（讨论中）在语义上
 #: 都属「未印证」；``probable`` 是文档里出现过的第四种写法，同归 ``inferred``。
 #: ``confirmed`` 同名同义 → 不写进映射（原样返回即正确）。
+#: ``stated`` 是 v029 起提示词侧的新输入（用户明确说出）→ ``reported``（T-471）；
+#: 正常写侧已在 l2_extraction 归一到 reported，这里兜历史/旁路写入值。
 CERTAINTY_ALIASES: dict[str, str] = {
     "tentative": "inferred",
     "discussing": "inferred",
     "probable": "inferred",
+    "stated": "reported",
 }
 
 

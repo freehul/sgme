@@ -93,6 +93,14 @@ ARMS: dict[str, dict] = {
         "prescreen": {"vector_top_k": 50, "dimension_top_n": 50},
         "prompt_pin": {"l1_conflict": "v005"},
     },
+    "baseline_v006": {
+        # T-482（2026-12-02）：v004 切 v006 的对照臂。v006 新增 confirm /
+        # pending_evidence 六动作与「CONFIRM 先于近重复」判定；按 B257 需
+        # ≥3 次重复对照（固定 greedy）后才能切 active。
+        "note": "对照：l1_conflict 钉版 v006（六动作：confirm / pending_evidence）",
+        "prescreen": {"vector_top_k": 50, "dimension_top_n": 50},
+        "prompt_pin": {"l1_conflict": "v006"},
+    },
     "baseline_v004": {
         # 提示词改版的**对照臂**：把 l1_conflict 钉回改动前快照 v004，
         # 其余与 baseline 完全相同。用途：量化「v005 加了一行转义约束」对裁决的影响
@@ -155,6 +163,18 @@ def build_cfg(arm: dict, *, embed_base_url: str, embed_model: str,
         # 保留生产链（含其 throttle/timeout 规则），只确保链存在
         if not (cfg.get("llm", {}).get("chains", {}) or {}).get("refinement"):
             raise RuntimeError("基线 cfg 缺少 refinement 链，无法用 cloud 后端")
+        # 评测快速降级（T-482）：agnes 免费账户 429 后单节点重试 2 次≈白等 10s/批，
+        # 一次 41 批就跑成小时级。评测要测提示词差异而非重试策略，故每节点只
+        # 尝试 1 次（max_retries=1）即按生产链序降级；**实际 provider 逐批记录**，
+        # 混染仍可诊断。
+        cfg.setdefault("llm", {}).setdefault("rules", {})["max_retries"] = 1
+        # T-482（2026-12-02 用户指示）：并行泳道也在打 agnes，免费档持续 429；
+        # 三次对照改用 zhipu 主位（llm.yaml 第二级 glm-4-flash-250414），
+        # 其余节点顺序不变、仍保留全链自动回落。仅评测期生效（环境变量控制）。
+        primary = os.environ.get("SGME_EVAL_REFINE_PRIMARY", "").strip().lower()
+        if primary:
+            chain = cfg["llm"]["chains"]["refinement"]
+            chain.sort(key=lambda n: 0 if str(n.get("provider", "")).lower() == primary else 1)
     else:
         cfg.setdefault("llm", {})["chains"] = {
             "refinement": [_local_refine_node(refine_base_url, refine_model),
@@ -175,6 +195,12 @@ def build_cfg(arm: dict, *, embed_base_url: str, embed_model: str,
         "fallbacks": [],
     }
     cfg.setdefault("l3_adjudicate", {}).setdefault("prescreen", {}).update(arm.get("prescreen", {}))
+    # --no-vector 必须真的关掉向量预筛：此前只关 search.vector.enabled，
+    # 而 `_build_prescreened_candidates` 仍会调 embed → 端点不可达时按
+    # fallback=skip_conflict 清空候选、整批短路 store，一次 LLM 都不调
+    # （T-482 三次对照首跑踩到，51 批全成 store）。
+    if not use_vector:
+        cfg["l3_adjudicate"]["prescreen"]["enabled"] = False
     # 关闭与本次对照无关的旁路（减少噪声：查重隔离、语义边写库）
     for k, v in (arm.get("l15_extra") or {}).items():
         cfg["l3_adjudicate"][k] = v

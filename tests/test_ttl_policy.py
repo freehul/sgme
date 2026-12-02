@@ -103,3 +103,103 @@ def test_l15_store_memory_wires_memory_type(mem_conn_and_cfg):
         "SELECT ttl_days FROM memories WHERE memory_id=?", (mid,)
     ).fetchone()
     assert row[0] == EPISODIC_MAX_TTL_DAYS
+
+
+# ---------- T-475：按 type_axis 分层（§10.11 TTL 按 type 分层） ----------
+
+def test_type_axis_semantic_never_expires():
+    """semantic（绑情境的事实/偏好）不随时间衰减，只被 supersede。"""
+    assert backfill_ttl(None, ["status"], DIMS, memory_type="fact",
+                        type_axis="semantic") is None
+    assert backfill_ttl(None, ["goals"], DIMS, memory_type="persona",
+                        type_axis="semantic") is None
+
+
+def test_type_axis_episodic_keeps_dimension_rules():
+    """episodic 仍按维度 TTL（status 7 / focus 30 / 静态维 30 上限）。"""
+    assert backfill_ttl(None, ["status"], DIMS, memory_type="episodic",
+                        type_axis="episodic") == 7
+    assert backfill_ttl(None, ["focus"], DIMS, memory_type="episodic",
+                        type_axis="episodic") == 30
+    assert backfill_ttl(None, ["skills"], DIMS, memory_type="episodic",
+                        type_axis="episodic") == EPISODIC_MAX_TTL_DAYS
+    # type_axis 优先于 memory_type：fact + episodic 轴也走 30 上限，而不是静态 90
+    assert backfill_ttl(None, ["skills"], DIMS, memory_type="fact",
+                        type_axis="episodic") == EPISODIC_MAX_TTL_DAYS
+
+
+def test_type_axis_procedural_and_convention_never_expire_by_time():
+    """procedural 走证据门控、convention 走版本替换——都不按时间淘汰。"""
+    for axis in ("procedural", "convention"):
+        assert backfill_ttl(None, ["status"], DIMS, type_axis=axis) is None
+        assert backfill_ttl(None, ["goals"], DIMS, type_axis=axis) is None
+
+
+def test_explicit_ttl_still_wins_over_type_axis():
+    """记忆级显式 ttl_days 永远优先（分层只在推导时生效）。"""
+    assert backfill_ttl(14, ["status"], DIMS, memory_type="episodic",
+                        type_axis="semantic") == 14
+    assert backfill_ttl(14, ["status"], DIMS, type_axis="convention") == 14
+
+
+def test_type_axis_unknown_or_missing_falls_back_to_legacy():
+    """未分层（type_axis 缺失/未知/state）时行为不变：按 memory_type + 维度。"""
+    assert backfill_ttl(None, ["status"], DIMS, memory_type="fact") == 7
+    assert backfill_ttl(None, ["status"], DIMS, memory_type="fact", type_axis="状态") == 7
+    assert backfill_ttl(None, ["status"], DIMS, memory_type="fact", type_axis="state") == 7
+
+
+def test_type_axis_table_override_and_validation():
+    """配置表可覆盖：整数=固定天数、inherit=随维度、None=不过期；非法值忽略。"""
+    table = {
+        "semantic": 45,
+        "episodic": "inherit",
+        "procedural": None,
+        "convention": "bogus",
+    }
+    assert backfill_ttl(None, ["status"], DIMS, type_axis="semantic",
+                        type_axis_days=table) == 45
+    assert backfill_ttl(None, ["status"], DIMS, type_axis="episodic",
+                        type_axis_days=table) == 7
+    assert backfill_ttl(None, ["status"], DIMS, type_axis="procedural",
+                        type_axis_days=table) is None
+    # 非法值 → 回落旧行为，不当成 0 天立即过期
+    assert backfill_ttl(None, ["status"], DIMS, memory_type="fact",
+                        type_axis="convention", type_axis_days=table) == 7
+
+
+def test_config_exposes_type_axis_ttl_table():
+    """配置层：ttl.type_axis_days 缺省表必须可读，且与设计 §10.11 一致。"""
+    from sgme.config import load_config
+
+    table = load_config()["ttl"]["type_axis_days"]
+    assert table["semantic"] is None
+    assert table["episodic"] == "inherit"
+    assert table["procedural"] is None
+    assert table["convention"] is None
+
+
+def test_l15_store_memory_wires_type_axis(mem_conn_and_cfg):
+    """l3_adjudicate._store_memory 必须把 type_axis 传进 TTL 推导（不是只在单测里）。"""
+    conn, cfg = mem_conn_and_cfg
+    from sgme.engine.l3_adjudicate import _store_memory
+
+    mid = _store_memory(
+        conn,
+        {"content": "用户的 NAS 部署了 SGME", "memory_type": "fact",
+         "type_axis": "semantic", "priority": 60, "time_velocity": "static",
+         "dimensions": ["status"]},
+        cfg["dimensions"], cfg=cfg,
+    )
+    ttl = conn.execute("SELECT ttl_days FROM memories WHERE memory_id=?", (mid,)).fetchone()[0]
+    assert ttl is None, "semantic 轴不得被 status 的 7d 维度 TTL 拉下水"
+
+    mid2 = _store_memory(
+        conn,
+        {"content": "2026-09-20 部署了新版本网关", "memory_type": "fact",
+         "type_axis": "episodic", "priority": 60, "time_velocity": "static",
+         "dimensions": ["skills"]},
+        cfg["dimensions"], cfg=cfg,
+    )
+    ttl2 = conn.execute("SELECT ttl_days FROM memories WHERE memory_id=?", (mid2,)).fetchone()[0]
+    assert ttl2 == EPISODIC_MAX_TTL_DAYS

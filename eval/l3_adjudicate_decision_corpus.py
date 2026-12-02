@@ -19,6 +19,10 @@
    使 prescreen 上限（`vector_top_k` / `dimension_top_n`）**真的会卡住**——
    池太小时 50/50 与 30/30 无差异，B2 的效果就测不出来。
 
+> 2026-12-02：D21-20 删除 `tech_stack` / `environment` 维度、D21-33 移除 `ideas`
+> 维度后，语料里的旧标签分别改为 `focus` / `goals`（语义近邻），否则空库灌池时
+> memory_tags 外键直接失败，L1.5 对照器跑不起来（T-482 三次对照首跑踩到）。
+
 数据卫生：内容全部为通用假值（无真实路径/主机/姓名）。
 """
 
@@ -86,7 +90,7 @@ POOL: list[dict[str, Any]] = [
     {
         "memory_id": "pool-0003",
         "content": "用户的主力开发机是 Win11，显卡 16GB 显存",
-        "dimension_ids": ["tech_stack"],
+        "dimension_ids": ["focus"],
         "memory_type": "fact",
         "priority": 60,
         "updated_day": 63,
@@ -123,7 +127,7 @@ POOL: list[dict[str, Any]] = [
             "共享权重、语音合成与语音识别各自独立；图像生成工具通过 extra_model_paths "
             "配置文件挂载该仓库作为模型来源；模型目录已从系统盘迁移到外置数据盘"
         ),
-        "dimension_ids": ["tech_stack"],
+        "dimension_ids": ["focus"],
         "memory_type": "fact",
         "priority": 55,
         "updated_day": 67,
@@ -189,7 +193,7 @@ BATCHES: list[dict[str, Any]] = [
         "new_memories": [
             {
                 "content": "用户的主力开发机内存是 32GB，外接双 4K 显示器",
-                "dimension_ids": ["tech_stack"],
+                "dimension_ids": ["focus"],
                 "memory_type": "fact",
             }
         ],
@@ -207,7 +211,7 @@ BATCHES: list[dict[str, Any]] = [
                     "配置文件挂载该仓库作为模型来源；模型目录已迁移到独立数据盘，"
                     "并新增了语音识别子目录用于本地转写"
                 ),
-                "dimension_ids": ["tech_stack"],
+                "dimension_ids": ["focus"],
                 "memory_type": "fact",
             }
         ],
@@ -252,7 +256,7 @@ _FAMILIES: list[tuple[str, str, str, str | None, str]] = [
      "用户喝黑咖啡，不加糖不加奶", "用户喝咖啡"),
     ("skip_journal", "habits", "skip",
      "用户每晚睡前写 5 分钟日记", "用户有写日记的习惯"),
-    ("skip_podcast_idea", "ideas", "skip",
+    ("skip_podcast_idea", "goals", "skip",
      "用户想做一档讲本地模型部署的播客", "用户想做内容创作"),
     ("skip_reading_goal", "goals", "skip",
      "用户计划今年读完 24 本书", "用户想多读书"),
@@ -272,7 +276,7 @@ _FAMILIES: list[tuple[str, str, str, str | None, str]] = [
     ("update_bread", "habits", "update",
      "用户会做面包",
      "用户会做欧包，用天然酵种，基本每周烤一次"),
-    ("update_notes", "ideas", "update",
+    ("update_notes", "goals", "update",
      "用户用双链笔记软件记笔记",
      "用户用双链笔记软件记笔记，已积累 3000 条并建了主题索引页"),
     ("update_travel_plan", "goals", "update",
@@ -292,7 +296,7 @@ _FAMILIES: list[tuple[str, str, str, str | None, str]] = [
     ("merge_leave_status", "status", "merge",
      "用户最近在休假，八月中旬才恢复工作",
      "用户休假期间不处理工作消息，手机常年免打扰"),
-    ("merge_display", "tech_stack", "merge",
+    ("merge_display", "focus", "merge",
      "用户的外接显示器是双 4K 27 寸，一台 144Hz、一台标准刷新率",
      "用户的显示器用双屏气动支架，桌面走线走理线槽收纳"),
     ("merge_backup", "habits", "merge",
@@ -318,7 +322,7 @@ _FAMILIES: list[tuple[str, str, str, str | None, str]] = [
      "用户在技术社区里常用的笔名是「山雾」"),
     ("store_skills_swim", "skills", "store", None,
      "用户会游泳，自由泳能连续游 1500 米"),
-    ("store_ideas_newsletter", "ideas", "store", None,
+    ("store_ideas_newsletter", "goals", "store", None,
      "用户想办一份讲本地模型部署的邮件通讯"),
     ("store_goals_trip", "goals", "store", None,
      "用户计划明年去冰岛自驾环岛一圈"),

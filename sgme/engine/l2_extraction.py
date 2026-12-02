@@ -53,7 +53,20 @@ DOMAIN_TYPE_ALIASES = {
     "experience": "经验", "event": "经验", "episodic": "经验",
     "idea": "想法", "thought": "想法", "plan": "想法", "consideration": "想法",
 }
-VALID_CERTAINTY = {"confirmed", "tentative", "discussing"}
+#: 2.1 写侧 certainty 三值（附录 E-2，有序 inferred < reported < confirmed）。
+#: v029 起提示词输出 ``stated|inferred``：stated=用户明确说出 → reported；
+#: inferred=推断 → 保留。启动模型若仍吐 2.0 旧值（tentative/discussing），
+#: 按「未印证」归一到 inferred（T-471，2026-12-02——此前 VALID_CERTAINTY 仍是
+#: 2.0 三值，v029 的 stated/inferred 被整批回落 confirmed，生产 346/346 全错）。
+VALID_CERTAINTY = {"confirmed", "reported", "inferred"}
+
+#: certainty 输入别名 → 2.1 三值（写侧归一用，不是读侧枚举表）
+CERTAINTY_INPUT_ALIASES = {
+    "stated": "reported",
+    "tentative": "inferred",
+    "discussing": "inferred",
+    "probable": "inferred",
+}
 
 # ---- 2.1 白名单九字段（2026-11-25，WP7 QA 缺陷 D1）----
 # 白名单四连锁的**第一环**：L1 输出解析必须把这些字段带进 item，否则下游
@@ -425,6 +438,23 @@ def _normalize_enum(raw: Any, valid: set[str], default: str) -> str:
     return v if v in valid else default
 
 
+def _normalize_certainty(raw: Any) -> str:
+    """certainty 输入归一（T-471）：先做别名映射，再校验 2.1 三值。
+
+    别名表覆盖 v029 的 ``stated``（→ reported）与 2.0 存量的
+    ``tentative`` / ``discussing`` / ``probable``（→ inferred）；``confirmed`` /
+    ``inferred`` 原样通过。缺失/未知仍按既有口径回落 ``confirmed``。
+
+    为什么单一入口：2.0 单元级（本模块 ``_validate_item``）与 2.1 事实级
+    （``l2_extract`` 拆条）各有一处 certainty 归一，两处都调本函数，
+    杜绝「一处修了、另一处仍塌缩」。
+    """
+    v = str(raw or "").strip().lower()
+    return _normalize_enum(
+        CERTAINTY_INPUT_ALIASES.get(v, v), VALID_CERTAINTY, "confirmed"
+    )
+
+
 def _enforce_forget_content(
     content: str, memory_type: str, forget_raw: Any
 ) -> tuple[str, dict | None]:
@@ -606,7 +636,7 @@ def _validate_item(item: Any, dimensions: list[dict]) -> dict | None:
         # ---- 2.0 schema（D-66）：缺省一律归一，不因字段缺失丢整条 ----
         "type": _normalize_fact_type(item.get("type"), memory_type, item.get("modality")),
         "subject": _normalize_subject(item.get("subject")),
-        "certainty": _normalize_enum(item.get("certainty"), VALID_CERTAINTY, "confirmed"),
+        "certainty": _normalize_certainty(item.get("certainty")),
         "derivation": _normalize_enum(item.get("derivation"), VALID_DERIVATION, "fact"),
         "modality": _normalize_enum(item.get("modality"), VALID_MODALITY, "unknown"),
         # 2.1：先别名归一（skill_candidate→skill 等），不在六值内 → None（落 memory 池）

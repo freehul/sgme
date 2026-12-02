@@ -279,6 +279,31 @@ def test_build_cfg_local_backend_replaces_chain():
     assert providers == ["lmstudio_local", "rule"]
 
 
+def test_build_cfg_no_vector_really_disables_prescreen():
+    """--no-vector 必须关掉 prescreen（否则 embed 不可达时整批短路 store）。
+
+    T-482 三次对照首跑踩到：只关 search.vector.enabled 不够，
+    `_build_prescreened_candidates` 仍调 embed，fallback=skip_conflict 清空候选，
+    41 批全部零 LLM 调用。
+    """
+    cfg = H.build_cfg(H.ARMS["baseline"], embed_base_url="http://127.0.0.1:1/v1",
+                      embed_model="m", refine_base_url="http://127.0.0.1:1/v1",
+                      refine_model="mm", use_vector=False)
+    assert cfg["l3_adjudicate"]["prescreen"]["enabled"] is False
+
+
+def test_build_cfg_cloud_primary_override_keeps_full_chain(monkeypatch):
+    """T-482 用户指示：评测期可把 zhipu 提为主位，但全链节点一个不少。"""
+    monkeypatch.setenv("SGME_EVAL_REFINE_PRIMARY", "zhipu")
+    cfg = H.build_cfg(H.ARMS["baseline"], embed_base_url="http://127.0.0.1:1/v1",
+                      embed_model="m", refine_base_url="http://127.0.0.1:1/v1",
+                      refine_model="mm", use_vector=False, refine_backend="cloud")
+    providers = [n.get("provider") for n in cfg["llm"]["chains"]["refinement"]]
+    assert providers[0] == "zhipu", providers
+    assert {"agnes", "siliconflow", "rule"} <= set(providers), providers
+    assert cfg["llm"]["rules"]["max_retries"] == 1
+
+
 def test_summarize_costs_reports_providers():
     """必须披露实际 provider——否则「生产模型对照」可能其实是 rule 兜底却看不出来。"""
     arm = _arm("cand", {}, runs=[

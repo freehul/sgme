@@ -194,6 +194,15 @@ dream:
   archive_days: 90
   report_dir: data/reports/
 ttl:
+  # T-475 / 设计总纲 §10.11：TTL 按 type_axis 分层（2026-12-02）。
+  # inherit = 随 memory_type + 维度默认（旧行为）；null = 不按时间淘汰；
+  # 正整数 = 固定天数。state 由 route S0 判 discard，不在此表另造规则；
+  # 2.0 中文七值/缺失类型自动回落旧行为。
+  type_axis_days:
+    semantic: null
+    episodic: inherit
+    procedural: null
+    convention: null
   # D-52 / D-50（2026-11-04）：TTL 到期五档处置与意义锚。
   # 阈值用分位而非绝对分（9.11.4：等权 M 的 p10–max 仅 0.268–0.865）。
   disposition:

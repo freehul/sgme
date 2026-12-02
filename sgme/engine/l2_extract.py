@@ -315,8 +315,7 @@ def _flatten_unit(
             extra={
                 "type": ftype or None,
                 "subject": l2_extraction._normalize_subject(fact.get("subject")),
-                "certainty": l2_extraction._normalize_enum(
-                    fact.get("certainty"), l2_extraction.VALID_CERTAINTY, "confirmed"),
+                "certainty": l2_extraction._normalize_certainty(fact.get("certainty")),
                 # 2026-11-02 修复：原先写死 fact/done，从不读模型输出——导致
                 # 「计划下周出差」被记成已发生（modality=done），闸门 A 永远无输入。
                 # 现在逐 fact 取模型值，缺失/非法才回落 fact/unknown（D-43 双轴正交）。
@@ -351,7 +350,10 @@ def _flatten_unit(
         extra={
             "type": _unit_axis_type(unit),
             "subject": "self",
-            "certainty": "confirmed",
+            # T-471：单元级 certainty 是 v029 的 stated/inferred 入口。此前硬编码
+            # confirmed，即使 VALID_CERTAINTY 修好也会被这里吞掉（主干是多数记忆的
+            # 落点，生产 346/346 全 confirmed 的直接原因之一）。
+            "certainty": l2_extraction._normalize_certainty(unit.get("certainty")),
             # 主干两轴取 unit 内 facts 的众数（主干是整段会话的摘要，两轴应代表
             # 这批事实的整体性质）；无 facts 时回落 fact/unknown。
             # need_review=1（降级待审）一律标 inferred——宁可漏注入不可错断言；

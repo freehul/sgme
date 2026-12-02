@@ -135,3 +135,25 @@ def test_shadow_stats_keys_always_present(mem_conn, cfg):
     assert stats2["shadow_total"] == 0
     assert stats2["shadow_agree"] == 0
     assert stats2["shadow_mismatch"] == 0
+
+
+# ---------- 5. T-472 遗忘请求 shadow 口径 ----------
+
+
+def test_shadow_forget_request_agrees_with_actual_discard(mem_conn, cfg):
+    """落库 forgot_request 行（memory_type/forget_topic 两列）→ 规则层判 discard。
+
+    此前 `_shadow_item` 不传 forget 信号，规则层会把「用户要求忘记」判成
+    memory/constraint，污染 shadow 不一致率；T-472 接线后应 agree。
+    """
+    memories = [
+        _memory(
+            "m-forget", route="discard", memory_type="forget_request",
+            content="用户要求不再主动提及某主题（内容已按遗忘请求处理）",
+            forget_topic="某个话题", forget_kind="detail",
+        ),
+    ]
+    stats = routing_mod.dispatch_after_persist(memories, mem_conn, cfg)
+    assert stats["shadow_total"] == 1
+    assert stats["shadow_agree"] == 1
+    assert stats["shadow_mismatch"] == 0

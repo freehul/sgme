@@ -914,11 +914,15 @@ def build_batches(
 # ---------- TTL 回填（T-205：收敛到 ttl_policy 单一实现，防两份漂移） ----------
 
 def _backfill_ttl(ttl_days: int | None, dimension_ids: list[str], dimensions: list[dict],
-                  memory_type: str | None = None) -> int | None:
-    """委托 ``ttl_policy.backfill_ttl``（C2 语义：episodic/fact 按 v0.4 案 A 变体）。"""
+                  memory_type: str | None = None, type_axis: str | None = None,
+                  type_axis_days: dict | None = None) -> int | None:
+    """委托 ``ttl_policy.backfill_ttl``（C2 语义 + T-475 type_axis 分层）。"""
     from sgme.engine.ttl_policy import backfill_ttl
 
-    return backfill_ttl(ttl_days, dimension_ids, dimensions, memory_type=memory_type)
+    return backfill_ttl(
+        ttl_days, dimension_ids, dimensions, memory_type=memory_type,
+        type_axis=type_axis, type_axis_days=type_axis_days,
+    )
 
 
 # ---------- F1 近似查重：配置读取与校验（L1.5 P1，T-167 词法扩展） ----------
@@ -1586,6 +1590,9 @@ def _store_memory(
         new_mem.get("dimension_ids", new_mem.get("dimensions", [])),
         dimensions,
         memory_type=new_mem.get("memory_type"),
+        # T-475：type_axis 分层（配置缺省时 ttl_policy 用内置默认表）
+        type_axis=new_mem.get("type_axis"),
+        type_axis_days=((cfg or {}).get("ttl") or {}).get("type_axis_days"),
     )
     if sources_override is not None:
         sources = list(sources_override)

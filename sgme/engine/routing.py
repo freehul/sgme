@@ -114,9 +114,15 @@ def _shadow_item(memory: dict[str, Any]) -> dict[str, Any]:
         "content": memory.get("content"),
         "type_axis": memory.get("type_axis"),
         "type": memory.get("type") or memory.get("memory_type"),
+        "memory_type": memory.get("memory_type"),
         "scope": memory.get("scope"),
         "tags": memory.get("dimension_ids") or memory.get("tags") or [],
         "speaker": memory.get("speaker"),
+        # T-472：软遗忘信号要在 shadow 对比里同样生效（否则规则层判 discard、
+        # 实际 route=memory 的差异会被误记成规则误判）。forget 字典不在库里，
+        # 落库行靠 forget_topic/forget_kind 两列回溯。
+        "forget_topic": memory.get("forget_topic"),
+        "forget_kind": memory.get("forget_kind"),
     }
 
 
