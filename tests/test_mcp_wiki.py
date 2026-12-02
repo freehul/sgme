@@ -105,6 +105,26 @@ def test_mcp_wiki_pages_category_filter(mcp):
     assert [p["page_id"] for p in data["pages"]] == ["p2"]
 
 
+def test_mcp_wiki_pages_draft_queue(mcp):
+    """D21-23：W4 经 MCP 写入落 draft；status='draft' 可取到待审队列，默认 active 不含。"""
+    text, _ = _call(mcp, "wiki_page_add", {
+        "title": "MCP 综合结论", "content": "跨文档归纳草案 muunique",
+        "origin": {"session_ids": ["sess_mcp"]},
+        "references": [{"type": "url", "value": "https://example.com/m"}],
+        "derived_from": ["p1", "p2"],
+    })
+    data = json.loads(text)
+    assert data["pending_review"] is True and data["page_status"] == "draft"
+    pid = data["page_id"]
+
+    active = json.loads(_call(mcp, "wiki_pages", {})[0])
+    assert pid not in [p["page_id"] for p in active["pages"]]
+
+    drafts = json.loads(_call(mcp, "wiki_pages", {"status": "draft"})[0])
+    assert pid in [p["page_id"] for p in drafts["pages"]]
+    assert drafts["total"] == 1
+
+
 def test_mcp_wiki_page_detail(mcp):
     """wiki_page 详情：含正文全文，剔除分词列。"""
     text, _ = _call(mcp, "wiki_page", {"page_id": "p1"})

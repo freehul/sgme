@@ -300,7 +300,8 @@ def list_wiki_pages(
 ):
     """wiki 页面列表（updated_at 降序；category/status 可选过滤）。
 
-    status: active（默认，只返 active）/ all（含 superseded 历史）/ superseded。
+    status: active（默认，只返 active）/ all（含 superseded 历史）/ superseded /
+    draft（W4 待审队列：D21-23 起 W4 综合结论先落 draft，人审 promote 才 compiled）。
     total 跟随 status 过滤，与返回集一致——修复此前 total 报全表 579、
     而 active 仅 160 导致「翻不到尾页」的误导（B113）。
     """
@@ -454,6 +455,11 @@ def create_wiki_page(
     page_id 由「标题 slug + 内容哈希」自动生成；同 title+content 重复提交 →
     命中同一 page_id 更新（status=updated），不重复建页。
     写入后立即可被 /v1/wiki/search 检索（FTS 触发器 + 幂等 init 兜底）。
+
+    W4 待审（D21-23，V2.2 §5.3.3）：``derived_from`` 非空 = W4 综合结论
+    （agent 自己归纳的跨文档结论），**一律落 status='draft' 待审**，响应带
+    ``pending_review=true`` / ``page_status='draft'``；待审队列 =
+    ``GET /v1/wiki/pages?status=draft``，人审 ``POST .../promote`` 后才进主库检索。
     """
     from sgme.operations.wiki import create_page as create_page_operation
 
@@ -498,6 +504,10 @@ def promote_wiki_page(
 
     只接受 draft → active；已 active 的重复调用返回 promoted=false（幂等）；
     superseded 历史页不许复活（会打乱取代链）→ 409。
+
+    W4 待审（D21-23）：W4 综合结论在此 compiled——``reviewer`` 落
+    ``updated_by`` 留审批人（时间走 updated_at），同 title+category 的其它
+    active 旧页在过审这一刻才置 superseded（写入时待审页不碰主库）。
     """
     from sgme.data import wiki_dao
 

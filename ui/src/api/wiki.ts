@@ -47,6 +47,16 @@ export function exportWikiPage(pageId: string) {
   return api.get<string>(`/v1/wiki/pages/${pageId}/export`)
 }
 
+// ---------- POST /v1/wiki/pages/{id}/promote（人审转正） ----------
+// D21-23：W4 综合结论先落 status='draft' 待审，人审通过后 draft → active（compiled）。
+// 只接受 draft → active；已 active 重复调用 promoted=false（幂等）；superseded 400。
+export function promoteWikiPage(pageId: string, reviewer?: string) {
+  return api.post<{ page_id: string; promoted: boolean; status_before: string; status: string; reviewer?: string | null }>(
+    `/v1/wiki/pages/${pageId}/promote`,
+    reviewer ? { reviewer } : {},
+  )
+}
+
 // ---------- POST /v1/wiki/pages（T-55 wiki 直接写入，不走提炼） ----------
 // 2.1 出处铁律（§5.3.1）：origin.session_ids ≥1 或 source_url / source_file
 // 三者至少其一，否则 422 ERR_WIKI_ORIGIN_REQUIRED。

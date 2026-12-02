@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { createWikiPage, exportWikiPage, getWikiPage, listWikiPages, type WikiPage } from '../../api/wiki'
+import { createWikiPage, exportWikiPage, getWikiPage, listWikiPages, promoteWikiPage, type WikiPage } from '../../api/wiki'
 import { ApiError } from '../../api/client'
 import { renderMarkdown, collapseBlankLines } from '../../utils/markdown'
 
@@ -102,6 +102,18 @@ async function doExport(p: WikiPage) {
   }
 }
 
+// D21-23：W4 待审页人审放行（draft → active/compiled）。审批人记 webui（单人自用实例）。
+async function doPromote(p: WikiPage) {
+  error.value = ''
+  try {
+    const res = await promoteWikiPage(p.page_id, 'webui')
+    if (!res.promoted) error.value = `未转正（当前状态 ${res.status_before}）`
+    await load()
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.message : String(e)
+  }
+}
+
 async function create() {
   if (!newTitle.value.trim() || !newContent.value.trim()) return
   // 出处铁律前端校验：三选一必填（与服务端 422 同口径，提前拦截）
@@ -169,6 +181,7 @@ watch(() => route.query.page_id, (pid) => {
           状态
           <select v-model="statusFilter" @change="offset = 0; load()">
             <option value="active">active（当前）</option>
+            <option value="draft">draft（待审）</option>
             <option value="all">全部（含历史）</option>
             <option value="superseded">superseded（旧版）</option>
           </select>
@@ -192,6 +205,8 @@ watch(() => route.query.page_id, (pid) => {
         <p class="content line-clamp-2">{{ collapseBlankLines(p.description || p.content) }}</p>
         <div class="meta">
           <span>更新 {{ new Date(p.updated_at).toLocaleString() }}</span>
+          <span v-if="p.status === 'draft'" class="dim-tag">待审</span>
+          <button v-if="p.status === 'draft'" class="btn btn-sm btn-primary" @click.stop="doPromote(p)">通过审核</button>
           <button class="btn btn-sm" @click.stop="doExport(p)">导出 HTML</button>
         </div>
       </div>

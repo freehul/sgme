@@ -44,10 +44,28 @@ ERR_WIKI_ORIGIN_REQUIRED = "ERR_WIKI_ORIGIN_REQUIRED"  # → HTTP 422（入口�
 
 _TIME_KINDS = ("stated", "ingested")
 
+# SGME 2.1 §5.3.3（D21-23）：W4 综合结论是**唯一需要人工审核的来源**，必须先进
+# 「待审」状态再 compiled。复用既有草稿态（status='draft'）而不是另建
+# wiki_outputs 表——设计状态机 `outputs(draft) → compiled` 的 outputs 阶段与
+# research_pass/routing 的 draft 待审机制同构，检索侧两条路都只认 active，
+# 草稿天然不进主库视图（见 data/wiki_dao.promote_page 的转正口径）。
+WIKI_PENDING_STATUS = "draft"
+
 
 def _now_iso() -> str:
     """UTC ISO 8601 时间戳（与 wiki_dao._now_iso 同格式，避免引私有成员）。"""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_w4(derived_from: list[str] | None) -> bool:
+    """W4 来源判定（§5.3.1 来源类型表 / §5.3.3 页面元数据）。
+
+    W4 = agent 自己归纳的跨文档结论，出处字段为
+    ``origin.session_ids[] + references[] + derived_from[]``——三者中
+    ``derived_from``（由哪些页 / 资料归纳而来）是 W4 独有标记，非空即 W4。
+    W1（委托调研）/ W2（外部资料）/ W3（会话产物）都不带 derived_from。
+    """
+    return bool([str(x).strip() for x in (derived_from or []) if str(x).strip()])
 
 
 def _has_origin(
@@ -265,6 +283,14 @@ def create_page(
     conflict（§5.3.1 {a, b, reason}）：两页结论冲突时由调用方传入，落
     conflict_json，**不阻塞落库**（并存 + 进人工）。
 
+    W4 待审通道（D21-23，V2.2 §5.3.3，2026-12-02）：``derived_from`` 非空即
+    W4（agent 自己归纳的跨文档结论，唯一需要人工审核的来源）。W4 写入一律落
+    ``status='draft'``（= 设计状态机的 outputs 阶段）——待审队列 =
+    ``list_pages(status='draft')``，检索侧只认 active 故不泄漏；人审
+    ``POST /v1/wiki/pages/{page_id}/promote`` 才转 compiled（active）。
+    配套口径：待审页**不** supersede 同题 active 旧页（取代延到过审时）；
+    已过审的同内容页重放只追出处、不降级回待审；已 superseded 页不因重放复活。
+
     分类 + 标签组织（2.1 §5.3.2 口径不变，本层不做改造）：category 单值树形
     路径照旧（一页只属一类，目录导航/面包屑）；tags 多值扁平照旧（跨类检索、
     项目关联 project:SGME）。
@@ -293,7 +319,9 @@ def create_page(
     from sgme.refinery.output import _gen_page_id  # 与提炼链路 page_id 格式一致
 
     page_id = _gen_page_id(title, content)
-    exists = wiki_dao.get_page(conn, page_id) is not None
+    existing_page = wiki_dao.get_page(conn, page_id)
+    exists = existing_page is not None
+    pending = _is_w4(derived_from)  # W4：待审（D21-23）
     # 本次新增出处（references 显式 + 旧口径 source_url/source_file 合成）
     append_refs = _synth_refs(references, source_url, source_file)
     sids = [str(s) for s in ((origin or {}).get("session_ids") or []) if s]
@@ -308,10 +336,39 @@ def create_page(
         effective_origin["references"], append_refs
     )
 
+    # W4 待审页重放（D21-23）：已过审的同内容页只追出处、不降级回待审；
+    # 已 superseded 的历史页不因重放复活（否则会打乱取代链，与 promote 口径一致）。
+    if pending and existing_page is not None:
+        current_status = str(existing_page.get("status") or "")
+        if current_status == "active":
+            ap = wiki_dao.append_origin(
+                conn, page_id, append_refs,
+                session_ids=sids or None,
+                derived_from=derived_from,  # 归纳来源同样并集，重放不丢
+            )
+            return OperationResult.succeed({
+                "page_id": page_id,
+                "status": "origin_appended",
+                "page_status": "active",
+                "pending_review": False,
+                "page_version": ap["page_version"],
+                "references": ap["references"],
+                "derived_from": ap["derived_from"],
+            })
+        if current_status == "superseded":
+            return OperationResult.succeed({
+                "page_id": page_id,
+                "status": "noop",
+                "page_status": "superseded",
+                "pending_review": False,
+                "reason": "页面已 superseded，W4 重放不复活（需另立新结论再由人审放行）",
+            })
+
     # 同事实二次入库（§4.3）：同 title+category 的 active 页已存在且内容相同
     # → 出处追加（references 去重合并 + version+1），不覆盖结论、不建新页。
     # （page_id 相同 ⇒ exists 为真，同样走本分支：正文不动，只追出处。）
-    old_page = wiki_dao.find_active_same_title(conn, title, category)
+    # W4 待审页不参与：未审结论不得把出处追加进主库 active 页。
+    old_page = None if pending else wiki_dao.find_active_same_title(conn, title, category)
     if old_page is not None and (old_page.get("content") or "") == content:
         ap = wiki_dao.append_origin(
             conn, old_page["page_id"], append_refs,
@@ -327,8 +384,9 @@ def create_page(
     # supersession（方案 v0.3 §5.1）：存在「同 category + 同 title」的 active 旧页且
     # content 不同（page_id 由 title+content 哈希决定，content 不同 ⇒ page_id 不同）→
     # 新页为新版本（新 page_id），旧页置 status='superseded' + supersedes=新 page_id。
+    # W4 待审页不触发：未审结论不得提前顶掉线上页，取代延到人审 promote 时（D21-23）。
     superseded = None
-    if not exists and old_page is not None and old_page["page_id"] != page_id:
+    if not pending and not exists and old_page is not None and old_page["page_id"] != page_id:
         wiki_dao.mark_superseded(conn, old_page["page_id"], page_id)
         superseded = old_page["page_id"]
 
@@ -342,13 +400,17 @@ def create_page(
         occurred_val = occurred_at or _now_iso()
     effective_origin.pop("stated_at", None)  # 内部兜底字段不落 origin_json
 
+    # W4 强制待审（D21-23）：未经人审不得 compiled（=active）。调用方显式传
+    # status='active' 也不放行——把「要求被改写」写进返回值，不静默吞掉。
+    effective_status = WIKI_PENDING_STATUS if pending else status
+
     wiki_fts.init_wiki_fts(conn)  # 幂等：触发器先就位，插入即索引
     wiki_dao.insert_page(
         conn, page_id,
         title=title, content=content,
         category=category, tags=tags,
         source_type=source_type, source_url=source_url, source_file=source_file,
-        description=description, author=author, status=status, supersedes=supersedes,
+        description=description, author=author, status=effective_status, supersedes=supersedes,
         # 知识库 2.0（D-62 / §5.1）：分类归一、页型/标题行/指纹、修订史首条快照
         updated_by=author or "system",
         revision_summary="页面创建（直接写入）",
@@ -359,7 +421,13 @@ def create_page(
         occurred_at=occurred_val,
         time_kind=time_kind_val,
     )
-    result = {"page_id": page_id, "status": "updated" if exists else "created"}
+    result: dict[str, Any] = {"page_id": page_id, "status": "updated" if exists else "created"}
+    if pending:
+        result["page_status"] = WIKI_PENDING_STATUS
+        result["pending_review"] = True
+        if status and status != WIKI_PENDING_STATUS:
+            result["requested_status"] = status
+            result["status_forced"] = True
     if superseded is not None:
         result["superseded"] = superseded
     return OperationResult.succeed(result)

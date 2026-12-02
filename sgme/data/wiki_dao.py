@@ -207,6 +207,7 @@ def append_origin(
     session_id: str | None = None,
     *,
     session_ids: list[str] | None = None,
+    derived_from: list[str] | None = None,
 ) -> dict:
     """出处追加（§4.3 / D21-30 / 用户裁定③）：references 合并去重 + version+1。
 
@@ -215,6 +216,8 @@ def append_origin(
       references 数量天然就是「被印证了几次」）；
     - 同 type+value 不重复追加（``_merge_references``）；
     - session_id / session_ids 并入 session_ids[]（去重），页版本 +1；
+    - derived_from（W4 归纳来源 page_id 数组，D21-23）：传入时与旧值取并集，
+      不丢新的归纳来源（已过审 W4 页重放只追出处，归纳来源同样要追）；
     - 不写 wiki_revisions（修订史只记结论变更，出处追加不算）。
 
     Args:
@@ -223,15 +226,17 @@ def append_origin(
         new_references: 新出处列表（[{"type": "url"|"file"|..., "value": ..., "ts"?}]）。
         session_id: 单个来源会话（兼容单值调用方）。
         session_ids: 多个来源会话（批量追加时用，与 session_id 取并集）。
+        derived_from: W4 归纳来源 page_id 数组（可选，与旧值并集）。
 
     Returns:
-        {page_id, page_version, references}（合并去重后的完整 references）。
+        {page_id, page_version, references, derived_from}（合并去重后的完整值）。
 
     Raises:
         ValueError: 页面不存在。
     """
     row = conn.execute(
-        "SELECT origin_json, page_version FROM wiki_pages WHERE page_id=?", (page_id,)
+        "SELECT origin_json, derived_from, page_version FROM wiki_pages WHERE page_id=?",
+        (page_id,),
     ).fetchone()
     if row is None:
         raise ValueError(f"页面不存在: {page_id}")
@@ -250,13 +255,25 @@ def append_origin(
             sids.append(str(s))
     rec["session_ids"] = sids
     rec["references"] = merged
+    old_derived = _load_json_obj(row["derived_from"], [])
+    old_derived = old_derived if isinstance(old_derived, list) else []
+    new_derived = [str(x) for x in (derived_from or []) if str(x).strip()]
+    derived_merged = list(dict.fromkeys([str(x) for x in old_derived] + new_derived))
     version = int(row["page_version"] or 1) + 1
     conn.execute(
-        "UPDATE wiki_pages SET origin_json=?, page_version=?, updated_at=? WHERE page_id=?",
-        (json.dumps(rec, ensure_ascii=False), version, _now_iso(), page_id),
+        "UPDATE wiki_pages SET origin_json=?, derived_from=?, page_version=?, updated_at=? "
+        "WHERE page_id=?",
+        (json.dumps(rec, ensure_ascii=False),
+         json.dumps(derived_merged, ensure_ascii=False) if derived_merged else None,
+         version, _now_iso(), page_id),
     )
     conn.commit()
-    return {"page_id": page_id, "page_version": version, "references": merged}
+    return {
+        "page_id": page_id,
+        "page_version": version,
+        "references": merged,
+        "derived_from": derived_merged,
+    }
 
 
 def get_origin(conn: sqlite3.Connection, page_id: str) -> dict | None:
@@ -678,22 +695,42 @@ def promote_page(conn: sqlite3.Connection, page_id: str, reviewer: str | None = 
     只接受 draft → active 这一条转移：已 active 的重复转正返回 False（幂等），
     已 superseded 的不许复活（历史页转正会打乱取代链）。
 
+    W4 待审（D21-23，2026-12-02）：W4 综合结论的草稿在此 compiled——
+    - 审批留痕：``reviewer`` 写 ``updated_by``（时间走 updated_at），不新增列；
+    - 取代在过审之后发生：同 title + 同 category 的其它 active 页置
+      status='superseded' + supersedes=本页。写入时待审页不碰主库
+      （operations/wiki.create_page 已把 supersession 延到这一步），否则未审
+      结论会提前顶掉线上页。
+
     Returns:
         True = 本次真的从 draft 转成 active；False = 不存在 / 状态不是 draft。
     """
     row = conn.execute(
-        "SELECT status FROM wiki_pages WHERE page_id = ?", (page_id,)
+        "SELECT status, title, category FROM wiki_pages WHERE page_id = ?", (page_id,)
     ).fetchone()
     if row is None or str(row[0] or "") != "draft":
         return False
+    title, category = row[1], row[2]
     cur = conn.execute(
-        "UPDATE wiki_pages SET status='active', updated_at=? WHERE page_id=? AND status='draft'",
-        (_now_iso(), page_id),
+        "UPDATE wiki_pages SET status='active', updated_at=?, "
+        "updated_by=COALESCE(?, updated_by) WHERE page_id=? AND status='draft'",
+        (_now_iso(), reviewer or None, page_id),
     )
-    if cur.rowcount and cur.rowcount > 0:
-        conn.commit()
-        return True
-    return False
+    if not (cur.rowcount and cur.rowcount > 0):
+        return False
+    # 过审后取代同题旧页（category IS ?：SQLite 的 null-safe 等值）
+    siblings = conn.execute(
+        "SELECT page_id FROM wiki_pages WHERE status='active' AND title=? "
+        "AND page_id != ? AND category IS ?",
+        (title, page_id, category),
+    ).fetchall()
+    for s in siblings:
+        conn.execute(
+            "UPDATE wiki_pages SET status='superseded', supersedes=? WHERE page_id=?",
+            (page_id, s[0]),
+        )
+    conn.commit()
+    return True
 
 
 def delete_page(conn: sqlite3.Connection, page_id: str) -> bool:
