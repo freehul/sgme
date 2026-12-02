@@ -1042,6 +1042,62 @@ def list_memories_by_dimension(
     return [dict(r) for r in cur.fetchall()]
 
 
+# ---------- 角色流水（3.0 卡片化 §30.8 第 3 步 / 待立号-2） ----------
+
+ROLE_STREAM_DEFAULT_LIMIT = 8
+ROLE_STREAM_MAX_LIMIT = 50
+
+
+def list_role_stream(
+    conn: sqlite3.Connection,
+    role_id: str,
+    *,
+    limit: int = ROLE_STREAM_DEFAULT_LIMIT,
+) -> list[dict]:
+    """读取某角色的最近 N 条「角色流水」（按事件时刻正序返回）。
+
+    口径（待立号-2）：角色流水 = ``memories`` 中 ``scope='agent'`` 且
+    ``owner_role_id=角色 id`` 的条目；**物理隔离**，不与 user 作用域混读。
+    只取 ``status='active'``、非遗忘请求、未标待审的条目——待审/已遗忘内容
+    不该在装配时进角色嘴里。
+
+    返回字段：memory_id / content / memory_type / type_axis / occurred_at /
+    created_at。老库缺 2.1 列（scope/owner_role_id）时直接返回空列表，让上层
+    静默回退到旧载体，不因迁移未跑而炸装配。
+    """
+    role = str(role_id or "").strip()
+    if not role:
+        return []
+    cols = table_columns(conn, "memories")
+    if not {"scope", "owner_role_id"} <= cols:
+        return []
+    limit = max(1, min(int(limit or ROLE_STREAM_DEFAULT_LIMIT), ROLE_STREAM_MAX_LIMIT))
+    where = [
+        "scope = 'agent'",
+        "owner_role_id = ?",
+        "content IS NOT NULL",
+        "trim(content) != ''",
+    ]
+    args: list = [role]
+    if "status" in cols:
+        where.append("status = 'active'")
+    if "memory_type" in cols:
+        where.append("COALESCE(memory_type, '') != 'forget_request'")
+    if "needs_review" in cols:
+        where.append("COALESCE(needs_review, 0) = 0")
+    sql = (
+        "select memory_id, content, memory_type, type_axis, occurred_at, created_at "
+        "from memories where " + " and ".join(where) +
+        " order by coalesce(occurred_at, created_at) desc, created_at desc, memory_id desc "
+        "limit ?"
+    )
+    args.append(limit)
+    rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+    # 查询按「最近」倒序取 N 条；渲染按时间正序（旧→新），读起来是人物的时间线。
+    rows.reverse()
+    return rows
+
+
 # ---------- route 消费（2.0 D-67） ----------
 
 

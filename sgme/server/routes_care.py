@@ -17,6 +17,7 @@
 - POST   /v1/admin/roles/{role_id}/metrics       真实感指标记录（D-74，服务端重算）
 - GET    /v1/admin/roles/{role_id}/evolution     演化层读取（设计 4.2；缺文件 200 空结构）
 - POST   /v1/admin/roles/{role_id}/evolution     演化层追加一条（kind 白名单）
+- POST   /v1/admin/roles/{role_id}/experience    角色流水追加（scope=agent / 待立号-2）
 
 v0.1：业务逻辑全部下沉 ``sgme.operations.care``，本函数只做协议翻译。
 """
@@ -129,7 +130,7 @@ def assemble_role(
 ):
     """角色沟通提示词装配（换皮不换芯）：system_prompt + persona + 画像 + 关怀策略。
 
-    inject_mode 可选（daily/full 等模板名）：带上则附加用户画像块（零物化）。
+    inject_mode 兼容开关：非空即附加默认 I1/I2/I3 三层画像（模板名不再生效）。
     render=true 时替换 ``{{char}}``/``{{user}}`` 宏（user_name 缺省「你」）——
     适配器历史上都没做这层拼接，导致宏直接进模型、用户可见「早安，{{user}}。」。
     """
@@ -296,6 +297,36 @@ def append_role_evolution(
     body 为扁平契约：kind + 条目字段；服务端按 kind 校验必填/多余字段。
     """
     return run_operation(care_operation.post_evolution, role_id, payload.model_dump())
+
+
+# ---------- POST /v1/admin/roles/{role_id}/experience（待立号-2 角色流水） ----------
+
+class RoleExperienceRequest(BaseModel):
+    """角色流水追加请求体：一条第一人称经历（≤200 字）。"""
+
+    content: str
+    occurred_at: str | None = None   # 事件发生时刻（ISO；缺省=落库时刻）
+    source_ref: str | None = None    # 可选来源标识（会话/文件），只留溯源用
+
+
+@router.post("/v1/admin/roles/{role_id}/experience")
+def record_role_experience(
+    role_id: str,
+    payload: RoleExperienceRequest,
+    request: Request,
+    _: str = Depends(require_agent_key),
+):
+    """角色流水追加（代理侧最小写入钩子）。
+
+    ``scope=agent`` + ``owner_role_id=role_id`` 落 memories，**不写角色卡**；
+    装配侧 ``assemble`` 优先读这些条目作为「近期经历」。角色不存在 →
+    ERR_NOT_FOUND；空内容/超 200 字 → ERR_INVALID_ARGS。
+    """
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    return run_operation(
+        care_operation.record_role_experience, role_id, payload.content, mem_conn,
+        occurred_at=payload.occurred_at, source_ref=payload.source_ref,
+    )
 
 
 # ---------- 关怀信号（T-36） ----------
