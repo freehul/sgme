@@ -25,8 +25,10 @@ import json
 import logging
 import math
 import random
+import re
 import sqlite3
 import time
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1031,6 +1033,159 @@ def _confirm_exact_duplicate(
         return existing
     return None
 
+
+# ---------- confirm/update 归一化兑底（T-483，2026-12-03） ----------
+
+#: 冲突比对归一化：空白/中英标点一律去除（保留 ``/ _ :`` 等路径/时间/标识符字符）。
+_CONFLICT_PUNCT_RE = re.compile(
+    r"[\s，。！？、；\"'“”‘’（）()\[\]{}<>《》!?,.;·…—]+"
+)
+#: MSYS 风格盘符路径（/d/work）与 Windows 风格（D:\work）统一为 d:/work。
+_MSYS_DRIVE_RE = re.compile(r"(?<![A-Za-z0-9])/([A-Za-z])/")
+
+#: 严格超集判定：归一化后候选完整出现在新正文中，且多出的内容 ≥ 该字符数。
+#: 4 是「无信息量差异（的/了/标点）」与「真实增量（数量/时间/范围/属性）」的经验分界；
+#: 真实锚点 update_notes 多出 16 字符，远高于该线。
+RECONCILE_SUPERSET_MIN_EXTRA = 4
+
+#: 等价判定：新正文的字符二元组 ≥ 90% 出现在候选里，且候选二元组 ≥ 80% 出现在新正文里。
+#: 实测标定（v006 锚点）：C2 = 95.2% / 85.1%（等价），C3 = 97.7% / 95.6%（等价）；
+#: 真增量样本 escape_path = 69.0% / 87.9%（不满足），update_notes 超集 = 51.6% / 100%。
+RECONCILE_EQUIV_MIN_COVER_NEW = 0.90
+RECONCILE_EQUIV_MIN_COVER_CAND = 0.80
+
+#: 兑底改判计数（进程内，仅日志/观测；不新增库表/列）。
+RECONCILE_STATS: Counter = Counter()
+
+
+def _norm_conflict_content(text: str | None) -> str:
+    """归一化冲突比对正文（确定性，零 LLM）：
+
+    - NFKC：全角→半角；
+    - 反斜杠→正斜杠，MSYS 盘符写法 ``/d/work`` 与 ``D:\\work`` 统一为 ``d:/work``；
+    - 去空白、中英标点，英文小写；保留 ``/ _ :`` 等路径/时间/标识符字符。
+
+    仅用于「同一事实」的关系判定，不改变任何落库正文。
+    """
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    s = s.replace("\\", "/")
+    s = _MSYS_DRIVE_RE.sub(r"\1:/", s)
+    s = _CONFLICT_PUNCT_RE.sub("", s)
+    return s.lower()
+
+
+def _conflict_bigrams(text: str) -> set[str]:
+    """字符二元组集合（长度 1 的文本退化为单字符集）。"""
+    if not text:
+        return set()
+    return {text[i:i + 2] for i in range(len(text) - 1)} or {text}
+
+
+def _digit_tokens(text: str) -> tuple[str, ...]:
+    """提取数字串（数量/时间/版本变化 = 增量，等价判定必须一致）。"""
+    return tuple(re.findall(r"\d+(?:\.\d+)?", text))
+
+
+def _is_strict_superset(new_norm: str, cand_norm: str) -> bool:
+    """归一化后候选完整出现在新正文里，且多出的内容达到最小增量长度。"""
+    if not cand_norm:
+        return False
+    return (
+        cand_norm in new_norm
+        and (len(new_norm) - len(cand_norm)) >= RECONCILE_SUPERSET_MIN_EXTRA
+    )
+
+
+def _is_conflict_equivalent(new_norm: str, cand_norm: str) -> bool:
+    """归一化后是否「等价复述」：仅措辞/语序/路径写法差异，无信息增量。
+
+    判定顺序（宁保守勿误合）：
+    1. 完全相同 → True；
+    2. 任何一方是另一方严格子串 → False（方向性差异 = 有增量或缺信息）；
+    3. 数字串不同 → False（数量/时间/版本变化是增量）；
+    4. 双向字符二元组覆盖率均达阈值 → True。
+    """
+    if not new_norm or not cand_norm:
+        return False
+    if new_norm == cand_norm:
+        return True
+    if new_norm in cand_norm or cand_norm in new_norm:
+        return False
+    if _digit_tokens(new_norm) != _digit_tokens(cand_norm):
+        return False
+    g_new, g_cand = _conflict_bigrams(new_norm), _conflict_bigrams(cand_norm)
+    inter = len(g_new & g_cand)
+    return (
+        inter / len(g_new) >= RECONCILE_EQUIV_MIN_COVER_NEW
+        and inter / len(g_cand) >= RECONCILE_EQUIV_MIN_COVER_CAND
+    )
+
+
+def _reconcile_confirm_update(
+    action: str,
+    new_content: str | None,
+    candidates: list[dict],
+) -> tuple[str, list[str], str]:
+    """确定性纠正 LLM 的 confirm/update 边界误判（T-483，不调 LLM）。
+
+    背景：v006 提示词把三条硬约束写进 prompt 后，q3s8 仍 3/3 把「有增量」判 confirm
+    （update_notes）、3/3 把「零增量复述」判 update（C2/C3）——模型先验压过规则。
+    因此把边界判定下沉为解析层后处理：
+
+    - 判 confirm，但新正文是某候选的**严格超集**（新增数量/时间/范围/属性等）→ update；
+    - 判 update，但与某候选**归一化等价**（仅措辞/语序/路径写法差异）→ confirm；
+    - 其他情况零改判。
+
+    Args:
+        action: 模型给出的动作（只处理 confirm/update）。
+        new_content: 新记忆正文。
+        candidates: 已按 ``candidate_ids`` 解析出的候选 ``[{memory_id, content}, ...]``。
+
+    Returns:
+        ``(action, candidate_ids, note)``：
+        - ``note`` 为空 = 未改判，调用方保留原 ``action`` / ``candidate_ids``；
+        - ``note`` 非空 = 已改判，``candidate_ids`` 为改判后的单候选口径。
+    """
+    if action not in ("confirm", "update"):
+        return action, [], ""
+    new_norm = _norm_conflict_content(new_content)
+    if not new_norm:
+        return action, [], ""
+    resolved = [
+        (str(c.get("memory_id")), _norm_conflict_content(c.get("content")))
+        for c in (candidates or [])
+        if isinstance(c, dict) and c.get("memory_id")
+    ]
+    if not resolved:
+        return action, [], ""
+
+    if action == "confirm":
+        # 严格超集取「最长的被包含候选」：多候选中信息最贴合的那条才是 update 目标
+        supersets = [(cid, cn) for cid, cn in resolved if _is_strict_superset(new_norm, cn)]
+        if supersets:
+            cid, _ = max(supersets, key=lambda x: len(x[1]))
+            return (
+                "update", [cid],
+                f"reconcile:confirm→update（新正文为候选 {cid} 的严格超集，含增量）",
+            )
+        return action, [], ""
+
+    equivalents = [
+        (cid, cn) for cid, cn in resolved if _is_conflict_equivalent(new_norm, cn)
+    ]
+    if equivalents:
+        g_new = _conflict_bigrams(new_norm)
+
+        def _coverage(item: tuple[str, str]) -> float:
+            g_cand = _conflict_bigrams(item[1])
+            return len(g_cand & g_new) / len(g_cand) if g_cand else 0.0
+
+        cid, _ = max(equivalents, key=_coverage)
+        return (
+            "confirm", [cid],
+            f"reconcile:update→confirm（归一化后与候选 {cid} 等价，仅措辞/路径差异）",
+        )
+    return action, [], ""
 
 
 def _near_dup_check(
@@ -2960,6 +3115,38 @@ def resolve_conflicts(
         decision = by_index.get(i, ConflictDecision(i, [], "store", reason="无裁决默认 store"))
         action = decision.action
         reason = decision.reason
+        # T-483（2026-12-03）：confirm/update 归一化兑底（确定性后处理，不调 LLM）。
+        # 只作用于 LLM 批裁决项（规则已决 / 无候选默认项不在 batch_of_index），
+        # 按正文关系纠正模型边界误判：有增量必须 update、等价复述必须 confirm。
+        # 改判后 result.decisions 与动作账（updated/confirmed/archived）按实际落库动作记录。
+        # fail-open：兑底旁路任何异常只 WARNING，保留模型原动作，绝不打断主链。
+        if action in ("confirm", "update") and i in batch_of_index:
+            try:
+                _cands = [
+                    candidate_map[cid] for cid in (decision.candidate_ids or [])
+                    if cid in candidate_map
+                ]
+                _new_action, _new_cids, _note = _reconcile_confirm_update(
+                    action, new_mem.get("content"), _cands,
+                )
+                if _note:
+                    RECONCILE_STATS[f"{action}_to_{_new_action}"] += 1
+                    logger.info(
+                        "L3 confirm/update 归一化兑底: new_memory#%d %s → %s candidates=%s",
+                        i, action, _new_action, _new_cids,
+                    )
+                    decision = ConflictDecision(
+                        i, _new_cids, _new_action,
+                        merged_content=decision.merged_content,
+                        reason=(f"{reason} | {_note}" if reason else _note),
+                        relations=decision.relations,
+                    )
+                    action, reason = _new_action, decision.reason
+            except Exception as _exc:  # noqa: BLE001 —— 兑底旁路，绝不打断主链
+                RECONCILE_STATS["error"] += 1
+                logger.warning(
+                    "L3 confirm/update 归一化兑底异常（fail-open，保留模型动作）: %s", _exc,
+                )
         # D-78 × D-29（2026-12-02）：merge 前用惊讶度复核（辅助判据）。
         # 低惊讶（与已有高度相似）才允许合并；高惊讶降级 store（宁留重复，不误合并）；
         # forget_request 恒拒绝。默认开关关闭 → 此处对普通类型是零行为变化。
