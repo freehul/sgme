@@ -25,7 +25,9 @@ def mem_conn(tmp_path):
     # D21-20：tech_stack/environment 已从注册表删除，但存量 memory_tags 仍可能带这两个
     # 历史标签；本文件的 tech_ratio 口径测试必须能写入历史标签 → 在测试库补齐两行
     # （生产库由启动同步保留行并置 active=0，历史 tags 不动）。
-    for dim_id, name in (("tech_stack", "技术栈"), ("environment", "环境")):
+    for dim_id, name in (
+        ("tech_stack", "技术栈"), ("environment", "环境"), ("ideas", "创意"),
+    ):
         conn.execute(
             "INSERT OR IGNORE INTO dimension_registry "
             "(id, display_name, category, time_velocity, active, created_at) "
@@ -85,11 +87,20 @@ def test_route_dist_and_len(mem_conn):
     assert comp["max_len"] == 30
 
 
-def test_extended_ratio_covers_focus_skills_ideas(mem_conn):
+def test_extended_ratio_covers_focus_skills(mem_conn):
     _add(mem_conn, "m1", ["focus"])
     comp = stats_dao.memory_composition(mem_conn)
     assert comp["person_covered"] == 0            # 严格口径不含 focus
     assert comp["person_covered_extended"] == 1   # 扩展口径含
+
+
+def test_extended_ratio_excludes_ideas(mem_conn):
+    """D21-33：ideas 退出维度轴后不再计入 person_ratio 扩展口径。"""
+    _add(mem_conn, "m1", ["ideas"])
+    _add(mem_conn, "m2", ["skills"])
+    comp = stats_dao.memory_composition(mem_conn)
+    assert comp["person_covered"] == 0
+    assert comp["person_covered_extended"] == 1   # 只算 skills，ideas 不算
 
 
 def test_health_block_reports_and_warns(mem_conn):

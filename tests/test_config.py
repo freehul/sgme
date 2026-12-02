@@ -20,15 +20,16 @@ def test_load_config_returns_dict_with_required_keys():
 
 
 def test_dimensions_count():
-    """维度注册表必须含 11 维。
+    """维度注册表必须含 10 维。
 
     沿革：16 → 14（2026-08-18 三池重构移除 projects/tasks，ideas 于
     2026-08-12 加入）→ **13（2026-09-25 T-203 G2：style 语义与 preferences
     重叠，停用并入 preferences）** → **11（2026-12-02 D21-20：删除
-    tech_stack / environment，环境事实迁 wiki）**。
+    tech_stack / environment，环境事实迁 wiki）** → **10（2026-12-02
+    D21-33：ideas 退出画像维度轴，升为独立创意池）**。
     """
     cfg = config.load_config()
-    assert len(cfg["dimensions"]) == 11
+    assert len(cfg["dimensions"]) == 10
 
 
 def test_dimension_fields_complete():
@@ -52,30 +53,30 @@ def test_known_dimension_ids_present():
 
     projects/tasks 已移除（2026-08-18 三池重构：项目池 project_meta /
     待办池 demands 为专用落地点）；**style 已停用**（2026-09-25 T-203 G2，
-    并入 preferences）；**tech_stack/environment 已删除**（2026-12-02 D21-20）
-    ——都不应再出现在注册表。
+    并入 preferences）；**tech_stack/environment 已删除**（2026-12-02 D21-20）；
+    **ideas 已退出画像轴**（2026-12-02 D21-33，升为独立创意池）。
     """
     cfg = config.load_config()
     ids = {d["id"] for d in cfg["dimensions"]}
     for must in ("identity", "family", "social", "values", "skills",
                  "preferences", "habits",
-                 "focus", "goals", "status", "ideas"):
+                 "focus", "goals", "status"):
         assert must in ids, f"缺关键维度 {must}"
     assert "projects" not in ids and "tasks" not in ids, "projects/tasks 已移除，不应回潜"
     assert "style" not in ids, "style 已并入 preferences，不应回潜"
     assert "tech_stack" not in ids and "environment" not in ids, \
         "tech_stack/environment 已按 D21-20 删除，不应回潜"
+    assert "ideas" not in ids, "ideas 已按 D21-33 退出画像维度轴，不应回潜"
 
 
 def test_dynamic_dimensions_have_ttl():
-    """time_velocity=dynamic 的维度必须有 ttl_days（status/focus/tasks/projects/goals）。
+    """time_velocity=dynamic 的维度必须有 ttl_days（status/focus/goals）。
 
-    ``ideas`` 例外：创意池维度语义为长期保存（无 TTL），靠 admin API 人工判定生命周期
-    （ST-14：创意 = 带 ideas 维度 + ttl_days=NULL 的记忆）。
+    ideas 已于 2026-12-02 按 D21-33 退出维度轴（不再有「无 TTL 动态维度」例外）。
     """
     cfg = config.load_config()
     for d in cfg["dimensions"]:
-        if d["time_velocity"] == "dynamic" and d["id"] != "ideas":
+        if d["time_velocity"] == "dynamic":
             assert d["ttl_days"] is not None and d["ttl_days"] > 0, \
                 f"动态维度 {d['id']} 缺 ttl_days"
 

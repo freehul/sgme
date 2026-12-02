@@ -56,6 +56,13 @@ def conns(tmp_path, cfg):
     """三库连接（隔离 tmp_path）。"""
     mem_conn, session_conn, wiki_conn = db_mod.init_databases(tmp_path / "data")
     memory_dao.import_registry(mem_conn, cfg["dimensions"], cfg["aliases"])
+    # D21-33：ideas 已从 YAML 移除；本测试要写历史 ideas 标签 → 补一条 inactive 注册表行
+    mem_conn.execute(
+        "INSERT OR IGNORE INTO dimension_registry "
+        "(id, display_name, category, time_velocity, active, created_at)"
+        " VALUES ('ideas','创意','动态','dynamic',0,'2026-08-03T00:00:00Z')"
+    )
+    mem_conn.commit()
     yield mem_conn, session_conn, wiki_conn
     db_mod.close(mem_conn)
     db_mod.close(session_conn)

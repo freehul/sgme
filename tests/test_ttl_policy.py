@@ -1,6 +1,6 @@
 """T-205 C2 测试：TTL 回填策略（ttl_policy 单一实现 + episodic/fact 规则）。
 
-- 记忆级显式 ttl_days 永远优先；ideas 维度强制 None（T-26 铁律）
+- 记忆级显式 ttl_days 永远优先；D21-33 起 ideas 不再强制 None
 - episodic = min(维度默认, 30)：status 7d 维持、纯静态维 30d（不可一律 30）
 - fact 案 A 变体：动态维随维度 TTL、静态维 90d
 - persona/instruction 维持旧行为（动态随维度、静态 None）
@@ -44,10 +44,11 @@ def test_explicit_ttl_wins():
     assert backfill_ttl(14, ["status"], DIMS, memory_type="episodic") == 14
 
 
-def test_ideas_forces_none():
-    assert backfill_ttl(None, ["ideas"], DIMS, memory_type="episodic") is None
-    assert backfill_ttl(None, ["ideas", "goals"], DIMS, memory_type="fact") is None
-    assert backfill_ttl(14, ["ideas"], DIMS) is None  # 铁律优先级高于显式值
+def test_ideas_special_case_removed():
+    """D21-33：ideas 退出维度轴后，不再强制 TTL=None（按其它维度/类型正常推导）。"""
+    assert backfill_ttl(None, ["ideas"], DIMS, memory_type="episodic") == EPISODIC_MAX_TTL_DAYS
+    assert backfill_ttl(None, ["ideas", "goals"], DIMS, memory_type="fact") == 90
+    assert backfill_ttl(14, ["ideas"], DIMS) == 14  # 显式值恢复优先
 
 
 def test_episodic_takes_min_of_dim_and_30():

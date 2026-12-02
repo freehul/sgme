@@ -12,6 +12,7 @@ C2 规则（2026-09-25 用户批，v0.4 决策①）：
 - **persona / instruction 不设**（维持旧行为：仅随动态维度默认，静态=NULL
   永不过期）——人格画像与技术偏好是长期资产；
 - 记忆级显式 ttl_days 永远优先（调用方覆盖语义不变）；
+- D21-33：ideas 退出维度轴后，原 ideas 强制 TTL=None 特判已删除；
 - 一条记忆命中多个维度时取**最小** TTL（最严约束优先）。
 
 expired 后仍可被 /v1/search 召回（检索只排除 rejected + valid_to 过滤），
@@ -40,12 +41,8 @@ def backfill_ttl(
         dimensions: 注册表维度列表（含 ttl_days 默认值）。
         memory_type: 记忆类型（episodic/fact/persona/instruction；None 按旧行为）。
     """
-    # 创意池铁律（T-26，2026-08-13 强化，优先级最高——在显式值之前判定，与原
-    # l3_adjudicate 实现逐行为一致）：含 ideas 维度 → 强制 None——创意长期保存，覆盖
-    # 其他维度 TTL 与记忆级显式值（否则 ideas+goals 共存的创意会取 90d，
-    # 90 天后过期退出注入，违背创意池「ideas + ttl_days=NULL」定义）
-    if "ideas" in dimension_ids:
-        return None
+    # D21-33（2026-12-02）：ideas 已退出画像维度轴，原「含 ideas 维度强制 TTL=None」
+    # 特判随之删除——历史 ideas 标签行按其它维度/记忆类型正常推导 TTL（不再延长）。
 
     if ttl_days is not None:
         return ttl_days

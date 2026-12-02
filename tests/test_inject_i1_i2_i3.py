@@ -296,18 +296,18 @@ def test_i2_focus_and_status_windows(conns, cfg):
 
 def test_i3_from_custom_filter(conns, cfg):
     mem_conn = conns
-    _insert(mem_conn, "关注 Rust 异步运行时选型", ["ideas"])
+    _insert(mem_conn, "用户会 Rust 异步运行时调优", ["skills"])
 
     res = inject_operation(
         mem_conn, cfg, profile="i1i2i3",
-        custom_filter={"dimensions": ["ideas"], "limit": 5},
+        custom_filter={"dimensions": ["skills"], "limit": 5},
     )
 
     assert res.ok is True
     stats = res.data["stats"]
     assert stats["i3_count"] == 1
     i3_block = _block_by_kind(res.data["blocks"], "i3")
-    assert "关注 Rust 异步运行时选型" in _item_contents(i3_block)
+    assert "用户会 Rust 异步运行时调优" in _item_contents(i3_block)
 
 
 def test_i3_custom_filter_unregistered_dimension_rejected(conns, cfg):
@@ -349,11 +349,11 @@ def test_no_collision_behavior_unchanged(conns, cfg):
     """不撞时行为不变：I2/I3 各自条目齐全，i3_deduped=0。"""
     mem_conn = conns
     _insert(mem_conn, "最近在折腾 k8s 部署", ["focus"])          # I2 候选
-    _insert(mem_conn, "关注 Rust 异步运行时选型", ["ideas"])      # 仅 I3 候选
+    _insert(mem_conn, "用户会 Rust 异步运行时调优", ["skills"])      # 仅 I3 候选
 
     res = inject_operation(
         mem_conn, cfg, profile="i1i2i3",
-        custom_filter={"dimensions": ["ideas"], "limit": 5},
+        custom_filter={"dimensions": ["skills"], "limit": 5},
     )
 
     assert res.ok is True
@@ -364,7 +364,7 @@ def test_no_collision_behavior_unchanged(conns, cfg):
     i2_block = _block_by_kind(res.data["blocks"], "i2")
     i3_block = _block_by_kind(res.data["blocks"], "i3")
     assert "最近在折腾 k8s 部署" in _item_contents(i2_block)
-    assert "关注 Rust 异步运行时选型" in _item_contents(i3_block)
+    assert "用户会 Rust 异步运行时调优" in _item_contents(i3_block)
 
 
 # ---------- 8. 未知 profile ----------

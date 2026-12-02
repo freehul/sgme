@@ -280,9 +280,10 @@ PERSON_DIMENSIONS = frozenset({
     "habits", "status", "goals", "values",
 })
 
-#: 扩展口径：把「关注 / 能力 / 创意」也算进来（这些同样是人的属性，
-#: 但更容易和技术内容混同，故与严格口径分开报，供对照判读）
-PERSON_DIMENSIONS_EXTENDED = PERSON_DIMENSIONS | {"focus", "skills", "ideas"}
+#: 扩展口径：把「关注 / 能力」也算进来（这些同样是人的属性，但更容易和技术内容
+#: 混同，故与严格口径分开报，供对照判读）。**ideas 已于 2026-12-02 按 D21-33 退出
+#: 维度轴**，不再计入 person_ratio 的分子/分母（历史标签保留，但不算「关于人」）。
+PERSON_DIMENSIONS_EXTENDED = PERSON_DIMENSIONS | {"focus", "skills"}
 
 #: 技术类维度（D21-20 已于 2026-12-02 从注册表删除；此处保留用于读存量标签的
 #: 历史指标——新记忆不会再产生这两个标签，tech_ratio 按构造趋近 0）

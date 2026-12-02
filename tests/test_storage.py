@@ -144,6 +144,7 @@ def test_get_dimension_unknown_returns_none(mem_with_registry):
 _RETIRED_SEED = (
     ("tech_stack", "技术栈", "static"),
     ("environment", "环境", "static"),
+    ("ideas", "创意", "dynamic"),
 )
 
 
@@ -163,7 +164,7 @@ def _seed_retired_rows(conn, active: int = 1) -> None:
 
 
 def test_deactivate_retired_dimensions_keeps_history(mem_conn):
-    """D21-20：YAML 未声明的删除维度 → DB 行 active=0；历史 memory_tags 保留。
+    """D21-20 / D21-33：YAML 未声明的删除维度 → DB 行 active=0；历史 memory_tags 保留。
 
     背景：12-01 已把带这两维标签的 active 记忆整条归档，但归档前的 tags 与
     非 active 记忆仍可能带历史标签——停用维度不得删除/改写这些行。
@@ -181,8 +182,8 @@ def test_deactivate_retired_dimensions_keeps_history(mem_conn):
 
     deactivated = memory_dao.deactivate_retired_dimensions(mem_conn, {"identity", "skills"})
 
-    assert deactivated == ["environment", "tech_stack"]  # 排序稳定
-    for dim_id in ("tech_stack", "environment"):
+    assert deactivated == ["environment", "ideas", "tech_stack"]  # 排序稳定
+    for dim_id in ("tech_stack", "environment", "ideas"):
         assert memory_dao.get_dimension(mem_conn, dim_id)["active"] == 0
     # 历史标签仍在（不物理删维度行、不动 tags）
     assert mem_conn.execute(
@@ -190,7 +191,7 @@ def test_deactivate_retired_dimensions_keeps_history(mem_conn):
     ).fetchone()[0] == 1
     # 别名映射已清（否则「技术栈」仍会被归一化回已删维度）
     amap = memory_dao.build_alias_map(mem_conn)
-    assert "技术栈别名" not in amap and "环境别名" not in amap
+    assert "技术栈别名" not in amap and "环境别名" not in amap and "创意别名" not in amap
     # 幂等：第二次无动作
     assert memory_dao.deactivate_retired_dimensions(mem_conn, {"identity"}) == []
 
@@ -198,11 +199,11 @@ def test_deactivate_retired_dimensions_keeps_history(mem_conn):
 def test_deactivate_retired_dimensions_skips_when_yaml_declares(mem_conn):
     """回滚语义：YAML 重新声明 tech_stack 时不在启动期停用（留给运维整表回滚）。"""
     _seed_retired_rows(mem_conn, active=1)
-    assert memory_dao.deactivate_retired_dimensions(mem_conn, {"tech_stack"}) == ["environment"]
+    assert memory_dao.deactivate_retired_dimensions(mem_conn, {"tech_stack"}) == ["environment", "ideas"]
     assert memory_dao.get_dimension(mem_conn, "tech_stack")["active"] == 1
     assert memory_dao.get_dimension(mem_conn, "environment")["active"] == 0
     amap = memory_dao.build_alias_map(mem_conn)
-    assert "技术栈别名" in amap and "环境别名" not in amap
+    assert "技术栈别名" in amap and "环境别名" not in amap and "创意别名" not in amap
 
 
 # ---------- T1.2b boundaries 保留（T-11：YAML→DB 不再静默丢弃） ----------

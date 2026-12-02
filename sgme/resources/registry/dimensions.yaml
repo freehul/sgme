@@ -120,12 +120,7 @@ dimensions:
     description: 当前情绪/精力/处境（忙 SGME 架构、有点累）。
     boundaries: "vs 关注：见关注；瞬时量，模板查询默认 updated_at DESC（§8.2）"
 
-  # ── 创意池（0.8 ST-14；长期保存，无 TTL，靠 admin API 人工修正）──
-  - id: ideas
-    display_name: 创意
-    priority: 130
-    category: 动态
-    time_velocity: dynamic
-    ttl_days: null
-    description: 对话中捕获的思维闪光/创意，长期保存（无 TTL），带溯源；可打标/备注/升格为需求。
-    boundaries: "vs 需求：创意=未成形想法火花，需求=明确待办诉求；创意升格才进需求池；vs 项目：创意可无项目载体"
+  # ideas 维度已停用（2026-12-02 D21-33）：创意不属画像轴，升为与 project_meta /
+  # demands 并列的第三池（只由用户明确指令创建，写入口 = POST /v1/admin/ideas /
+  # MCP idea_add）。历史 memory_tags 行不动，存量维度行由启动同步置 active=0；
+  # 回滚 = 恢复本文件对应条目 + 将 DB 该行 active 置回 1（整表回滚，见设计总纲 §10.11）。
