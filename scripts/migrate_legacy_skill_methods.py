@@ -52,6 +52,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sgme.data import skill_nomination_dao  # noqa: E402
+from sgme.data import governance_dao  # noqa: E402
 from sgme.engine.route_rules import decide_route  # noqa: E402
 # 护栏单一真相：--apply 的四道闸复用技能回填脚本（显式 --db / 生产路径 / NAS / --yes）
 from scripts.skills_backfill_raw_md import apply_guards  # noqa: E402
@@ -341,19 +342,16 @@ def apply_plan(
                     )
                     applied["nominations"] += 1
             if changed:
-                conn.execute(
-                    "INSERT INTO route_migration_log "
-                    "(memory_id, old_route, new_route, old_dims, batch_id, reason, ts) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (
-                        memory_id,
-                        item["old_route"],
-                        MIGRATE_ROUTE,
-                        json.dumps(item["old_dims"], ensure_ascii=False),
-                        batch_id,
-                        "legacy_method_to_skill",
-                        ts,
-                    ),
+                governance_dao.record_route_migration(
+                    conn,
+                    memory_id=memory_id,
+                    old_route=item["old_route"],
+                    new_route=MIGRATE_ROUTE,
+                    old_dims=item["old_dims"],
+                    batch_id=batch_id,
+                    reason="legacy_method_to_skill",
+                    ts=ts,
+                    commit=False,
                 )
                 applied["migration_log_rows"] += 1
         conn.commit()

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import logging
 import threading
 import uuid
 import sqlite3
@@ -38,6 +39,8 @@ from sgme.data import ingest_dao
 from sgme.data import wiki_dao
 
 router = APIRouter()
+
+logger = logging.getLogger("sgme.wiki.routes")
 
 # T-13：ingest 任务持久化——原 `_TASKS` 内存字典 → SQLite ingest_tasks 表（wiki.db）。
 # 任务创建/状态流转/查询全走 ingest_dao，进程重启后 queued/running 任务可恢复。
@@ -213,6 +216,58 @@ def _raise_wiki_error(error_code: str, message: str, details: dict | None = None
                               **(details and {"details": details} or {})}},
         )
     raise api_error(error_code, message, details)
+
+
+def _record_wiki_audit(
+    request: Request,
+    page_id: str | None,
+    action: str,
+    before: dict | None,
+    after: dict | None,
+) -> None:
+    """T-476：wiki 写路径统一审计（before/after 快照）。失败不阻塞主写。"""
+    if not page_id:
+        return
+    try:
+        from sgme.data import governance_dao
+
+        governance_dao.record_audit(
+            getattr(request.app.state, "mem_conn", None),
+            asset_type="wiki", asset_id=str(page_id), action=action,
+            actor="admin", before=before, after=after,
+        )
+    except Exception:  # noqa: BLE001——审计面不阻塞 wiki 写入
+        logger.warning("wiki 审计写入失败（忽略）: %s", page_id, exc_info=True)
+
+
+def _record_wiki_sediment(
+    request: Request,
+    page_id: str | None,
+    origin: dict | None,
+) -> None:
+    """T-473：调用端提交 wiki 带 ``origin.source_ref`` 时顺手记沉淀指针。
+
+    被动记录、非门禁；source_ref 在 raw 中查不到 → orphan=1 进体检队列。
+    """
+    source_ref = str((origin or {}).get("source_ref") or "").strip()
+    if not source_ref or not page_id:
+        return
+    try:
+        from sgme.data import l1_sediment_dao
+
+        mem_conn = getattr(request.app.state, "mem_conn", None)
+        if mem_conn is None:
+            return
+        orphan = not l1_sediment_dao.source_ref_exists(
+            getattr(request.app.state, "session_conn", None), source_ref
+        )
+        l1_sediment_dao.record(
+            mem_conn,
+            source_ref=source_ref, asset_type="wiki", asset_id=str(page_id),
+            orphan=orphan,
+        )
+    except Exception:  # noqa: BLE001——指针是审计面，不阻塞 wiki 写入
+        logger.warning("wiki 沉淀指针写入失败（忽略）: %s", page_id, exc_info=True)
 
 # ---------- 渲染（最小安全实现，不引第三方） ----------
 
@@ -424,10 +479,16 @@ def update_wiki_page(
     from sgme.operations.wiki import update_page as update_page_operation
 
     conn: sqlite3.Connection = request.app.state.wiki_conn
+    before_page = wiki_dao.get_page(conn, page_id)
     # PR-7：显式 superseded 归档（M4a）——在内容更新前执行，独立生效
     if payload.status == "superseded":
         target = (payload.supersedes or "").strip() or page_id
         wiki_dao.mark_superseded(conn, page_id, supersedes_by=target)
+        _record_wiki_audit(
+            request, page_id, "supersede", before_page,
+            wiki_dao.get_page(conn, page_id),
+        )
+        _record_wiki_sediment(request, page_id, payload.origin)
         return {"page_id": page_id, "status": "superseded", "supersedes": target}
     result = update_page_operation(
         conn, page_id,
@@ -440,6 +501,10 @@ def update_wiki_page(
     )
     if not result.ok:
         _raise_wiki_error(result.error_code or "ERR_INTERNAL", result.message or "更新失败")
+    _record_wiki_audit(
+        request, page_id, "update", before_page, wiki_dao.get_page(conn, page_id)
+    )
+    _record_wiki_sediment(request, page_id, payload.origin)
     return result.data
 
 
@@ -483,6 +548,12 @@ def create_wiki_page(
         _raise_wiki_error("ERR_INVALID_ARGS", e.message, e.details)
     if not result.ok:
         _raise_wiki_error(result.error_code or "ERR_INTERNAL", result.message or "写入失败")
+    page_id = (result.data or {}).get("page_id")
+    _record_wiki_audit(
+        request, page_id, "create", None,
+        wiki_dao.get_page(conn, page_id) if page_id else None,
+    )
+    _record_wiki_sediment(request, page_id, payload.origin)
     return result.data
 
 
@@ -520,6 +591,10 @@ def promote_wiki_page(
     if current == "superseded":
         raise api_error("ERR_INVALID_ARGS", "已 superseded 的历史页不能转正（会打乱取代链）")
     promoted = wiki_dao.promote_page(conn, page_id, reviewer=reviewer)
+    if promoted:
+        _record_wiki_audit(
+            request, page_id, "promote", page, wiki_dao.get_page(conn, page_id)
+        )
     return {
         "page_id": page_id,
         "promoted": promoted,

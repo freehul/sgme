@@ -134,6 +134,8 @@ def replay_pending(
         from sgme.engine import sinking as sinking_mod
 
         sunk_refs = sinking_mod.extract_sunk_refs(chunk_text)
+        # T-473：补跑块同样补记沉淀指针（source_ref=file_id；幂等）
+        refine_mod._record_sediment_refs(mem_conn, file_id, sunk_refs)
         normalized, _stats = refine_mod.normalize_memories(
             raw_memories, dimensions, mem_conn,
             file_id=file_id,

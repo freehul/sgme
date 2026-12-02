@@ -69,6 +69,7 @@ ERROR_CODES = {
     "ERR_SKILL_NOMINATION_NOT_PENDING": 409,      # 指针非 pending（expired/已流转）
     "ERR_SKILL_NOMINATION_MISMATCH": 400,         # content 与提名摘录无句子重合（§七-A5）
     "ERR_WIKI_ORIGIN_REQUIRED": 422,              # §5.3.1：没有出处不许建页（WP5b）
+    "ERR_ROLE_SCOPE": 422,                        # T-474：scope=agent 写侧鉴权（owner 必填/须与 active-role 一致）
 }
 
 
@@ -1260,6 +1261,7 @@ def create_app(
     # 注册路由
     from sgme.server.routes_memory import router as memory_router
     from sgme.server.routes_admin import router as admin_router
+    from sgme.server.routes_governance import router as governance_router
     from sgme.server.routes_events import router as events_router
     from sgme.server.routes_backup import router as backup_router
     from sgme.server.routes_config import router as config_router
@@ -1282,6 +1284,9 @@ def create_app(
     app.include_router(memory_router)
     app.include_router(onboarding_router)
     app.include_router(admin_router)
+    # T-476：统一管理面只读路由（须在 admin 之后注册，静态路径 /usage 优先于
+    # /memories/{memory_id} 动态路由）
+    app.include_router(governance_router)
     app.include_router(events_router)
     app.include_router(backup_router)
     app.include_router(config_router)

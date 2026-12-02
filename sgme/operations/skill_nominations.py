@@ -215,6 +215,22 @@ def adopt_nomination(
             res.setdefault("candidate_id", existing["candidate_id"])
             res.setdefault("candidate_status", existing["status"])
             res.setdefault("candidate_created", False)
+    # T-473（V2.2 §6.0.5）：调用端提交 skill 且指针带 source_ref → 顺手记沉淀指针。
+    # 被动记录、非门禁；失败不阻塞采纳。
+    if res.get("ok"):
+        try:
+            from sgme.data import l1_sediment_dao
+
+            pointer = skill_nomination_dao.get(mem_conn, nomination_id)
+            source_ref = str((pointer or {}).get("source_ref") or "").strip()
+            asset_id = str(res.get("skill_name") or "").strip()
+            if source_ref and asset_id:
+                l1_sediment_dao.record(
+                    mem_conn, source_ref=source_ref,
+                    asset_type="skill", asset_id=asset_id,
+                )
+        except Exception:  # noqa: BLE001——指针是审计面，不阻塞采纳
+            logger.warning("提名采纳沉淀指针写入失败（忽略）: %s", nomination_id)
     return res
 
 

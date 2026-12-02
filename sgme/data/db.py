@@ -48,7 +48,9 @@ SCHEMA_VERSION = 6
 #
 #   l1_truncated           L1 剪枝「不许静默截断」的逐条台账（§6.0 第 2 条 / 附录 E-1）
 #                          + chunk_time 缺失账（reason=chunk_time_missing，E-1 统一口径）
-#   route_migration_log    存量 route 批量迁移的批次台账，支撑按 batch_id 整批回退（§10.4）
+#   route_migration_log    存量 route 批量迁移的批次台账，支撑按 batch_id 整批回退（§10.4）。
+#                          T-476 起为**兼容镜像**：新写入同时写通用 migration_log（主口径），
+#                          本表保留给旧回滚脚本/旧测试，待回退执行器统一切换后下线。
 #   skill_nominations      route=skill 的「提名指针」（D-36：只记指针，不建候选；§5.4）
 MEMORY_2_1_TABLES_DDL = """
 CREATE TABLE IF NOT EXISTS l1_truncated (
@@ -124,6 +126,57 @@ CREATE TABLE IF NOT EXISTS local_tier_events (
   created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_lte_stage_kind ON local_tier_events(stage, kind, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_lte_file ON local_tier_events(file_id, created_at DESC);
+"""
+
+# ---------- 治理层表（T-473 / T-476，2026-12-02） ----------
+# 依据：`docs/design/SGME-设计总纲-v2.0.md` §10.13 / `SGME2.1-改造方案-V2.2.md` §6.0.5。
+# 单一 SQL 真源：新库随 MEMORY_DDL 建，老库由 `_migrate_governance_tables` 补齐
+# （同 MEMORY_2_1_TABLES_DDL / MEMORY_LOCAL_TIER_EVENTS_DDL 模式）。
+#
+#   l1_sediment_log  L1 沉淀指针（source_ref → asset_id）。被动记录、非剪枝门禁；
+#                    orphan=1 表示 source_ref 在 raw 中查不到，进体检队列。
+#                    按 ts 保留 180 天，由 Dream 定时清理（§6.0.5 / G-S1）。
+#   audit_log        四模块统一审计（§10.13）：任何改变线上状态的操作写 before/after，
+#                    没有 before 快照不许执行破坏性动作。
+#   migration_log    批量迁移台账（§10.13 / §10.4）：batch_id + 前值快照，可整批回退。
+#                    route_migration_log 保留为兼容镜像（旧回滚脚本/旧测试仍在读）。
+MEMORY_GOVERNANCE_DDL = """
+CREATE TABLE IF NOT EXISTS l1_sediment_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_ref TEXT NOT NULL,              -- 原始捕获引用（file_id / raw 段 / 调用端 source_ref）
+  asset_type TEXT NOT NULL
+        CHECK (asset_type IN ('wiki', 'skill')),
+  asset_id TEXT NOT NULL,                -- wiki: page_id；skill: 技能名
+  orphan INTEGER NOT NULL DEFAULT 0,     -- 1 = source_ref 在 raw 中查不到（体检队列）
+  ts TEXT NOT NULL,
+  UNIQUE (source_ref, asset_type, asset_id));  -- 重提炼/重放幂等
+CREATE INDEX IF NOT EXISTS idx_l1_sediment_ts ON l1_sediment_log(ts);
+CREATE INDEX IF NOT EXISTS idx_l1_sediment_orphan ON l1_sediment_log(orphan, ts);
+CREATE INDEX IF NOT EXISTS idx_l1_sediment_asset ON l1_sediment_log(asset_type, asset_id);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  asset_type TEXT NOT NULL,              -- memory / wiki / skill / rule
+  asset_id TEXT NOT NULL,
+  action TEXT NOT NULL,                  -- create / update / delete / approve / ...
+  actor TEXT,                            -- admin / agent_id / system
+  before_json TEXT,                      -- 变更前快照（破坏性动作必填）
+  after_json TEXT,                       -- 变更后快照
+  ts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_audit_asset ON audit_log(asset_type, asset_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+
+CREATE TABLE IF NOT EXISTS migration_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  asset_type TEXT NOT NULL,              -- memory / wiki / skill / rule
+  asset_id TEXT NOT NULL,
+  old_state TEXT,                        -- 迁移前状态（JSON 快照）
+  new_state TEXT,                        -- 迁移后状态（JSON 快照）
+  batch_id TEXT NOT NULL,                -- 每批一个，按批回退锚点
+  reason TEXT,
+  ts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_migration_batch ON migration_log(batch_id, ts);
+CREATE INDEX IF NOT EXISTS idx_migration_asset ON migration_log(asset_type, asset_id, ts DESC);
 """
 
 # memory.db 建表 DDL（v1 基础六表 + v2 向量/信号表 + v3 refine_runs/prompt_version + v4 content_seg）
@@ -329,7 +382,7 @@ CREATE TABLE IF NOT EXISTS near_dup_quarantine (
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_matched ON near_dup_quarantine(matched_memory_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON near_dup_quarantine(status);
-""" + MEMORY_2_1_TABLES_DDL + MEMORY_LOCAL_TIER_EVENTS_DDL
+""" + MEMORY_2_1_TABLES_DDL + MEMORY_LOCAL_TIER_EVENTS_DDL + MEMORY_GOVERNANCE_DDL
 
 # ============ SGME 2.0 迁移阶段 1：正式表与审计表 DDL（2026-11-04）============
 # 独立常量（照 DEMANDS_DDL 先例）：由 connect_memory 的 _migrate_2_0_tables 显式
@@ -685,6 +738,30 @@ CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage_daily(skill, day
 CREATE INDEX IF NOT EXISTS idx_skill_usage_layer ON skill_usage_daily(layer, day DESC);
 """
 
+# ---------- T-477：技能使用证据台账（per-use，memory.db，独立 DDL 常量） ----------
+# 与 skill_usage_daily（消费统计，日聚合）**正交**：
+# - skill_usage_daily 回答「谁在什么时候用了哪个技能多少次」；
+# - 本表回答「这一次用得对不对」——verified 判据 = 同一 raw_sha256 正文版本
+#   在 ≥3 个不同任务（evidence_ref 全等去重）中 outcome='success' 且无 failure。
+# 设计总纲「Skill 状态机」：统计对象 = raw_sha256（正文覆盖后 sha 变 → 清零重计），
+# 故 raw_sha256 必须随每次使用落下来（老库/未锚定记录写 NULL，只计数不参与判据）。
+# 写入方：L4 自动统计 / WebUI 复核 / 测试；读侧判据在 data/skill_usage_dao.py。
+SKILL_USAGE_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS skill_usage (
+  usage_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+  skill       TEXT NOT NULL,            -- 技能名
+  raw_sha256  TEXT,                     -- 使用时的正文版本锚点（NULL = 未锚定，不计入 verified 判据）
+  outcome     TEXT NOT NULL CHECK (outcome IN ('success', 'failure', 'unknown')),
+  evidence_ref TEXT,                    -- 任务/来源稳定标识（verified 按它去重；NULL 不计）
+  caller      TEXT,                     -- 调用方（agent_id / default / ...）
+  note        TEXT,                     -- 诊断摘要（不落真实路径）
+  created_at  TEXT NOT NULL);           -- ISO UTC
+CREATE INDEX IF NOT EXISTS idx_skill_usage_ev_skill
+  ON skill_usage(skill, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_skill_usage_ev_evidence
+  ON skill_usage(skill, raw_sha256, outcome);
+"""
+
 # ---------- T-251：记忆调用统计（memory.db，独立 DDL 常量） ----------
 # 第三层调用统计（api_usage_daily=端点/工具、skill_usage_daily=技能消费之后）：
 # 对象维度下探到**单条记忆**——双源埋点（检索命中 search + 画像注入 inject），
@@ -909,6 +986,8 @@ def connect_memory(data_dir: str | Path | None = None) -> sqlite3.Connection:
     _migrate_signal_acks_table(conn)
     _migrate_api_usage_table(conn)
     _migrate_skill_usage_table(conn)
+    # T-477：技能使用证据台账（per-use，verified 判据的计数底座）
+    _migrate_skill_usage_events_table(conn)
     _migrate_memory_usage_table(conn)
     _migrate_persona_tables(conn)
     _migrate_memory_edges_table(conn)
@@ -933,6 +1012,8 @@ def connect_memory(data_dir: str | Path | None = None) -> sqlite3.Connection:
     _migrate_2_1_tables(conn)
     # 2026-11-30：本地档护栏事件台账（老库补表；新库同一条 DDL 真源）。
     _migrate_local_tier_events_table(conn)
+    # T-473 / T-476（2026-12-02）：治理层三表（L1 沉淀指针 / 统一审计 / 迁移台账）。
+    _migrate_governance_tables(conn)
     return conn
 
 
@@ -1999,6 +2080,18 @@ def _migrate_local_tier_events_table(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_governance_tables(conn: sqlite3.Connection) -> None:
+    """老库迁移（T-473 / T-476，2026-12-02）：建治理层三表 + 索引。
+
+    ``l1_sediment_log``（L1 沉淀指针）/ ``audit_log``（四模块统一审计）/
+    ``migration_log``（批量迁移台账）。DDL 唯一真源 ``MEMORY_GOVERNANCE_DDL``：
+    新库随 ``MEMORY_DDL`` 建，老库由本函数补齐；全部 ``IF NOT EXISTS``，
+    重复启动无副作用。表为 append-only 审计面，不做存量回填。
+    """
+    conn.executescript(MEMORY_GOVERNANCE_DDL)
+    conn.commit()
+
+
 def _migrate_2_1_tables(conn: sqlite3.Connection) -> None:
     """老库迁移（WP1，2026-11-25）：建 2.1 三张新表 + 索引（l1_truncated /
     route_migration_log / skill_nominations）。
@@ -2289,6 +2382,17 @@ def _migrate_skill_usage_table(conn: sqlite3.Connection) -> None:
     老库（schema_versions 已登记）不会重跑新表的 DDL，必须走迁移函数补齐。
     """
     conn.executescript(SKILL_USAGE_DDL)
+    conn.commit()
+
+
+def _migrate_skill_usage_events_table(conn: sqlite3.Connection) -> None:
+    """老库迁移：建技能使用证据台账 skill_usage（T-477，2026-12-02）。幂等。
+
+    与 ``_migrate_skill_usage_table`` 同模式：独立成 SKILL_USAGE_EVENTS_DDL +
+    本迁移函数——老库（schema_versions 已登记）不会重跑新表 DDL，必须走迁移
+    函数补齐。纯 CREATE TABLE IF NOT EXISTS，不改存量行。
+    """
+    conn.executescript(SKILL_USAGE_EVENTS_DDL)
     conn.commit()
 
 

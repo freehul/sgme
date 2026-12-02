@@ -1116,6 +1116,9 @@ DEFAULT_DREAM_CONFIG = {
     "archive_days": 90,
     "report_dir": "data/reports/",
     "purge_expired": False,  # T-205 v0.4②：expired 出池归档（默认关，灰度）
+    # T-473（V2.2 §6.0.5 / G-S1）：L1 沉淀指针按 ts 保留天数，与 raw 冷归档同节奏。
+    # <=0 视为非法（DAO 拒绝清理全表），merge 时回退默认。
+    "sediment_retention_days": 180,
 }
 
 
@@ -2386,6 +2389,12 @@ def _merge_dream_config(user_cfg: dict | None) -> dict:
         base["report_dir"] = user_cfg["report_dir"]
     if isinstance(user_cfg.get("purge_expired"), bool):
         base["purge_expired"] = user_cfg["purge_expired"]
+    if (
+        isinstance(user_cfg.get("sediment_retention_days"), int)
+        and not isinstance(user_cfg.get("sediment_retention_days"), bool)
+        and user_cfg["sediment_retention_days"] > 0
+    ):
+        base["sediment_retention_days"] = user_cfg["sediment_retention_days"]
     return base
 
 
@@ -2716,7 +2725,7 @@ SECTION_KEYS: dict[str, set[str]] = {
     },
     "search": {"vector", "rrf", "graph", "routing"},
     "backup": {"dir", "schedule", "raw_cold_days", "remote_dir"},
-    "dream": {"enabled", "schedule", "max_files", "ttl_mark", "archive_days", "report_dir", "purge_expired"},
+    "dream": {"enabled", "schedule", "max_files", "ttl_mark", "archive_days", "report_dir", "purge_expired", "sediment_retention_days"},
     "scene_gc": {"enabled", "merge_threshold", "min_threshold", "trigger_at", "max_merges"},
 }
 

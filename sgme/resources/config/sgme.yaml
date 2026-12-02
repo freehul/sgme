@@ -193,6 +193,8 @@ dream:
   ttl_mark: true
   archive_days: 90
   report_dir: data/reports/
+  # T-473：L1 沉淀指针保留天数（与 raw 冷归档同节奏；Dream 每轮清理）
+  sediment_retention_days: 180
 ttl:
   # T-475 / 设计总纲 §10.11：TTL 按 type_axis 分层（2026-12-02）。
   # inherit = 随 memory_type + 维度默认（旧行为）；null = 不按时间淘汰；

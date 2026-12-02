@@ -1554,9 +1554,13 @@ def admin_skill_candidate_review(
     """
     from sgme.operations import skill_candidates as sc
 
+    skills_conn = _skill_candidates_conn(request)
+    from sgme.data import governance_dao, skill_candidates_dao
+
+    before = skill_candidates_dao.get_candidate(skills_conn, memory_id)
     r = sc.review_skill_candidate(
         request.app.state.mem_conn,
-        _skill_candidates_conn(request),
+        skills_conn,
         memory_id,
         payload.decision,
         note=payload.note,
@@ -1565,6 +1569,13 @@ def admin_skill_candidate_review(
     )
     if not r.ok:
         raise api_error(r.error_code or "ERR_INTERNAL", r.message or "审核候选失败")
+    after = skill_candidates_dao.get_candidate(skills_conn, memory_id)
+    asset_id = str((after or before or {}).get("name") or memory_id)
+    governance_dao.record_audit(
+        request.app.state.mem_conn,
+        asset_type="skill", asset_id=asset_id, action=str(payload.decision),
+        actor=payload.reviewer or "admin", before=before, after=after,
+    )
     return r.data
 
 
@@ -1592,6 +1603,18 @@ def admin_skill_candidates_promote(
     )
     if not r.ok:
         raise api_error(r.error_code or "ERR_INTERNAL", r.message or "批量晋级失败")
+    if payload.apply:
+        try:
+            from sgme.data import governance_dao
+
+            governance_dao.record_audit(
+                request.app.state.mem_conn,
+                asset_type="skill", asset_id="__batch_promote__",
+                action="promote_batch", actor=payload.reviewer or "admin",
+                before=None, after=r.data,
+            )
+        except Exception:  # noqa: BLE001——审计面不阻塞批量晋级
+            logger.warning("技能批量晋级审计写入失败（忽略）", exc_info=True)
     return r.data
 
 

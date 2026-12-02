@@ -137,6 +137,30 @@ def _record_local_l1_event(
         )
 
 
+def _record_sediment_refs(
+    mem_conn: sqlite3.Connection,
+    file_id: str,
+    sunk_refs: list[Any],
+) -> int:
+    """L1 沉淀指针落库（T-473 / V2.2 §6.0.5）：被动记录，失败不阻塞提炼。
+
+    ``source_ref`` 用本文件的 raw ``file_id``——它就是「这段内容从哪来」的锚；
+    提炼时该文件一定存在于 raw_files，故 orphan=0。调用端提交路径若带外部
+    source_ref，可另调 ``l1_sediment_dao.record(orphan=...)`` 标记 orphan。
+    """
+    if not sunk_refs:
+        return 0
+    try:
+        from sgme.data import l1_sediment_dao
+
+        return l1_sediment_dao.record_sunk_refs(
+            mem_conn, source_ref=file_id, refs=sunk_refs
+        )
+    except Exception:  # noqa: BLE001 - 台账是审计面，绝不阻塞提炼主链
+        logger.warning("沉淀指针落库异常（忽略）: file=%s", file_id, exc_info=True)
+        return 0
+
+
 def _publish_drop_batch_alert(mem_conn: sqlite3.Connection, file_id: str, error: str) -> None:
     """drop_batch（LLM 全链失败、整块内容被丢弃）发布 anomaly_warn（R1）。
 
@@ -737,6 +761,9 @@ def refine_file(
     if sunk_refs:
         logger.info("沉淀清单: 本会话命中 %d 条知识页/技能（%s）", len(sunk_refs),
                     ", ".join(f"{r.kind}:{r.ref_id[:24]}" for r in sunk_refs[:5]))
+    # T-473（V2.2 §6.0.5）：被动记指针（source_ref=file_id → asset_id），
+    # 非剪枝门禁；失败只告警，不影响提炼。
+    _record_sediment_refs(mem_conn, file_id, sunk_refs)
 
     # 剪枝（先剪枝后分块）：tool 输出/系统注入/超长消息压缩，
     # 避免 95% 工具输出噪音撑爆分块并稀释 LLM 信噪比

@@ -386,6 +386,9 @@ def insert_memory(
     sunk_refs: Iterable[dict] | None = None,
     write_2_0: bool = True,
     commit: bool = True,
+    enforce_scope: bool = False,
+    active_role: str | None = None,
+    is_admin: bool = False,
 ) -> str:
     """插入一条记忆 + 标签 + 溯源。
 
@@ -412,8 +415,21 @@ def insert_memory(
     - commit（T-458，2026-12-02）：False = 调用方已用 ``memory_dao.transaction``
       开启跨 DAO 事务，本函数只写不 BEGIN/COMMIT/ROLLBACK（由外层统一收尾）。
       默认 True 保持旧行为。
+    - enforce_scope / active_role / is_admin（T-474）：True 时在 INSERT 前调用
+      ``data.scope_guard.validate_agent_scope_write``——scope=agent 必须带
+      owner_role_id 且与 active_role 一致（admin 可写显式任意 owner）；
+      违规抛 ``ScopeViolation``（入口层映射 422 ERR_ROLE_SCOPE）。
+      **默认 False = 旧调用方（夹具/内部工具）零影响**：校验在写链路生产者
+      （L2 管线 / care 钩子 / 未来的记忆写端点）显式启用，避免 data 层隐式
+      读运行配置（DAI 依赖反转）。
     - 返回 memory_id
     """
+    if enforce_scope:
+        from sgme.data import scope_guard
+
+        scope_guard.validate_agent_scope_write(
+            extra, active_role=active_role, is_admin=is_admin
+        )
     mid = memory_id or _uuid()
     c_at = created_at or _now_iso()
     u_at = updated_at or c_at
@@ -653,7 +669,11 @@ def record_deletion_audit(
     content_sha256: str | None = None,
     snapshot_json: str | None = None,
 ) -> None:
-    """写一条删除审计（D-44/D-54）：logical 只留事件，purge 带删除前快照。"""
+    """写一条删除审计（D-44/D-54）：logical 只留事件，purge 带删除前快照。
+
+    T-476（§10.13）：同一操作同步写通用 ``audit_log``（asset_type='memory'），
+    让四模块统一历史可查；``deletion_audit`` 仍是删除语义的窄口径真源。
+    """
     conn.execute(
         "INSERT INTO deletion_audit "
         "(memory_id, mode, triggered_by, agent_id, reason, content_sha256, "
@@ -662,6 +682,23 @@ def record_deletion_audit(
          snapshot_json, _now_iso()),
     )
     conn.commit()
+    # 统一审计：破坏性动作必须带 before 快照（logical 无快照则记事件本身）
+    try:
+        from sgme.data import governance_dao
+
+        before = snapshot_json
+        if snapshot_json:
+            try:
+                before = json.loads(snapshot_json)
+            except (TypeError, ValueError):
+                before = snapshot_json
+        governance_dao.record_audit(
+            conn, asset_type="memory", asset_id=memory_id,
+            action=f"delete_{mode}", actor=triggered_by or agent_id,
+            before=before, after={"mode": mode, "reason": reason},
+        )
+    except Exception:  # noqa: BLE001——统一审计失败不阻塞删除主链
+        logger.warning("统一审计写入失败（deletion_audit 已写）: %s", memory_id)
 
 
 def purge_memory(
@@ -932,6 +969,8 @@ def list_memories_by_dimension(
     exclude_anchor: bool = False,
     exclude_valid_expired: bool = False,
     agent_id: str | None = None,
+    owner_role_id: str | None = None,
+    role_scope: bool = False,
 ) -> list[dict]:
     """按维度过滤记忆（模板查询用，纯 SQL 零 LLM）。
 
@@ -962,6 +1001,10 @@ def list_memories_by_dimension(
     - agent_id（T-460）：多 Agent scope 过滤（NULL 无主 / 'default' 共享 /
       同 agent 可见）；下推到 SQL（**LIMIT 之前**），避免先截断后过滤导致
       section 缩水。默认 None 不过滤（scope 关闭时行为不变）。
+    - owner_role_id（T-474）：角色作用域过滤——``scope='agent'`` 只留
+      ``owner_role_id = 当前角色``；未设角色（None）→ 排除全部 agent 条目。
+      同样是 LIMIT 前下推（否则角色流水会挤掉用户面记忆）。非 agent scope
+      （NULL/user/project）不受影响。
     """
     dims = list(dimension_ids)
     if not dims:
@@ -1029,6 +1072,15 @@ def list_memories_by_dimension(
 
         sql += " AND " + agent_scope_sql("m.agent_tag")
         params.append(agent_id)
+    if owner_role_id is not None and role_scope:
+        # T-474：角色作用域过滤下推（LIMIT 前）；仅注入路径显式启用。
+        cols = table_columns(conn, "memories")
+        if {"scope", "owner_role_id"} <= cols:
+            sql += " AND (COALESCE(m.scope,'') != 'agent' OR m.owner_role_id = ?)"
+            params.append(owner_role_id)
+    elif role_scope and "scope" in table_columns(conn, "memories"):
+        # 未设角色：任何 scope=agent 条目都不得进注入（§10.10 读侧）
+        sql += " AND COALESCE(m.scope,'') != 'agent'"
     if match == "all":
         sql += " GROUP BY m.memory_id HAVING COUNT(DISTINCT t.dimension_id)=?"
         params.append(len(dims))

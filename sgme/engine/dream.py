@@ -265,6 +265,25 @@ def _archive_old_raw_files(session_conn: sqlite3.Connection, archive_days: int) 
     return cur.rowcount
 
 
+def _cleanup_sediment_log(
+    mem_conn: sqlite3.Connection,
+    retention_days: int = 180,
+) -> int:
+    """清理超期的 L1 沉淀指针（T-473 / V2.2 §6.0.5 / G-S1）。
+
+    按 ``ts`` 保留 ``retention_days`` 天，与 raw 冷归档同节奏。台账是衍生审计面，
+    不是原件；保留期 <= 0 由 DAO 拒绝（防误删全表）。失败不阻塞 Dream。
+    """
+    from sgme.data import l1_sediment_dao
+
+    removed = l1_sediment_dao.purge_before(
+        mem_conn, retention_days=int(retention_days)
+    )
+    if removed:
+        logger.info("Dream L1 沉淀指针清理 %d 行（保留 %d 天）", removed, retention_days)
+    return removed
+
+
 # T-205 v0.4②：出池归档时写入 superseded_by 的固定标记（可溯源本机制）
 PURGE_SUPERSEDED_BY = "dream_purge_expired"
 # 每批处理条数（生产 expired 数千条，分批防大事务长时间持锁）
@@ -379,6 +398,8 @@ def _render_report_md(
     lines.append(f"- TTL 过期标记：{stats['expired_count']}")
     lines.append(f"- 冷归档：{stats['archived_count']}")
     lines.append(f"- 信号 TTL 归档：{stats['signal_purged_count']}")
+    if stats.get("sediment_purged_count"):
+        lines.append(f"- L1 沉淀指针清理：{stats['sediment_purged_count']}")
     lines.append(f"- 关怀信号：{stats['care_signal_count']}")
     lines.append("")
     if quarantine and quarantine.get("total"):
@@ -567,6 +588,7 @@ def _run_dream_locked(
     expired_count = 0
     archived_count = 0
     signal_purged_count = 0
+    sediment_purged_count = 0
     if ttl_mark:
         try:
             ttl_cfg = cfg.get("ttl") or {}
@@ -611,6 +633,16 @@ def _run_dream_locked(
     except Exception as e:
         logger.exception("Dream 信号 TTL 归档失败（该阶段中止）: %s", e)
         stage_errors.append(f"信号 TTL 归档失败: {e}")
+    # T-473（V2.2 §6.0.5 / G-S1）：L1 沉淀指针按 ts 保留 180 天（可配），
+    # 与 raw 冷归档同节奏；台账是衍生审计面，不是原件。
+    try:
+        sediment_purged_count = _cleanup_sediment_log(
+            mem_conn,
+            int(dream_cfg.get("sediment_retention_days", 180) or 180),
+        )
+    except Exception as e:  # noqa: BLE001——清理失败不阻塞 Dream
+        logger.exception("Dream L1 沉淀指针清理失败（该阶段中止）: %s", e)
+        stage_errors.append(f"L1 沉淀指针清理失败: {e}")
     # D-80（2026-11-06）：块级提炼缓存按 TTL + 行数上限淘汰（缓存是加速器不是档案，
     # 过期不清理会随模型/提示词迭代无限增长）。
     try:
@@ -666,6 +698,7 @@ def _run_dream_locked(
         "expired_count": expired_count,
         "archived_count": archived_count,
         "signal_purged_count": signal_purged_count,
+        "sediment_purged_count": sediment_purged_count,
         "purged_pool_count": purged_pool_count,
         "care_signal_count": care_signal_count,
         "tokens": tokens,
@@ -675,6 +708,7 @@ def _run_dream_locked(
         f" / TTL 过期 {expired_count} / 冷归档 {archived_count}"
         f" / 信号归档 {signal_purged_count} / 关怀信号 {care_signal_count}"
         f" / 失败 {error_count}"
+        + (f" / 沉淀指针清理 {sediment_purged_count}" if sediment_purged_count else "")
         + (f" / 出池归档 {purged_pool_count}" if purged_pool_count else "")
     )
     quarantine = _quarantine_summary(mem_conn)  # B313：灰区待复核提示
