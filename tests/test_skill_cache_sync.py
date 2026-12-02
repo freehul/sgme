@@ -3,7 +3,8 @@
 
 D-59 的缓存实现有两类载体：
 1. Python 真源 ``adapters/_shared/skill_cache.py`` → 各适配器的随包副本
-   （hermes 平铺 + doubao/mimo/workbuddy/zcode 的 scripts/）——必须逐字节一致；
+   （hermes 平铺 + doubao/mimo/workbuddy/zcode 的 scripts/ + codex/claude-code
+   的包目录）——必须逐字节一致；
 2. dsh 的 TypeScript 移植 ``adapters/dsh/sgme-bridge/src/skill-cache.ts``——
    语言不同不能共用，但**协议常量必须同值**（清单文件、目录状态文件、协议版本）。
 
@@ -32,7 +33,7 @@ def _read(path: Path) -> str:
 
 
 def test_vendored_copies_match_source():
-    """五份 Python 副本与真源一致（不一致时给出修复命令）。"""
+    """七份 Python 副本与真源一致（不一致时给出修复命令）。"""
     bad = sync.drift()
     assert bad == [], (
         "副本与真源不一致，先跑 `python scripts/sync_shared_skill_cache.py`："

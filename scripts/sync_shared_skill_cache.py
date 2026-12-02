@@ -36,6 +36,9 @@ TARGETS = (
     ROOT / "adapters" / "mimo" / "scripts" / "skill_cache.py",
     ROOT / "adapters" / "workbuddy" / "scripts" / "skill_cache.py",
     ROOT / "adapters" / "zcode" / "scripts" / "skill_cache.py",
+    # D-60 / T-406b：动态 MCP 代理（codex / claude-code）在代理进程内落盘
+    ROOT / "adapters" / "codex" / "codex_sgme" / "skill_cache.py",
+    ROOT / "adapters" / "claude-code" / "claude_sgme" / "skill_cache.py",
 )
 
 
