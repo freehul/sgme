@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import re
 import string
 
 # 判据 1：最近 N 条用户消息长度阈值（字符数，<=）
@@ -116,3 +117,121 @@ def repair_hint(state: dict) -> str:
     if not state.get("is_cold"):
         return ""
     return _REPAIR_HINTS.get(state.get("reason", ""), "")
+
+
+# ---------------------------------------------------------------------------
+# D-83 用户反应分类（纯函数；首版只分类，不接闸、不产注入）
+# ---------------------------------------------------------------------------
+# 范围边界（2026-12-02 拍板，条件 C）：
+# - **不接 `should_repair`**：冷场修补的签名与语义保持原样；
+# - **不产注入内容**：`boundary` 只记录标签，不生成任何文案（语义交 D-68 遗忘链路）；
+# - **不做生产计数**：首版只交付纯函数 + 单测（生产 history 覆盖率不足）。
+# 四个标签按优先级排序：边界 > 纠正 > 拒绝策略 > 接受。
+REACTIONS: tuple[str, ...] = ("boundary", "rejected_strategy", "correction", "acceptance")
+_REACTION_PRIORITY: tuple[str, ...] = ("boundary", "correction", "rejected_strategy", "acceptance")
+
+# 否定语境前缀：`我不是说不要聊` 不是用户立边界
+_NEG_PREFIXES = ("不是", "并非", "没有", "不是说", "并不是", "没说")
+# D-68 遗忘请求词：同一句里的边界词交给遗忘链路，不重复记 boundary
+_FORGET_RE = re.compile(r"忘掉|忘记|别记住|不要记|不用记|删掉|抹掉")
+# 引用语境：引号内是转述，不是用户自己的表态
+_QUOTED_RE = re.compile(r"""("[^"]*"|'[^']*'|「[^」]*」|『[^』]*』|“[^”]*”)""")
+
+# 边界（别问了 / 不想聊 / 到此为止 / 别这样 / 越界 / 别管我）
+_BOUNDARY_RE = re.compile(
+    r"(?<![分特告识类级性])别(?:再)?(?:问|说|提|管|碰|叫)(?:了|我|这个|这件事)?"
+    r"|不(?:想|要)(?:再)?(?:聊|说|谈|提|继续)"
+    r"|到此为止|适可而止|够了|停下来"
+    r"|(?:不要|别)(?:这样|这么)"
+    r"|(?:有点|很|太)不舒服"
+    r"|越界|侵犯(?:隐私|边界)|隐私"
+    r"|别管我|不用你管"
+)
+# 拒绝策略（别讲道理 / 太官方 / 换个说法 / 没用）
+_REJECTED_RE = re.compile(
+    r"(?<![分特告识类级性])别(?:再)?(?:讲道理|说教|分析|评价|建议|用这种|这么)"
+    r"|不要(?:再)?(?:讲道理|说教|分析|评价|建议)"
+    r"|太(?:官方|假|机械|模板|敷衍)|像客服|模板化|敷衍"
+    r"|换个(?:说法|方式|话题)"
+    r"|(?:没用|不适用|不适合我|不合适)"
+    r"|(?:这|那)(?:种|样)(?:说法|方式|语气)(?:太|很)?(?:官方|假|机械|模板|敷衍)"
+)
+# 纠正（你记错了 / 我说的是 / 其实是 / 更正）
+_CORRECTION_RE = re.compile(
+    r"(?:你|您)(?:记错|搞错|弄错|说错|理解错|听错|误会)了?"
+    r"|不是(?:这个意思|那样|这么回事)"
+    r"|我说的是|我的意思是|其实是|实际上是|更正|纠正|准确地说|应该是"
+)
+# 接受（谢谢 / 听你的 / 就按这个办 / 没问题；短语表见下）
+_ACCEPT_RE = re.compile(r"谢谢|感谢|听你的|同意|就按(?:这个|这样)办|没问题")
+_ACCEPT_PHRASES = frozenset({
+    "好的", "好", "可以", "行", "嗯", "对", "是的", "没错", "没问题",
+    "就这样", "明白了", "知道了", "收到", "好的就这样", "行吧", "可以吧",
+})
+
+
+def _compact(text: str) -> str:
+    """去掉全部标点与空白，用于短语级接受判定。"""
+    return "".join(ch for ch in (text or "") if ch not in _PUNCT)
+
+
+def _negated(text: str, start: int) -> bool:
+    """匹配点前 6 字内出现否定前缀 → 视为否定语境。"""
+    window = text[max(0, start - 6):start]
+    return any(neg in window for neg in _NEG_PREFIXES)
+
+
+def _in_forget_sentence(text: str, pos: int) -> bool:
+    """匹配点所在句（按句末标点/换行切）是否含 D-68 遗忘请求词。"""
+    boundaries = "。！？!?；;\n"
+    left = 0
+    for i in range(pos - 1, -1, -1):
+        if text[i] in boundaries:
+            left = i + 1
+            break
+    right = len(text)
+    for i in range(pos, len(text)):
+        if text[i] in boundaries:
+            right = i
+            break
+    return bool(_FORGET_RE.search(text[left:right]))
+
+
+def classify_reaction(text: str) -> dict:
+    """对用户消息做四标签纯正则分类（D-83）。
+
+    返回 ``{"labels": [...], "primary": str|None}``：
+    - labels 按优先级排序（boundary > correction > rejected_strategy > acceptance）；
+    - 无命中 → labels=[]、primary=None；
+    - 四条排除规则：否定语境 / 引用语境 / D-68 同句去重 / 长度闸（<2 或 >300 字）。
+
+    **不产生任何文案**：调用方只能拿标签做观测或后续接线，不能直接注入。
+    """
+    empty = {"labels": [], "primary": None}
+    raw = (text or "").strip()
+    # ④ 长度闸：过短（单字寒暄）与过长（长文里正则不可靠）都不分类
+    if len(raw) < 2 or len(raw) > 300:
+        return empty
+    # ② 引用语境：先剥掉引号内转述
+    cleaned = _QUOTED_RE.sub("", raw)
+    matched: set[str] = set()
+
+    for label, pattern in (
+        ("boundary", _BOUNDARY_RE),
+        ("rejected_strategy", _REJECTED_RE),
+        ("correction", _CORRECTION_RE),
+    ):
+        for m in pattern.finditer(cleaned):
+            if label == "boundary" and (
+                _negated(cleaned, m.start()) or _in_forget_sentence(cleaned, m.start())
+            ):
+                continue  # ① 否定语境 / ③ D-68 同句去重
+            matched.add(label)
+            break
+
+    # 接受：短语表（去标点后全等）或显式致谢/同意
+    if _compact(cleaned) in _ACCEPT_PHRASES or _ACCEPT_RE.search(cleaned):
+        matched.add("acceptance")
+
+    labels = [label for label in _REACTION_PRIORITY if label in matched]
+    return {"labels": labels, "primary": labels[0] if labels else None}

@@ -65,3 +65,26 @@ def test_builtin_card_has_no_model_or_vendor_name(role_id: str) -> None:
     blob = json.dumps(data, ensure_ascii=False)
     hits = [n for n in FORBIDDEN_NAMES if n.lower() in blob.lower()]
     assert hits == [], f"{role_id} 出现模型/厂商名：{hits}"
+
+
+@pytest.mark.parametrize("role_id", BUILTIN)
+def test_builtin_card_slots_have_examples(role_id: str) -> None:
+    """D-69：六槽位每槽都要有示例台词（后端 _validate_profile 同口径硬校验）。"""
+    slots = _card(role_id)["data"]["extensions"]["sgme_profile"]["personality_slots"]
+    missing = [k for k, v in slots.items() if "示例" not in v and "例：" not in v and "例:" not in v]
+    assert missing == [], f"{role_id} 缺示例台词的槽位：{missing}"
+
+
+@pytest.mark.parametrize("role_id", ["companion", "friend"])
+def test_companion_friend_have_three_taboos(role_id: str) -> None:
+    """D-69：companion/friend 原 0 条禁忌，2026-12-02 各补 3 条。"""
+    slots = _card(role_id)["data"]["extensions"]["sgme_profile"]["personality_slots"]
+    taboo_slots = [k for k, v in slots.items() if "禁忌" in v]
+    assert len(taboo_slots) >= 3, f"{role_id} 禁忌不足 3 条：{taboo_slots}"
+
+
+@pytest.mark.parametrize("role_id", BUILTIN)
+def test_builtin_card_has_at_least_one_taboo(role_id: str) -> None:
+    """D-69：四卡 sgme_profile 至少一条禁忌（butler/mentor 原只有 personality 段）。"""
+    slots = _card(role_id)["data"]["extensions"]["sgme_profile"]["personality_slots"]
+    assert any("禁忌" in v for v in slots.values()), f"{role_id} 六槽位无禁忌"

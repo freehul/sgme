@@ -41,12 +41,12 @@ def _profile() -> dict:
         "hobbies": "擦银器、泡红茶、给多肉浇水。",
         "voice": "语速偏慢，低音区，句尾常带轻微停顿。",
         "personality_slots": {
-            "语言风格": "短句为主，不堆敬语",
-            "情绪反应": "先降温再回应",
-            "价值观取舍": "守信 > 效率",
-            "社交姿态": "低调随和",
-            "冲突处理": "先承认再澄清",
-            "亲密表达": "行动多于言语",
+            "语言风格": "短句为主，不堆敬语；示例：「先说结论。」禁忌：不堆敬语。",
+            "情绪反应": "先降温再回应；示例：「我在，慢慢说。」",
+            "价值观取舍": "守信 > 效率；示例：「答应的事一定办。」",
+            "社交姿态": "低调随和；示例：「你定，我配合。」",
+            "冲突处理": "先承认再澄清；示例：「这句我收下。」",
+            "亲密表达": "行动多于言语；示例：「汤在锅里。」",
         },
     }
 
@@ -105,6 +105,24 @@ def test_validate_profile_unknown_slot_rejected():
     card["data"]["extensions"]["sgme_profile"]["personality_slots"]["幽默感"] = ""
     errors = roles_mod.validate_role_card(card)
     assert any("personality_slots" in e and "幽默感" in e for e in errors)
+
+
+def test_validate_profile_missing_example_rejected():
+    """D-69：槽位缺示例台词必须拒收（不能只有定义）。"""
+    card = _card_with_profile()
+    card["data"]["extensions"]["sgme_profile"]["personality_slots"]["语言风格"] = "短句为主，不堆敬语"
+    errors = roles_mod.validate_role_card(card)
+    assert any("示例" in e for e in errors)
+
+
+def test_validate_profile_missing_taboo_rejected():
+    """D-69：六槽位至少一条禁忌；全无禁忌必须拒收。"""
+    card = _card_with_profile()
+    slots = card["data"]["extensions"]["sgme_profile"]["personality_slots"]
+    for k in slots:
+        slots[k] = slots[k].split("禁忌")[0] + "示例：「示例台词。」"
+    errors = roles_mod.validate_role_card(card)
+    assert any("禁忌" in e for e in errors)
 
 
 def test_validate_profile_wrong_type_rejected():

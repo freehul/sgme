@@ -160,6 +160,29 @@ def count_events(conn: sqlite3.Connection, role_id: str | None = None) -> int:
     return int(row[0] or 0)
 
 
+def relation_stats(conn: sqlite3.Connection, role_id: str) -> dict[str, Any]:
+    """D-81 关系积累量取数：公开生活事件的活跃天数 + 最早时刻。
+
+    - **排除 `is_secret=1`**：秘密是角色没说出口的事，不能拿来撑「关系积累」；
+    - 活跃天数 = `at` 的自然日（ISO UTC，前 10 位）去重计数；
+    - 最早时刻 = min(at)，供上层算关系跨度（跨度为角色级时间，不绑会话）。
+
+    只读；表不存在/查询异常由调用方静默降级（角色生活是加分项）。
+    """
+    row = conn.execute(
+        "select count(distinct substr(at, 1, 10)) as active_days, "
+        "min(at) as first_at "
+        "from role_life_events where role_id = ? and is_secret = 0",
+        (role_id,),
+    ).fetchone()
+    if row is None:
+        return {"active_days": 0, "first_at": None}
+    return {
+        "active_days": int(row["active_days"] or 0),
+        "first_at": row["first_at"],
+    }
+
+
 def _injected_today(conn: sqlite3.Connection, role_id: str, now: datetime) -> int:
     day_start = _iso(now.replace(hour=0, minute=0, second=0, microsecond=0))
     row = conn.execute(

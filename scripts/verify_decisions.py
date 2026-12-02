@@ -42,7 +42,7 @@
 
 ## 覆盖口径
 
-决策全集 = 设计文档编号 D-1～D-78 去掉 D-38～D-42 五个保留未用编号 = **73 项**。
+决策全集 = 设计文档编号 D-1～D-97 去掉 D-38～D-42 五个保留未用编号 = **92 项**。
 本脚本当前覆盖 len(CHECKS) 项；未覆盖项不是「已实现」，而是「还没有廉价
 源码判据」——新增决策时必须同步在 CHECKS 里补断言（AGENTS「决策级对账」）。
 
@@ -62,12 +62,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 S = ROOT / "sgme"
 
-# 决策全集条数（D-1～D-97：D-38～D-42 与 D-81～D-84 保留未用；
+# 决策全集条数（D-1～D-97：D-38～D-42 保留未用；
+# D-81～D-84 = 角色真实化四项（2026-12-02 拍板并落地，开关默认关）；
 # D-85～D-93 = 三平面 9 项补编（G-3，2026-11-16）；D-86/88/89/90/92 已补断言（T-400 第四批），
 # 余 D-85/87/91/93 仍为人工验——见台账 §二 三档分类；
 # D-94～D-96 = 本地提炼档三项机制补编（T-452，2026-11-29），均已补断言；
 # D-97 = 技能真源切库（2026-12-02 用户定案），已补断言）
-TOTAL_DECISIONS = 88
+TOTAL_DECISIONS = 92
 
 # 常用文件（断言按需取用；文件不存在 → 该断言判失败，并给出预期路径）
 FILES = {
@@ -100,6 +101,10 @@ FILES = {
     "last_mentions": S / "profile" / "last_mentions.py",
     "care_ops": S / "operations" / "care.py",
     "care_roles": S / "care" / "roles.py",
+    # Q5（2026-12-02）：D-81～D-84 角色真实化四项
+    "relation_state": S / "engine" / "relation_state.py",
+    "reply_rules": S / "care" / "reply_rules.py",
+    "role_life_dao": S / "data" / "role_life_dao.py",
     "role_metrics": S / "operations" / "role_metrics.py",
     "privacy_guard": S / "operations" / "privacy_guard.py",
     "routes_care": S / "server" / "routes_care.py",
@@ -560,6 +565,10 @@ def _(self):
         ("内容侧零成本信号", *has("meaning_anchor_mod", "def content_signal")),
         ("分位阈值 tier_thresholds", *has("meaning_anchor_mod", "def tier_thresholds")),
         ("回填脚本", *has("backfill_anchor", "def main")),
+        # 2026-12-02：权重表具名 + 标定来源/日期（标定尝试结论=不可标定，见
+        # docs/eval/D-50-D-73-标定报告-20261202.md）
+        ("权重表具名", *has("meaning_anchor_mod", "DEFAULT_WEIGHTS", "WEIGHTS_PROVENANCE")),
+        ("配置权重覆盖键", *has("config", '"weights"')),
     ]
 
 
@@ -771,6 +780,8 @@ def _(self):
         ("forget 落库（extra 白名单）", *has("memory_dao", '"forget_topic"')),
         ("memory_type 含 forget_request", *has("l2_extraction", "forget_request")),
         ("写入时置 forget_request", *has("l2_extraction", 'memory_type = "forget_request"')),
+        ("route S0 forget 短路", *has("route_rules", "def _is_forget_request",
+                                       '_discard("forget_request"')),
         ("注入侧排除遗忘请求", *has("profile_inject", "exclude_memory_types")),
     ]
 
@@ -791,7 +802,23 @@ def _(self):
             missing = [s for s in slots if s not in got]
             ok = not missing
             detail = f"{relpath}: 六槽位齐全" if ok else f"{relpath}: 缺槽位 {missing}"
+            # D-69（2026-12-02）：每槽示例台词 + 至少一条禁忌；companion/friend 原 0 条
+            no_example = [k for k, v in got.items()
+                          if isinstance(v, str) and not any(m in v for m in ("示例", "例：", "例:"))]
+            taboo_n = sum(1 for v in got.values() if isinstance(v, str) and "禁忌" in v)
+            if no_example:
+                ok = False
+                detail += f"; 缺示例台词 {no_example}"
+            if taboo_n == 0:
+                ok = False
+                detail += "; 六槽位无禁忌"
+            if role in ("companion", "friend") and taboo_n < 3:
+                ok = False
+                detail += f"; 禁忌 {taboo_n}/3"
         r.append((f"{role} 卡六槽位", ok, detail))
+    # 后端硬校验（D-69）：profile 槽位缺示例/全无禁忌必须拒收
+    r.append(("后端校验示例台词", *has("care_roles", "缺示例台词")))
+    r.append(("后端校验禁忌", *has("care_roles", "至少要有 1 条「禁忌」")))
     return r
 
 
@@ -830,6 +857,10 @@ def _(self):
         ("接线梦境", *has("dream", "compute_ttl_multiplier")),
         ("recall_count 自然日去重", *has("memory_stats_dao", "date(memory_stats.last_injected_at)")),
         ("last_recalled_at 写入", *has("memory_stats_dao", "last_recalled_at")),
+        # 2026-12-02 标定：默认参数具名 + 来源/日期 + 配置覆盖键 + 主路径接线
+        ("参数具名与标定来源", *has("recall_aging", "DEFAULT_COEFFICIENT", "DEFAULT_BASE", "CALIBRATION")),
+        ("配置覆盖键", *has("config", '"recall_aging"')),
+        ("五档处置主路径读配置", *has("ttl_disp", "resolve_params")),
     ]
 
 
@@ -902,6 +933,56 @@ def _(self):
         ("运维端点", *has("routes_ops", "refine-efficiency")),
         ("配置默认值", *has("config", "chunk_cache_enabled")),
         ("配置白名单（接口可改）", *has("config", '"chunk_replay_enabled", "chunk_replay_max_failures"')),
+    ]
+
+
+# ---------- Q5（2026-12-02）：D-81～D-84 角色真实化四项（默认全关） ----------
+
+@check("D-81", "关系位置注入（角色级关系积累量四档 + 空数据不注入 + 默认关）", "done")
+def _(self):
+    # 结构事实：无 session↔角色绑定，只用角色级数据（流水/演化层/生活事件）。
+    return [
+        ("关系积累纯函数（等权 1/3 + 四档 + 空数据 None）",
+         *has("relation_state", "def accumulation", "def tier", "def block_text")),
+        ("装配接线（dry_run 只观测 / 空数据不注入）",
+         *has("care_ops", "_relation_block", "dry_run", "relation_block")),
+        ("角色活跃天数排除秘密（is_secret=0）",
+         *has("role_life_dao", "def relation_stats", "is_secret = 0")),
+    ]
+
+
+@check("D-82", "生成前规则块（4 条既有禁令前移；紧跟主文、六槽位之前）", "done")
+def _(self):
+    return [
+        ("REPLY_RULES 唯一真源（4 条）",
+         *has("reply_rules", "REPLY_RULES: tuple[str, ...] = (")),
+        ("REWRITE_PROMPT 同源渲染（D-77 不另写一份）",
+         *has("care_ops", "reply_rules_mod.REPLY_RULES", "REWRITE_PROMPT")),
+        ("生成前规则块 + 独立开关",
+         *has("care_ops", "def _reply_block", "reply_contract", "reply_block")),
+    ]
+
+
+@check("D-83", "用户反应分类（四标签纯函数；首版不接闸、不产注入）", "done")
+def _(self):
+    return [
+        ("classify_reaction 纯函数",
+         *has("conversation_state", "def classify_reaction", "REACTIONS")),
+        ("四标签字面量",
+         *has("conversation_state", '"boundary"', '"rejected_strategy"',
+               '"correction"', '"acceptance"')),
+        ("装配观测字段（不进 system_prompt）",
+         *has("care_ops", "def _reaction_of", "reaction_classify", "user_message")),
+    ]
+
+
+@check("D-84", "补充规则 3 条（独立开关；第 3 条不越过 D-76③）", "done")
+def _(self):
+    return [
+        ("REPLY_RULES_EXTRA 3 条 + D-76 限定句",
+         *has("reply_rules", "REPLY_RULES_EXTRA", "仅限用户自身事实与本轮话题", "D-76")),
+        ("独立开关拼接（与 D-82 可分别回滚）",
+         *has("care_ops", "def _reply_extra_block", "reply_rules_extra", "reply_extra_block")),
     ]
 
 

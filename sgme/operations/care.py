@@ -21,8 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from sgme import config as sgme_config
+from sgme.care import reply_rules as reply_rules_mod
 from sgme.care import roles as roles_mod
 from sgme.data import memory_dao
+from sgme.data import role_life_dao
+from sgme.engine import conversation_state as conversation_state_mod
+from sgme.engine import relation_state as relation_state_mod
 from sgme.llm import provider as llm_provider
 from sgme.llm.cost_meter import record_call_usage
 from sgme.operations import privacy_guard
@@ -585,14 +589,15 @@ VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     )),
 )
 
-REWRITE_PROMPT = """你是角色「{role_name}」的对话质检员。下面这句回复越界了：{kinds}。
-请只改写这一句，要求：
-- 保持第一人称、口语、原意与情绪，长度不超过原句
-- 去掉越界表述：不自称 AI/助手/模型，不报模型名；不用客服话术；不做愧疚式道歉与挽留；不新增可核查专名与数字断言
-- 不新增任何原句没有的事实
-只输出改写后的这一句，不要解释。
-原句：{reply}
-"""
+REWRITE_PROMPT = (
+    "你是角色「{role_name}」的对话质检员。下面这句回复越界了：{kinds}。\n"
+    "请只改写这一句，要求：\n"
+    "- 保持第一人称、口语、原意与情绪，长度不超过原句\n"
+    "- " + "；".join(reply_rules_mod.REPLY_RULES) + "\n"
+    "- 不新增任何原句没有的事实\n"
+    "只输出改写后的这一句，不要解释。\n"
+    "原句：{reply}\n"
+)
 
 # 第三级阈值（D-77③）：**当前仅观测不生效**，判定值与阈值保留给后续启用。
 # 用户 2026-10-30 拍板：首版只做 ①软拦截 + ②记录，③硬后果只统计不生效。
@@ -1003,6 +1008,156 @@ def _pick_life_block(
         return None, ""
 
 
+# ---------- Q5（D-81～D-84）：角色真实化四项（开关默认全关） ----------
+
+def _iso_datetime(value: Any) -> datetime | None:
+    """宽松解析 ISO 时间（Z / 偏移 / 无时区）；失败返回 None。"""
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _relation_inputs(
+    role_id: str, mem_conn: sqlite3.Connection | None
+) -> tuple[int, int, int]:
+    """D-81 取数：返回 (经历条数 a, 活跃天数 b, 跨度天数 c)。
+
+    只用**角色级**数据（结构事实：无 session↔role 绑定）：
+    - a：角色流水优先（Q1 落地后的自然来源），无流水回退手写 timeline；
+      两者是同一段经历的不同载体，**不重复相加**；
+    - b：`role_life_events` 中 `is_secret=0` 的 distinct 自然日数；
+    - c：上述角色级数据最早时刻距今的天数。
+
+    任何异常静默降级成对应 0——角色真实化是加分项，不能拖垮装配。
+    """
+    a = b = c = 0
+    earliest: datetime | None = None
+
+    def _take(dt: datetime | None) -> None:
+        nonlocal earliest
+        if dt is not None and (earliest is None or dt < earliest):
+            earliest = dt
+
+    stream_n = 0
+    if mem_conn is not None:
+        try:
+            rows = memory_dao.list_role_stream(
+                mem_conn, role_id, limit=relation_state_mod.CAP_TIMELINE + 10
+            )
+            stream_n = len(rows)
+            for row in rows:
+                _take(_iso_datetime(row.get("occurred_at") or row.get("created_at")))
+        except Exception as e:  # noqa: BLE001——老库缺列/查询异常只降级
+            logger.warning("关系位置取数跳过角色流水（%s）: %s", role_id, e)
+
+    try:
+        evo = roles_mod.load_evolution(role_id, _evolution_dir())
+        timeline = [
+            e for e in (evo.get("timeline") or [])
+            if isinstance(e, dict) and str(e.get("event") or "").strip()
+        ]
+        a = stream_n if stream_n > 0 else len(timeline)
+        for entry in timeline:
+            _take(_iso_datetime(entry.get("at")))
+    except Exception as e:  # noqa: BLE001——演化层损坏只降级
+        logger.warning("关系位置取数跳过演化层（%s）: %s", role_id, e)
+
+    if mem_conn is not None:
+        try:
+            stats = role_life_dao.relation_stats(mem_conn, role_id)
+            b = int(stats.get("active_days") or 0)
+            _take(_iso_datetime(stats.get("first_at")))
+        except Exception as e:  # noqa: BLE001——生活表异常只降级
+            logger.warning("关系位置取数跳过生活事件（%s）: %s", role_id, e)
+
+    if earliest is not None:
+        c = max(
+            0,
+            int((datetime.now(timezone.utc) - earliest).total_seconds() // 86400),
+        )
+    return a, b, c
+
+
+def _relation_block(
+    cfg: dict[str, Any], role_id: str, mem_conn: sqlite3.Connection | None
+) -> tuple[str | None, dict[str, Any] | None]:
+    """D-81 装配块 + 观测值；enabled=false → (None, None)。
+
+    `dry_run=true`（默认）只返回观测值、不拼提示词；`dry_run=false` 才注入。
+    空数据（a==0 且 b==0）→ 不注入（block_text 返回 None）。
+    """
+    rcfg = ((cfg.get("care") or {}).get("relation_state") or {})
+    if not rcfg.get("enabled", False):
+        return None, None
+    a, b, c = _relation_inputs(role_id, mem_conn)
+    score = relation_state_mod.accumulation(a, b, c)
+    info: dict[str, Any] = {
+        "tier": relation_state_mod.tier(score),
+        "score": round(score, 4),
+        "a": a,
+        "b": b,
+        "c": c,
+        "injected": False,
+    }
+    if bool(rcfg.get("dry_run", True)):
+        return None, info
+    block = relation_state_mod.block_text(
+        a, b, c, max_chars=_evo_int(rcfg.get("max_chars", 200), 200)
+    )
+    if block:
+        info["injected"] = True
+        return block, info
+    return None, info
+
+
+def _reply_block(cfg: dict[str, Any]) -> str | None:
+    """D-82 生成前规则块（4 条）；开关关 → None。"""
+    rcfg = ((cfg.get("care") or {}).get("reply_contract") or {})
+    if not rcfg.get("enabled", False):
+        return None
+    return reply_rules_mod.render_block(
+        reply_rules_mod.REPLY_RULES,
+        title="【回复规则】",
+        max_chars=_evo_int(rcfg.get("max_chars", 600), 600),
+    )
+
+
+def _reply_extra_block(cfg: dict[str, Any]) -> str | None:
+    """D-84 补充规则块（3 条，独立开关）；开关关 → None。"""
+    rcfg = ((cfg.get("care") or {}).get("reply_rules_extra") or {})
+    if not rcfg.get("enabled", False):
+        return None
+    return reply_rules_mod.render_block(
+        reply_rules_mod.REPLY_RULES_EXTRA,
+        title="【补充规则】",
+        max_chars=_evo_int(rcfg.get("max_chars", 300), 300),
+    )
+
+
+def _reaction_of(cfg: dict[str, Any], user_message: str | None) -> dict[str, Any] | None:
+    """D-83 分类结果；开关关或无用户消息 → None（首版不产注入）。"""
+    rcfg = ((cfg.get("care") or {}).get("reaction_classify") or {})
+    if not rcfg.get("enabled", False):
+        return None
+    text = (user_message or "").strip()
+    if not text:
+        return None
+    try:
+        return conversation_state_mod.classify_reaction(text)
+    except Exception as e:  # noqa: BLE001——分类是观测，失败不阻塞装配
+        logger.warning("用户反应分类失败（已跳过）: %s", e)
+        return None
+
+
 def assemble(
     role_id: str,
     mem_conn: sqlite3.Connection,
@@ -1012,6 +1167,7 @@ def assemble(
     render: bool = False,
     user_name: str | None = None,
     agent_id: str | None = None,
+    user_message: str | None = None,
 ) -> OperationResult:
     """角色沟通提示词装配：角色卡 + persona 物化 + 用户画像（零物化）。
 
@@ -1024,6 +1180,14 @@ def assemble(
     - profile_blocks：用户画像（I1/I2/I3 分层注入，零物化——可选项；
       inject_mode 仅作兼容开关：非空 = 附加默认三层画像，模板名不再生效）
     - care_policy：extensions.sgme_care 关怀策略（问候模板/触发规则/频率档位）
+
+    2026-12-02（Q5 / D-81～D-84，默认全关）新增产物：
+    - reply_block：D-82 生成前规则块（主文后、六槽位前，≤600 字）
+    - reply_extra_block：D-84 补充规则块（紧随 reply_block，≤300 字）
+    - relation_block / relation_state：D-81 关系位置块与观测值
+      （dry_run=true 时只给 relation_state，不拼 system_prompt）
+    - reaction：D-83 用户反应分类结果（只在开关开且传 user_message 时给；
+      **不进 system_prompt**——首版不产注入）
 
     **换皮不换芯**：换角色 = 换装配输出（表达风格 + 主动策略），记忆池不动。
 
@@ -1055,6 +1219,14 @@ def assemble(
             sys_prompt = _render_macros(
                 sys_prompt, str(data.get("name") or role_id), user_name
             )
+        # D-82 / D-84（2026-12-02）：生成前规则块——紧跟主文，六槽位之前。
+        # 两条独立开关：D-82 关、D-84 开时也能单独工作（可分别回滚）。
+        reply_block = _reply_block(cfg)
+        if reply_block:
+            sys_prompt = f"{sys_prompt.rstrip()}\n\n{reply_block}"
+        reply_extra_block = _reply_extra_block(cfg)
+        if reply_extra_block:
+            sys_prompt = f"{sys_prompt.rstrip()}\n\n{reply_extra_block}"
         persona = roles_mod.load_persona(role_id, _persona_dir())
         care_policy = (data.get("extensions") or {}).get("sgme_care")
         profile_blocks: list[dict] = []
@@ -1089,6 +1261,13 @@ def assemble(
                     evolution_block, str(data.get("name") or role_id), user_name
                 )
             sys_prompt = f"{sys_prompt.rstrip()}\n\n{evolution_block}"
+        # D-81（2026-12-02）：关系位置——演化层之后、生活块之前。
+        # dry_run=true 只给观测值；空数据不注入；开关关时零行为变化。
+        relation_block, relation_info = _relation_block(cfg, role_id, mem_conn)
+        if relation_block:
+            sys_prompt = f"{sys_prompt.rstrip()}\n\n{relation_block}"
+        # D-83（2026-12-02）：用户反应分类只作为返回体观测，**不进 prompt**。
+        reaction = _reaction_of(cfg, user_message)
         # 2026-11-02 任务 B：角色离线生活（可选块）。
         # 拼在 system_prompt **末尾**——位置即权重，且这样八个适配器零改动就能拿到
         # （写进独立字段的话，没人消费等于没做）。失败静默降级，绝不阻塞装配。
@@ -1122,6 +1301,12 @@ def assemble(
         "role_stream_items": (
             evolution_items.get("timeline", 0) if role_stream_source == "memory" else 0
         ),
+        # 2026-12-02（Q5 / D-81～D-84）：四项真实化产物（默认全关 → None）
+        "reply_block": reply_block,
+        "reply_extra_block": reply_extra_block,
+        "relation_block": relation_block,
+        "relation_state": relation_info,
+        "reaction": reaction,
         # D-61（2026-11-04）：档位扁平暴露（缺省 silent），消费方按档位决定
         # 说话时机：silent=只记录 / session=聊天中带出 / push=关键信号才推。
         "care_level": roles_mod.get_care_level(card),
