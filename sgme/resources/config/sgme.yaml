@@ -83,13 +83,13 @@ refine:
     interval_min: 60   # 2026-08-20：10→60min，白天减少撞限流频率（会话结束 refine_trigger 仍即时提炼）
   # A 组规则层（2026-11-28）：L2 解析后的零 LLM 后置守卫，拦三类小模型稳定判错的边界
   # ——无角色会话的 agent 自述 / 环境事实 / 一次性运维状态。实现见 engine/route_guard.py。
-  # mode: off=不判 | shadow=只计数不改写（默认，用于量精确率）| enforce=命中即丢并计数。
+  # mode: off=不判 | shadow=只计数不改写 | enforce=命中即丢并计数。
   # 2026-11-28 实测：对 heldout2 人工标注精确率 93.3%（应丢 23 条拦下 15 条，召回 60.9%）、
-  # heldout2 新模型产出上拦 11 条全部合理 → 达标（门槛 90%）切 enforce。
-  # 切 enforce 的前置条件：离线对 heldout2 人工标注的精确率 ≥90%（实测记录见
-  # SGME-internal docs/plans/交接-记忆提炼小模型Qwen3-4B-20261127.md 十四）。
+  # heldout2 新模型产出上拦 11 条全部合理 → 达标（门槛 90%），已切 enforce。
+  # 2026-12-02 起 enforce 生效：命中即丢（agent_scope_without_role / env_fact_to_card /
+  # transient_state 三类），丢弃数计守卫统计。
   route_guard:
-    mode: shadow
+    mode: enforce
     rules:
       agent_scope_without_role: true
       env_fact_to_card: true

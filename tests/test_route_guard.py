@@ -112,7 +112,8 @@ def test_mode_off_never_flags():
     assert keep is True and rule is None
 
 
-def test_shadow_keeps_but_counts():
+def test_shadow_keeps_but_counts(monkeypatch):
+    monkeypatch.setattr(rg, "_read_cfg", lambda: ("shadow", dict.fromkeys(rg.ALL_RULES, True)))
     item = _unit("VPS 当前状态：SSH 正常，up 11 天")
     keep, rule = rg.decide(item, active_role=None)
     assert keep is True and rule is None          # shadow 不丢

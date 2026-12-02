@@ -1008,13 +1008,16 @@ DEFAULT_REFINE_CONFIG = {
     # 背景：>10MB 文件反复超时，3 个超大文件占失败风暴 92%。0 或负数 = 关闭体积闸。
     "max_file_bytes": 10 * 1024 * 1024,
     # A 组规则层（2026-11-28）：L2 解析后的零 LLM 后置守卫（engine/route_guard.py）。
-    # mode: off 不判 / shadow 只计数 / enforce 命中即丢。默认 shadow 保守；
-    # 实测精确率达标（≥90%）后再切 enforce——见交接文档十四。
+    # mode: off 不判 / shadow 只计数 / enforce 命中即丢。
+    # 2026-11-28 实测：heldout2 人工标注精确率 93.3% ≥ 90% 门槛 → 达标切 enforce。
     # 2.1 定案 Q7：route 由 (type_axis, scope) 规则派生，模型不输出 route。
-    # off 不派生 | shadow 只计数（默认，观察期）| enforce 改写 route。
+    # off 不派生 | shadow 只计数（默认）| enforce 改写 route。
+    # ⚠️ 不得切 enforce（2026-11-27 交接文档十四结论）：小模型 type/scope 判对率
+    # 57.7% 未达标（目标 75%+）；2026-12-02 生产抽检 type 误标仍常见（过程流水标
+    # procedural 等）。顺序必须是「先修模型把 type/scope 判对，再开派生」。
     "route_derive": {"mode": "shadow"},
     "route_guard": {
-        "mode": "shadow",
+        "mode": "enforce",
         "rules": {
             "agent_scope_without_role": True,
             "env_fact_to_card": True,
