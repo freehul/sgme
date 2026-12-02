@@ -6,6 +6,7 @@
 - GET  /v1/admin/config            → 返回当前生效配置（含默认值合并）
 - GET  /v1/admin/config/{section}  → 返回单个配置段（l2_extraction/scene_aggregate/refine/search/backup）
 - PUT  /v1/admin/config            → 更新配置段（部分更新，合并后落盘）
+- POST /v1/admin/config/reload     → 从磁盘热重载配置（D-8，2026-12-02；无需重启）
 - 仅管理员 Key 可调
 
 v0.7 §7 重构后：读写/校验/落盘编排全部下沉到 ``sgme.operations.config``
@@ -27,6 +28,8 @@ from sgme import config as sgme_config
 from sgme.operations.config import get_config as get_config_operation
 from sgme.operations.config import get_config_section as get_config_section_operation
 from sgme.operations.config import get_http_payload as config_get_http_payload
+from sgme.operations.config import reload_config as reload_config_operation
+from sgme.operations.config import reload_payload as config_reload_payload
 from sgme.operations.config import update_config as update_config_operation
 from sgme.operations.config import update_payload as config_update_payload
 from sgme.server.app import require_admin_key, run_operation
@@ -80,6 +83,24 @@ def update_config_post(payload: ConfigUpdateRequest, request: Request,
                        _: str = Depends(require_admin_key)):
     """契约 §5 兼容：POST /v1/admin/config 等价 PUT（更新配置）。"""
     return _do_update_config(payload, request)
+
+
+@router.post("/reload")
+def reload_config(request: Request, _: str = Depends(require_admin_key)):
+    """从磁盘热重载配置（D-8）：运营直改 sgme.yaml / llm.yaml 后无需重启。
+
+    重载失败（坏 YAML / 供应商表不兼容）返回 500 且**保留旧配置**——热重载是
+    旁路，不得把运行中的服务打挂。
+    """
+    cfg = request.app.state.cfg
+    try:
+        data = run_operation(reload_config_operation, cfg)
+    except Exception:
+        audit_admin_op(request, "config_reload", target="*", result="fail")
+        raise
+    audit_admin_op(request, "config_reload", target="*", result="success")
+    request.app.state.cfg = cfg
+    return config_reload_payload(data)
 
 
 def _do_update_config(payload: ConfigUpdateRequest, request: Request) -> dict:

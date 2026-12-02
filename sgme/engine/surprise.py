@@ -8,6 +8,11 @@ surprise = 1 - 最大 jaccard 相似度（0-1，越大越意外）。纯词法�
 - confidence：compared < 30 记 "low"（冷启动样本不足），否则 "normal"
 - surprise = 1 - max(jaccard)；空比对池视为全新 → 1.0
 - batch_backfill 只算分不写库（写库由后续落库链路决定），仅返回统计
+- **forget_request 豁免**：永不计算（compute_for_store 直接 None），也永不因低惊讶
+  被合并（merge_gate 恒拒绝）——遗忘请求是独立指令，不能被相似度稀释
+- **D-50 第五先验**：落库分位由 meaning_anchor.compute_m 作「只加分」项消费
+- **D-29 合并辅助判据**：LLM 判 merge 时由 merge_gate 复核——低惊讶（相似）才允许
+  合并，高惊讶降级 store（宁留重复，不误合并）
 """
 
 from __future__ import annotations
@@ -26,6 +31,14 @@ SAMPLE_LIMIT = 300
 
 # 分位分布采样上限（最近 N 条已算过分的同类记忆）
 PERCENTILE_SAMPLE_LIMIT = 500
+
+#: D-68 软遗忘请求的专用 memory_type（原设计写 instruction，代码消费侧统一
+#: forget_request——dream / recall_aging 的遗忘豁免都按此值判）。
+FORGET_REQUEST_TYPE = "forget_request"
+
+#: D-78 × D-29 合并闸默认阈值：惊讶度 ≤ 该值（与同类型已有记忆足够相似）才允许合并。
+#: 0.35 = 同类型分位后 35%，启用前须按生产分布标定（见 config l3.rules.surprise_merge_gate）。
+DEFAULT_MERGE_GATE_MAX_SURPRISE = 0.35
 
 # 英文/数字段：小写化后按空格切；中文段：滑窗 2-gram
 _EN_RE = re.compile(r"[a-z0-9]+")
@@ -181,6 +194,40 @@ def _percentile_of(
     return round(below / n, 6), n
 
 
+def merge_gate(
+    memory_type: str | None,
+    surprise: float | None,
+    *,
+    max_surprise: float = DEFAULT_MERGE_GATE_MAX_SURPRISE,
+) -> tuple[bool, str]:
+    """D-78 × D-29 合并辅助判据：低惊讶才允许合并。
+
+    语义：惊讶度 = 1 − 与同类型已有记忆的最大相似度。**低惊讶 = 与已有记忆高度
+    相似 = 适合合并**；高惊讶 = 新内容，合并会把新信息揉进旧条目（丢边界），
+    拒绝合并、降级 store（宁留重复，不误合并，与 T-202 B1 保守口径一致）。
+
+    **forget_request 恒拒绝**（不论阈值多宽）：遗忘请求是独立指令，永不因
+    「与已有记忆相似」被合并/稀释——这就是 D-78 的「永不因低惊讶合并」。
+
+    惊讶度未计算（None：空内容/计算异常/落库旁路失败）→ fail-open 放行，
+    由原裁决（LLM/规则）决定——惊讶度是辅助判据，不能成为单点阻断。
+
+    Returns:
+        (是否放行, 理由)；理由用于日志与 reason 留痕。
+    """
+    if str(memory_type or "") == FORGET_REQUEST_TYPE:
+        return False, "forget_request 永不因低惊讶合并"
+    if surprise is None:
+        return True, "惊讶度未计算，按原裁决"
+    try:
+        value = float(surprise)
+    except (TypeError, ValueError):
+        return True, "惊讶度非法，按原裁决"
+    if value <= float(max_surprise):
+        return True, f"惊讶度 {value:.3f} ≤ {float(max_surprise):.2f}（低惊讶，允许合并）"
+    return False, f"惊讶度 {value:.3f} > {float(max_surprise):.2f}（高惊讶，拒绝合并）"
+
+
 def compute_for_store(
     conn,
     content: str | None,
@@ -200,8 +247,14 @@ def compute_for_store(
     **旁路语义**：任何异常都返回 None，绝不阻塞落库——惊讶度是排序先验，
     没有它记忆照样该存。``sample_limit`` 取 150 而非默认 300：落库是热路径，
     每条记忆都要扫同类样本，控制在几十毫秒内。
+
+    **forget_request 豁免（D-78）**：遗忘请求永不计算惊讶度（返回 None），
+    也永不因低惊讶被合并——遗忘指令必须按原样生效，不能被「像不像旧记忆」影响。
     """
     try:
+        if str(memory_type or "") == FORGET_REQUEST_TYPE:
+            logger.debug("惊讶度豁免：memory_type=forget_request（不计算、不落库）")
+            return None
         text = (content or "").strip()
         if not text:
             # 空内容没有"惊讶"可言：返回 None（= 未计算），而不是 1.0 冒充最高惊讶

@@ -81,6 +81,10 @@ ONE_OFF_KEYWORDS: tuple[str, ...] = (
 
 _TIME_SPAN_DAYS = 731.0  # 2 年（含闰年）作为「稳定」封顶
 
+#: D-78 第五先验：惊讶度加分权重默认值（只加分；0 = 关闭）。
+#: 配置覆盖见 ttl.meaning_anchor.surprise_bonus。
+DEFAULT_SURPRISE_BONUS = 0.05
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -121,9 +125,16 @@ def compute_m(
     max_in_degree: int,
     has_feeling: bool = False,
     recall_count: int = 0,
+    surprise: float | None = None,
+    surprise_bonus: float = DEFAULT_SURPRISE_BONUS,
     now: datetime | None = None,
 ) -> float:
-    """单条记忆的意义锚 M（0–1）。纯函数，便于单测与离线回放。"""
+    """单条记忆的意义锚 M（0–1）。纯函数，便于单测与离线回放。
+
+    D-78 第五先验（2026-12-02）：``surprise``（0–1，同类型分位）作**只加分**项——
+    ``M += surprise_bonus × surprise``。只加分不加不减：未计算（None）与 0 等价，
+    不会因先验缺失把旧记忆的分压低。``surprise_bonus=0`` 即关闭该加分项。
+    """
     now = now or _now()
     # ① 维度先验
     prior = max(0.0, min(1.0, dimension_prior))
@@ -161,7 +172,20 @@ def compute_m(
         bonus += 0.05
     if recall_count and recall_count > 0:
         bonus += 0.05
-    return max(0.0, min(1.0, m + min(0.10, bonus)))
+    bonus = min(0.10, bonus)
+    # D-78 第五先验（2026-12-02，只加分）：独立于上面两项的 0.10 配额——
+    # 若共用配额，feeling+recall 都在的记忆会把惊讶度加分完全吞掉（等于没接）。
+    if surprise is not None:
+        try:
+            s_val = max(0.0, min(1.0, float(surprise)))
+        except (TypeError, ValueError):
+            s_val = 0.0
+        try:
+            s_weight = max(0.0, min(1.0, float(surprise_bonus)))
+        except (TypeError, ValueError):
+            s_weight = DEFAULT_SURPRISE_BONUS
+        bonus += s_weight * s_val
+    return max(0.0, min(1.0, m + bonus))
 
 
 def _prior_sql() -> str:
@@ -185,11 +209,32 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
+def _surprise_bonus_weight(cfg: dict | None) -> float:
+    """读 ``ttl.meaning_anchor.surprise_bonus``（D-78 第五先验权重）。
+
+    缺省/非法值回落 ``DEFAULT_SURPRISE_BONUS``；允许 0（关闭加分项）。
+    """
+    if not isinstance(cfg, dict):
+        return DEFAULT_SURPRISE_BONUS
+    try:
+        val = ((cfg.get("ttl") or {}).get("meaning_anchor") or {}).get(
+            "surprise_bonus", DEFAULT_SURPRISE_BONUS
+        )
+    except AttributeError:
+        return DEFAULT_SURPRISE_BONUS
+    try:
+        weight = float(val)
+    except (TypeError, ValueError):
+        return DEFAULT_SURPRISE_BONUS
+    return weight if 0.0 <= weight <= 1.0 else DEFAULT_SURPRISE_BONUS
+
+
 def recompute(
     conn: sqlite3.Connection,
     *,
     only_null: bool = False,
     now: datetime | None = None,
+    cfg: dict | None = None,
 ) -> dict:
     """重算并落库 meaning_anchor，返回统计（count / distribution / thresholds）。
 
@@ -197,16 +242,19 @@ def recompute(
         conn: memory.db 连接。
         only_null: 只补 NULL 行（梦境每日任务用；全量回填走脚本 --apply）。
         now: 注入时钟（测试用）。
+        cfg: 运行时配置；读 ttl.meaning_anchor.surprise_bonus（D-78 第五先验权重）。
     """
     now = now or _now()
     deg = _in_degree_map(conn)
     max_deg = max(deg.values()) if deg else 0
+    surprise_bonus = _surprise_bonus_weight(cfg)
 
     where = "m.status='active'"
     if only_null:
         where += " AND m.meaning_anchor IS NULL"
     sql = f"""
         SELECT m.memory_id, m.content, m.occurred_at, m.updated_at, m.feeling,
+               m.surprise,
                COALESCE(s.recall_count, 0) AS recall_count,
                (SELECT {_prior_sql()} FROM memory_tags t WHERE t.memory_id = m.memory_id) AS prior
         FROM memories m
@@ -227,6 +275,9 @@ def recompute(
             max_in_degree=max_deg,
             has_feeling=bool(r["feeling"]),
             recall_count=int(r["recall_count"] or 0),
+            # D-78 第五先验：落库的分位/绝对值直接消费（NULL → None，不编造分数）
+            surprise=(float(r["surprise"]) if r["surprise"] is not None else None),
+            surprise_bonus=surprise_bonus,
             now=now,
         )
         updates.append((m_value, str(r["memory_id"])))

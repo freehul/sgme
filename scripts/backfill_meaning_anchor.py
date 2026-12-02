@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from sgme import config  # noqa: E402
 from sgme.data import db  # noqa: E402
 from sgme.engine import meaning_anchor  # noqa: E402
 
@@ -67,7 +68,11 @@ def main(argv: list[str] | None = None) -> int:
             "applied": bool(args.apply),
         }
         if args.apply:
-            stats = meaning_anchor.recompute(conn, only_null=args.only_null)
+            # D-78：按 ttl.meaning_anchor.surprise_bonus 加权（与梦境回填同一口径）
+            cfg = config.load_config(quiet=True)
+            stats = meaning_anchor.recompute(
+                conn, only_null=args.only_null, cfg=cfg
+            )
             result["updated"] = stats["count"]
             result["distribution_after"] = meaning_anchor.distribution(conn)
         hi, lo = meaning_anchor.tier_thresholds(conn)

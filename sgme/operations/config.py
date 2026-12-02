@@ -296,3 +296,26 @@ def update_payload(data: dict[str, Any]) -> dict[str, Any]:
         "section": data["section"],
         "config": data["section_config"],
     }
+
+
+# ---------- 操作 3：配置热重载（D-8，2026-12-02） ----------
+
+def reload_config(cfg: dict[str, Any]) -> OperationResult:
+    """从磁盘重载配置并就地替换运行时字典（D-8 热重载）。
+
+    与 ``update_config`` 互补：更新是「接口 → 内存 → 落盘」，本操作是
+    「磁盘 → 内存」——运营直接改 sgme.yaml / llm.yaml 后调本操作（或由
+    ``engine.config_watcher`` 定时触发），无需重启进程。
+
+    解析/校验失败**保留旧配置**并回失败态（热重载是旁路，坏配置不得把服务打挂）。
+    """
+    try:
+        sgme_config.reload_runtime_config(cfg)
+    except Exception as e:  # noqa: BLE001 —— 配置解析异常对入口是「重载失败」而非 500 崩溃
+        return OperationResult.fail(ERR_INTERNAL, f"配置重载失败（保留旧配置）: {e}")
+    return OperationResult.succeed({"status": "ok", "config": _all_sections(cfg)})
+
+
+def reload_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """投影为「热重载」HTTP 契约形态：段快照供调用方即时核对。"""
+    return {"status": data["status"], "config": data["config"]}

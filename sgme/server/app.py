@@ -1112,6 +1112,14 @@ def create_app(
                 cost_scheduler.ensure_scheduler(cfg, data_dir=d)
             except Exception as e:
                 print(f"[SGME cost] 用量日汇总定时器启动失败（不影响启动）: {e}")
+            # D-8（2026-12-02）：配置热重载定时器（磁盘 → 内存）。此前只有
+            # API 改内存的方向；运营直改 sgme.yaml / llm.yaml 后必须重启才生效。
+            # 线程持有 cfg 引用，重载就地替换；失败保留旧配置，不影响服务。
+            try:
+                from sgme.engine import config_watcher
+                config_watcher.ensure_scheduler(cfg)
+            except Exception as e:
+                print(f"[SGME config] 热重载定时器启动失败（不影响启动）: {e}")
             # T-112：skills.db 首次同步 + 向量后台预热（daemon 线程，失败不阻断启动）。
             # 结构化同步快（403 条约 1-3 秒）；向量首次全量约 13 分钟（Ollama bge-m3
             # 每批 10 条约 19 秒），故只补一小批后交由循环预热逐步补齐——期间
@@ -1134,6 +1142,12 @@ def create_app(
         try:
             from sgme.engine import cost_scheduler as cost_sched_mod
             cost_sched_mod.stop_scheduler(timeout=2.0)
+        except Exception:
+            pass
+        # D-8（2026-12-02）：配置热重载线程置位停止（幂等）
+        try:
+            from sgme.engine import config_watcher as config_watcher_mod
+            config_watcher_mod.stop_scheduler(timeout=2.0)
         except Exception:
             pass
         try:

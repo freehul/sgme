@@ -572,7 +572,10 @@ def _run_dream_locked(
                 from sgme.engine import meaning_anchor, ttl_disposition
 
                 if bool((ttl_cfg.get("meaning_anchor") or {}).get("enabled", True)):
-                    anchor_stats = meaning_anchor.recompute(mem_conn, only_null=True)
+                    # D-78：传 cfg 以读取 surprise_bonus（第五先验权重）
+                    anchor_stats = meaning_anchor.recompute(
+                        mem_conn, only_null=True, cfg=cfg
+                    )
                     logger.info("Dream 意义锚回填: %s 条", anchor_stats.get("count"))
                 disp_stats = ttl_disposition.dispose(mem_conn, cfg)
                 archived_extra = ttl_disposition.archive_sleeping(
