@@ -3,21 +3,28 @@
 
 扩展模块路由：skills.enabled=true 时由 server/app.py 挂载（镜像 care 模块开关
 方式——禁用时整个 router 不注册，/v1/skills* 自然 404，核心零影响）。
-鉴权：全部 require_agent_key（读侧是 agent 消费面，与记忆同权限级）。
+鉴权：全部 require_agent_key（技能读侧 = agent 消费面；提名采纳是调用端
+显式提名通道的同级能力，不是管理员写侧）。
 
 与 /v1/admin/skills（routes_admin.py，skills_hub 写仓 CRUD + admin key）的边界：
 - 写侧治理（put/remove/sync）归 admin 端点（另一工作流）；
-- 本文件只做**读侧披露**——L0/L1/L2/L3 四级 + 统一搜索 skills 层的数据源端点。
+- 本文件以**读侧披露**为主——L0/L1/L2/L3 四级 + 统一搜索 skills 层的数据源端点；
+- 唯一例外 = 调用端显式提名通道（D21-34 / D21-39）：GET /v1/skills/nominations
+  + POST /v1/skills/nominations/adopt（Agent Key）。采纳只落「技能候选
+  （pending）」，不直接写检索主面；写侧治理与 promote 仍在 admin 面。
 
 端点：
 - GET  /v1/skills                        L0 索引列表（budget 截断）
+- GET  /v1/skills/nominations            提名队列（pending + 惰性过期，D21-34/39）
+- POST /v1/skills/nominations/adopt      采纳提名 → 候选 pending（D21-34/39）
 - GET  /v1/skills/{name}/digest          L1 摘要（frontmatter+骨架+uses）
 - GET  /v1/skills/{name}?section=        L2 全文 / 节选
 - POST /v1/skills/{name}/materialize     L3 字节保真落盘 {dest_dir}（**落盘在服务端**）
 - GET  /v1/skills/{name}/package         跨机完整包：流式 tar.gz + MANIFEST.sha256（T-281）
 - GET  /v1/skills/{name}/files/{relpath} 跨机单文件原始字节 + X-File-Sha256（T-281）
 
-业务逻辑全在 ``sgme.operations.skills``，本模块只做协议翻译（入口禁止写业务）；
+业务逻辑全在 ``sgme.operations.skills`` / ``sgme.operations.skill_nominations``，
+本模块只做协议翻译（入口禁止写业务）；
 包通道的 tar.gz 组包/流式、HTTP 头与 304 判定属**协议层**（枚举/哈希/配额仍在
 operations 层，先算哈希再开流）。
 索引缓存：app.state.skills_index 惰性建 BM25 索引对象 + rebuild_if_stale 复用
@@ -53,6 +60,17 @@ class MaterializeRequest(BaseModel):
 
     dest_dir: str
     allowed_roots: list[str] | None = None
+
+
+class NominationAdoptRequest(BaseModel):
+    """调用端提名采纳（D21-34 / D21-39）：凭指针提交 SKILL.md 全文。
+
+    与 ``POST /v1/admin/skill-candidates/adopt`` 的提名 body 同形（``{nomination_id,
+    content}``）；两类键分开是因为 agent 通道用 Agent Key，管理通道用 Admin Key。
+    """
+
+    nomination_id: str
+    content: str
 
 
 # 2026-11-02 移除 `_ensure_index`：它每次 GET /v1/skills 全量扫盘建 BM25 写进
@@ -190,6 +208,70 @@ def skills_catalog_version(
     if skills_conn is None:
         return {"catalog_version": "disabled"}
     return {"catalog_version": catalog_version(skills_conn)}
+
+
+# ---------- 调用端显式提名通道（D21-34 / D21-39，Agent Key） ----------
+#
+# route=skill 只出提名建议，候选唯一来源 = adopt（整改 §七-A5 / Q7）。管理面
+# 队列与采纳仍在 /v1/admin/*（Admin Key）；本节是**调用端**（agent 会话面）的
+# 同机制入口：同一 operations 流水线、同一 adopt 六契约，只差鉴权级别。
+# ⚠️ 路由顺序：GET /v1/skills/nominations 是静态两段路径，必须声明在
+# /v1/skills/{name} 之前，否则会被「技能名 = nominations」的动态路由吞掉。
+
+
+@router.get("/v1/skills/nominations")
+def skills_nominations(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+    _: str = Depends(require_agent_key),
+):
+    """提名队列（agent 通道）：pending 指针 + 状态计数，查询时惰性过期。"""
+    from sgme.operations.skill_nominations import (
+        list_nominations,
+        retention_days_from_cfg,
+    )
+
+    mem_conn: sqlite3.Connection | None = getattr(request.app.state, "mem_conn", None)
+    if mem_conn is None:
+        raise api_error("ERR_INTERNAL", "memory.db 不可用，提名队列无法读取")
+    return list_nominations(
+        mem_conn,
+        limit=limit,
+        retention_days=retention_days_from_cfg(request.app.state.cfg or {}),
+    )
+
+
+@router.post("/v1/skills/nominations/adopt")
+def skills_nomination_adopt(
+    payload: NominationAdoptRequest,
+    request: Request,
+    _: str = Depends(require_agent_key),
+):
+    """采纳提名（agent 通道）：``{nomination_id, content}`` → 指针 adopted + 候选 pending。
+
+    校验全在 ``operations.skill_nominations.adopt_nomination``：content 必填 /
+    ≤8K / 过 gates / 禁 scripts 声明 / 与指针摘录句子重合 / 幂等键 =
+    nomination_id；失败按业务错误码返回（app.py::ERROR_CODES 映射）。
+    """
+    from sgme.operations.skill_nominations import adopt_nomination
+
+    mem_conn: sqlite3.Connection | None = getattr(request.app.state, "mem_conn", None)
+    if mem_conn is None:
+        raise api_error("ERR_INTERNAL", "memory.db 不可用，提名无法采纳")
+    skills_conn: sqlite3.Connection | None = getattr(request.app.state, "skills_conn", None)
+    res = adopt_nomination(
+        mem_conn,
+        skills_conn,
+        str(payload.nomination_id or "").strip(),
+        payload.content,
+    )
+    if not res.get("ok"):
+        raise api_error(
+            str(res.get("error_code") or "ERR_INTERNAL"),
+            str(res.get("message") or "提名采纳失败"),
+            res.get("details"),
+        )
+    return res
 
 
 # ---------- GET /v1/skills/{name}/manifest （D-59 二级缓存比对） ----------

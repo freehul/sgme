@@ -30,8 +30,10 @@ skill_name 的持久化说明
 frontmatter 解析后**返回**，其持久化由既有 store/gates 流程写入 skills 主表承担
 （本 DAO 只管指针状态，不重复存第二份真相源）。
 
-分层：本模块只管 SQL + 指针状态机；提名分派在 ``sgme/engine/routing.py``，
-采纳入口/错误码 → HTTP 映射由后续 WP6（管理面端点）接入。
+分层：本模块只管 SQL + 指针状态机；提名分派在 ``sgme/engine/routing.py``。
+D21-39「候选唯一来源 = adopt」的候选落库在 ``operations/skill_nominations.py``：
+DAO 提供 ``before_adopt`` 回调口，operations 层在回调里写 ``skill_candidates``
+（pending），入口层（HTTP agent/admin 双通道 + MCP）共用同一条流水线。
 """
 from __future__ import annotations
 
@@ -43,7 +45,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 # operations.errors 是叶子模块（零内部依赖），data 层可安全 import 其错误码常量
-from sgme.operations.errors import ERR_INVALID_ARGS, ERR_NOT_FOUND, ERR_TOO_LARGE
+from sgme.operations.errors import (
+    ERR_INTERNAL,
+    ERR_INVALID_ARGS,
+    ERR_NOT_FOUND,
+    ERR_TOO_LARGE,
+)
 
 #: 指针状态机（与 db.py DDL 的 CHECK 一致）
 VALID_STATUSES: tuple[str, ...] = ("pending", "adopted", "expired")
@@ -215,6 +222,7 @@ def adopt(
     content: str,
     *,
     gates_check: Callable[[str], list[str]],
+    before_adopt: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """采纳一条提名指针（幂等键 = nomination_id；契约见模块 docstring，优先级从高到低）。
 
@@ -225,11 +233,17 @@ def adopt(
         gates_check: 技能门禁校验回调，签名 ``content -> list[str]``（违规清单，
             空列表 = 通过）。由调用方注入（通常包 ``sgme.skills.gates.lint_skill``），
             DAO 层不直接依赖具体门禁实现。
+        before_adopt: 指针落 adopted 前的**落库回调**（可选），签名
+            ``(content, pointer) -> dict``；返回值并入成功回执（如 candidate_id）。
+            异常 → 采纳失败、指针保持 pending。D21-39「候选唯一来源 = adopt」的
+            候选落库由 operations 层通过本回调实现，DAO 仍只管指针状态。
 
     Returns:
         成功：``{"ok": True, "nomination_id", "skill_name", "adopted_at",
-        "already_adopted"}``；失败：``{"ok": False, "error_code", "message",
-        "details"?}``。本函数不落技能库——技能落库由既有 store/gates 流程完成。
+        "already_adopted"}``（另并入 ``before_adopt`` 返回的候选字段）；
+        失败：``{"ok": False, "error_code", "message", "details"?}``。
+        本函数不直接落技能库——候选落库由 ``before_adopt`` 回调承担；正式技能
+        落成（promote）仍由既有 store/gates 流程完成。
     """
     pointer = get(conn, nomination_id)
     if pointer is None:
@@ -291,7 +305,18 @@ def adopt(
             "或改走新建技能通道（POST /v1/skills）",
         )
 
-    # 采纳成功：只落指针状态；技能落库由既有 store/gates 流程完成（本 DAO 不碰 skills.db）
+    # 采纳成功：只落指针状态；技能落库由既有 store/gates 流程完成（本 DAO 不碰 skills.db）。
+    # before_adopt：D21-39「候选唯一来源 = adopt」的候选落库钩子（operations 层注入）；
+    # 先落候选、后置指针——候选失败则指针保持 pending（可重试，候选按幂等键去重）。
+    extra: dict[str, Any] = {}
+    if before_adopt is not None:
+        try:
+            extra = dict(before_adopt(content, dict(pointer)) or {})
+        except ValueError as e:
+            return _fail(ERR_INVALID_ARGS, f"采纳落库失败：{e}")
+        except Exception as e:  # noqa: BLE001——落库失败不吞成 ok
+            return _fail(ERR_INTERNAL, f"采纳落库失败：{e}")
+
     adopted_at = _now()
     conn.execute(
         "UPDATE skill_nominations SET status='adopted', adopted_at=? WHERE nomination_id=?",
@@ -304,6 +329,7 @@ def adopt(
         "skill_name": _frontmatter_name(content),
         "adopted_at": adopted_at,
         "already_adopted": False,
+        **extra,
     }
 
 

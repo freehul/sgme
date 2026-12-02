@@ -1486,39 +1486,6 @@ def admin_skill_candidates_pending(
     return r.data
 
 
-def _nomination_gates_check(skills_conn: sqlite3.Connection | None):
-    """构造提名采纳的门禁回调（``content -> violations``，复用 skills 写侧同一套）。
-
-    与 operations/skill_workspace._lint_violations 同源：parse_skill_md 解析 →
-    ``sgme.skills.gates.lint_skill``（frontmatter 必填 / pattern 枚举 / 8K 上限 /
-    kebab-case / uses 合法性）。``reject_scripts_declaration`` 已在
-    ``skill_nomination_dao.adopt`` 内部强制（DS-B-3 最高优先级），此处不重复。
-    existing_names 取 skills.db 全量技能名（全库唯一性判据；库不可用时退空集，
-    仅放弃重名检查，其余格式门禁照常生效）。
-    """
-    from sgme.skills.gates import lint_skill
-    from sgme.skills.indexer import parse_skill_md
-
-    existing: set[str] = set()
-    if skills_conn is not None:
-        try:
-            from sgme.data import skills_dao
-
-            existing = {
-                str(r["name"]) for r in skills_dao.list_skills(skills_conn)
-            }
-        except Exception:  # noqa: BLE001——库读失败不阻断格式门禁
-            existing = set()
-
-    def _check(content: str) -> list[str]:
-        parsed = parse_skill_md(content) or {}
-        meta = parsed.get("meta") or {}
-        name = str(meta.get("name") or "")
-        return lint_skill(meta, parsed.get("body") or content, name, existing)
-
-    return _check
-
-
 @router.post("/v1/admin/skill-candidates/adopt")
 def admin_skill_candidate_adopt(
     payload: SkillCandidateAdoptRequest | NominationAdoptRequest,
@@ -1536,14 +1503,14 @@ def admin_skill_candidate_adopt(
     """
     # ---- 2.1 D-36：提名指针采纳通道 ----
     if isinstance(payload, NominationAdoptRequest):
-        from sgme.data import skill_nomination_dao as nom_dao
+        from sgme.operations.skill_nominations import adopt_nomination
 
         skills_conn = getattr(request.app.state, "skills_conn", None)
-        res = nom_dao.adopt(
+        res = adopt_nomination(
             request.app.state.mem_conn,
+            skills_conn,
             payload.nomination_id.strip(),
             payload.content,
-            gates_check=_nomination_gates_check(skills_conn),
         )
         if not res.get("ok"):
             # 错误码 → HTTP 状态映射见 app.py::ERROR_CODES
@@ -2115,30 +2082,22 @@ def admin_skill_nominations(
     查询时惰性清理：响应前顺手调 ``expire_older_than(conn,
     cfg.skills.nominations_retention_days)``（默认 30 天未采纳自动过期，
     D-36）——不引后台任务，看过一次队列即完成一次清理。
+
+    与 agent 通道 ``GET /v1/skills/nominations`` 共用
+    ``operations.skill_nominations.list_nominations``（同一机制，仅鉴权级别不同）。
     """
-    from sgme.data import skill_nomination_dao as nom_dao
+    from sgme.operations.skill_nominations import (
+        list_nominations,
+        retention_days_from_cfg,
+    )
 
     mem_conn: sqlite3.Connection = request.app.state.mem_conn
     cfg = request.app.state.cfg or {}
-    try:
-        retention_days = int(
-            (cfg.get("skills") or {}).get("nominations_retention_days") or 30
-        )
-    except (TypeError, ValueError):
-        retention_days = 30
-    expired = 0
-    try:
-        expired = nom_dao.expire_older_than(mem_conn, retention_days)
-    except Exception:  # noqa: BLE001——清理是旁路，失败不阻塞列表
-        logger.warning("提名指针惰性过期清理失败", exc_info=True)
-    items = nom_dao.list_pending(mem_conn, limit=limit)
-    return {
-        "items": items,
-        "count": len(items),
-        "by_status": nom_dao.count_by_status(mem_conn),
-        "expired_this_call": expired,
-        "retention_days": retention_days,
-    }
+    return list_nominations(
+        mem_conn,
+        limit=limit,
+        retention_days=retention_days_from_cfg(cfg),
+    )
 
 
 @router.get("/v1/admin/pending-route")

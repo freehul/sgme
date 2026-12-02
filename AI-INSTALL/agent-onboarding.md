@@ -507,13 +507,15 @@ L2 提炼对低置信度产物打 `needs_review=1`：**不进主注入块、不�
 
 ### 8.5.4 时间线与 2.1 管理队列（2.1 新增）
 
-> 2.1 新增的管理面 HTTP 入口（管理操作**不设 MCP 工具**，走 HTTP 既有先例——同 skill_candidate_* / purge 的口径）。地址同 `{base}`，均带 `X-API-Key`。
+> 2.1 新增的管理面 HTTP 入口（管理操作**不设 MCP 工具**，走 HTTP 既有先例——同 skill_candidate_* / purge 的口径；**唯一例外 = 调用端显式提名通道**，D21-34/D21-39：提名采纳是 agent 会话面能力，同时提供 MCP 工具与 Agent Key 的 HTTP 端点，见下表）。地址同 `{base}`，均带 `X-API-Key`。
 
 | 端点 | 鉴权 | 要点 |
 |---|---|---|
 | `GET /v1/timeline` | Agent Key | 时间线视图（2.1 §7.4）：记忆侧 + wiki 侧事件按 `occurred_at` 归并排序；参数 `scope=user\|agent`、`owner_role_id`（scope=agent 时**必填**，缺 → 422）、`from`/`to`、`limit`/`offset`；`occurred_at` 缺失条目恒排末尾并标 `time_unknown=true`；`occurred_precision=approx` 条目带 `occurred_display="约 YYYY"` |
+| `GET /v1/skills/nominations` | Agent Key | **调用端提名通道**（D21-34/D21-39）：pending 指针列表（含 `age_days`）+ `by_status`；查询时惰性清理（默认 30 天）。MCP 等价工具 `skill_nomination_list` |
+| `POST /v1/skills/nominations/adopt` | Agent Key | **调用端提名采纳**：body `{"nomination_id": "...", "content": "<SKILL.md 全文>"}` → 指针置 adopted + 技能候选（`status=pending`，人审前不进检索主面）；content 必填/≤8K/过 gates/禁 scripts 声明/与指针摘录有 ≥10 字句子重合；幂等键 = nomination_id。MCP 等价工具 `skill_nomination_adopt` |
 | `GET /v1/admin/skill-nominations` | Admin Key | 提名指针队列（D-36）：pending 列表（含 `age_days`）+ `by_status` 计数；查询时惰性清理（默认 30 天未采纳自动过期，`skills.nominations_retention_days` 可调） |
-| `POST /v1/admin/skill-candidates/adopt` | Admin Key | **body 双形态分流**：`{"nomination_id": "...", "content": "<SKILL.md 全文>"}` → 提名指针采纳（D-36，幂等键 nomination_id，scripts 禁声明 + gates 门禁在服务端强制）；`{"memory_id": "...", ...}` → D-67 旧通道（skill_candidate 记忆转候选池）。缺字段 → 422 统一错误信封 |
+| `POST /v1/admin/skill-candidates/adopt` | Admin Key | **body 双形态分流**：`{"nomination_id": "...", "content": "<SKILL.md 全文>"}` → 提名指针采纳（D-36，同机制，额外落候选）；`{"memory_id": "...", ...}` → D-67 旧通道（skill_candidate 记忆转候选池）。缺字段 → 422 统一错误信封 |
 | `GET /v1/admin/pending-route` | Admin Key | PENDING_ROUTE 人工分类队列（F-4）分页列表；与既有低置信兜底队列 `GET /v1/admin/inbox` 互不可见 |
 | `POST /v1/admin/pending-route/{entry_id}/resolve` | Admin Key | 人工收尾一条 PENDING_ROUTE：body `{"resolved_to": "memory\|wiki\|skill\|project\|discard\|constraint"}`（必填，可带 `"reviewer"` 留痕）；已处理 → 400，不属于本队列 → 404 |
 

@@ -72,8 +72,8 @@ def create_candidate(
         INSERT OR IGNORE INTO skill_candidates
           (memory_id, name, description, content, category, tags, confidence,
            status, reason, note, reviewer, source, content_sha256,
-           created_at, updated_at, reviewed_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           suggested_kind, suggested_domain, created_at, updated_at, reviewed_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             rec["memory_id"],
@@ -89,6 +89,8 @@ def create_candidate(
             rec.get("reviewer") or None,
             rec.get("source") or "memory_route",
             rec.get("content_sha256") or None,
+            rec.get("suggested_kind") or None,
+            rec.get("suggested_domain") or None,
             now,
             now,
             rec.get("reviewed_at") or None,
