@@ -1003,14 +1003,20 @@ def salvage_contract(text: str, dimensions: list[dict[str, Any]]) -> CardContrac
 def check_contract(sample: dict[str, Any], contract: CardContract | None) -> dict[str, Any]:
     """把契约结果与样本期望比对；只做可复现的机械比对。"""
     expected = sample.get("expected") or {}
+    exp_slot_total = len(expected.get("card_patches") or [])
     kind = sample.get("kind")
     if contract is None:
+        # parse 失败 = 槽位全 miss：expected 槽位计入分母，不得从统计中消失
+        # （历史 bug：此处缺 card_expected_slots 键，聚合层 or 0 把 6 件判空的
+        #  info 样本槽位从分母里丢掉，msg 格式评测 slot expected=0）。
         return {
             "empty_ok": False,
             "card_slot_hits": [],
             "card_slot_hit_rate": 0.0,
             "card_value_hits": [],
             "card_value_hit_rate": 0.0,
+            "card_expected_slots": exp_slot_total,
+            "card_matched_slots": 0,
             "card_extra": [],
             "no_card_violation": False,
             "nomination_hits": [],
@@ -1027,6 +1033,8 @@ def check_contract(sample: dict[str, Any], contract: CardContract | None) -> dic
             "empty_card_patches": len(patches),
             "empty_stream": len(contract.stream),
             "empty_nominations": len(nominations),
+            "card_expected_slots": exp_slot_total,
+            "card_matched_slots": 0,
             "card_slot_hits": [],
             "card_slot_hit_rate": None,
             "card_value_hits": [],
