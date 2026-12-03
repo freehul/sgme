@@ -78,6 +78,7 @@ DEFAULT_OUT = ROOT / "tmp" / "eval_card"
 DEFAULT_SAMPLES = DEFAULT_OUT / "samples.json"
 # 主机不写死内网地址（数据卫生铁律）：缺省回环，真实地址由 --host 或环境变量传
 DEFAULT_HOST = os.environ.get("SGME_EVAL_LLM_HOST", "http://127.0.0.1:1234/v1")
+_CONV_FORMAT = "simple"  # 主流程按 --conv-format 覆盖
 DEFAULT_MODEL = os.environ.get("SGME_EVAL_LLM_MODEL", "sgme-q3s8")
 
 # §30.7 门槛（仅写入 meta 供报告引用；程序不自动判「达标」）
@@ -812,15 +813,28 @@ def _to_utc_z(ts: str | None) -> str | None:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_conversation(sample: dict[str, Any]) -> str:
-    """会话原文：已知画像上下文（system）+ 新会话（user/assistant）。"""
+def build_conversation(sample: dict[str, Any], msg_format: str = "simple") -> str:
+    """会话原文：已知画像上下文（system）+ 新会话（user/assistant）。
+
+    msg_format:
+      - simple = [user]/[assistant] 简式（q3s8 时代评测口径）
+      - msg    = [msg#N] 时间戳 角色: 生产口径（_format_conversation 同款）
+    """
     lines: list[str] = []
     profile = sample.get("known_profile") or []
     if profile:
         lines.append("[system] 会话开始前已注入的已知画像（仅作背景，不要重复记卡）：")
         lines.extend(f"  - {line}" for line in profile)
-    for m in sample.get("messages") or []:
-        lines.append(f"[{m.get('role', 'user')}] {m.get('content', '')}")
+    if msg_format == "msg":
+        for i, m in enumerate(sample.get("messages") or [], 1):
+            role = m.get("role", "user")
+            ts = m.get("timestamp") or "2026-12-03T10:00:0{}Z".format(i % 10)
+            lines.append(f"[msg#{i}] {ts} {role}:")
+            lines.append(f"  {m.get('content', '')}")
+            lines.append("")
+    else:
+        for m in sample.get("messages") or []:
+            lines.append(f"[{m.get('role', 'user')}] {m.get('content', '')}")
     return "\n".join(lines)
 
 
@@ -847,7 +861,7 @@ def render_v030(
     dim_text = "\n".join(dim_lines) if dim_lines else "- (无可用维度)"
 
     out = template.replace("{{dimensions}}", dim_text).replace(
-        "{{conversation}}", build_conversation(sample)
+        "{{conversation}}", build_conversation(sample, msg_format=_CONV_FORMAT)
     )
     if "{{chunk_time}}" in out:
         ct = _to_utc_z(sample.get("chunk_time"))
@@ -884,6 +898,45 @@ def call_model(
         "sampling": {"temperature": temperature, "top_p": 0.9},
     }
     return call_openai_compatible(prompt, provider_cfg, {"timeout_s": timeout_s})
+
+
+def split_prompt_contract(prompt: str, marker: str = "## 现在开始") -> list[dict[str, str]]:
+    """合同 b：按训练口径拆 system（规则+示例）/ user（chunk_time+conversation）。"""
+    if marker in prompt:
+        head, tail = prompt.split(marker, 1)
+        return [{"role": "system", "content": head.strip()},
+                {"role": "user", "content": marker + tail}]
+    return [{"role": "user", "content": prompt}]
+
+
+def call_model_messages(
+    messages: list[dict[str, str]],
+    *,
+    host: str,
+    model: str,
+    timeout_s: float,
+    max_tokens: int,
+    temperature: float,
+) -> tuple[str, dict[str, Any]]:
+    """合同 b 调用：messages 形式（system/user 拆分，与训练口径一致）。"""
+    import httpx
+    from sgme.llm.provider import make_client
+
+    body = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.9,
+        "stream": False,
+    }
+    with make_client(timeout_s=timeout_s) as cli:
+        resp = cli.post(host.rstrip("/") + "/chat/completions", json=body)
+        resp.raise_for_status()
+        data = resp.json()
+    choice = (data.get("choices") or [{}])[0]
+    text = (choice.get("message") or {}).get("content", "") or ""
+    return text, data.get("usage") or {}
 
 
 # ======================================================================
@@ -1376,6 +1429,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out", default=str(DEFAULT_OUT), help="产物目录（默认 tmp/eval_card/）")
     p.add_argument("--model", default=DEFAULT_MODEL, help="LM Studio 模型名（默认 sgme-q3s8）")
     p.add_argument("--host", default=DEFAULT_HOST, help="OpenAI 兼容基址（默认回环；可用 SGME_EVAL_LLM_HOST）")
+    p.add_argument("--contract", default="a", choices=["a", "b"],
+                   help="分段合同：a=整段塞一条 user（旧基线口径）；b=system/user 拆分（训练口径）")
+    p.add_argument("--conv-format", default="simple", choices=["simple", "msg"],
+                   help="会话渲染格式：simple=[user]简式（旧评测口径）；msg=[msg#N]生产口径")
     p.add_argument("--timeout", type=float, default=180.0, help="单次调用超时秒（默认 180）")
     p.add_argument("--max-tokens", type=int, default=4096, help="max_tokens（默认 4096）")
     p.add_argument("--temperature", type=float, default=0.2, help="采样温度（默认 0.2，评测求稳）")
@@ -1412,7 +1469,9 @@ def _load_samples(path: Path) -> list[dict[str, Any]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _CONV_FORMAT
     args = parse_args(argv)
+    _CONV_FORMAT = args.conv_format
     out_dir = Path(args.out).resolve()
     samples_path = Path(args.samples).resolve()
 
@@ -1510,14 +1569,24 @@ def main(argv: list[str] | None = None) -> int:
                         f"{last_error}\n请只输出一个合法 JSON 对象（三个数组必须同时存在），"
                         "不要解释、不要代码围栏。"
                     )
-                text, usage = call_model(
-                    ask,
-                    host=args.host,
-                    model=args.model,
-                    timeout_s=args.timeout,
-                    max_tokens=args.max_tokens,
-                    temperature=args.temperature,
-                )
+                if args.contract == "b":
+                    text, usage = call_model_messages(
+                        split_prompt_contract(ask),
+                        host=args.host,
+                        model=args.model,
+                        timeout_s=args.timeout,
+                        max_tokens=args.max_tokens,
+                        temperature=args.temperature,
+                    )
+                else:
+                    text, usage = call_model(
+                        ask,
+                        host=args.host,
+                        model=args.model,
+                        timeout_s=args.timeout,
+                        max_tokens=args.max_tokens,
+                        temperature=args.temperature,
+                    )
                 rec["attempts"].append({
                     "n": attempt + 1,
                     "chars": len(text or ""),

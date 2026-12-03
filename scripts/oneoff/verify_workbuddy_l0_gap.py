@@ -33,12 +33,21 @@ def load_env(path: pathlib.Path) -> dict:
 
 
 def base_url() -> str:
+    # 与 adapters/workbuddy/scripts/sgme_client.py 的 resolve_addresses 对齐：
+    # 环境变量优先（本机实际走 NAS，地址经 SGME_HTTP_URL 注入），再看 install.json 的新/旧格式。
+    for name in ("SGME_HTTP_URL", "SGME_BASE_URL"):
+        v = (os.environ.get(name) or "").strip()
+        if v:
+            return v.rstrip("/")
     p = pathlib.Path.home() / ".sgme" / "install.json"
     try:
         if p.is_file():
             d = json.loads(p.read_text(encoding="utf-8"))
             if d.get("base_url"):
                 return str(d["base_url"]).rstrip("/")
+            http = d.get("http")
+            if isinstance(http, dict) and http.get("host"):
+                return f"http://{http['host']}:{http.get('port', 9910)}"
     except (OSError, json.JSONDecodeError):
         pass
     return "http://127.0.0.1:9910"
