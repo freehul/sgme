@@ -9,12 +9,15 @@ SQL 与校验在 data/memory_card_dao.py。
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from typing import Any
 
 from sgme.data import memory_card_dao as dao
 from sgme.data.db import CARD_MAX_CHARS, CARD_SCHEMA, SLOT_MAX_CHARS
 from sgme.operations.errors import ERR_INVALID_ARGS, ERR_NOT_FOUND, OperationResult
+
+logger = logging.getLogger("sgme.operations.cards")
 
 MAX_HISTORY = 200
 
@@ -68,8 +71,13 @@ def update_slot(
     *,
     reason: str | None = None,
     changed_by: str = "user",
+    cfg: dict | None = None,
 ) -> OperationResult:
     """写一个槽位（覆盖式）+ 留痕。value 传 None/空 = 清除该槽位。
+
+    T-491（2026-12-03）：写入成功后按 D-31 手动档案对账规则触发旁路扫描
+    （``reconcile.enabled`` 默认关）。对账失败只记 warning，绝不回滚卡写入、
+    不阻塞主路径。
 
     Raises（转错误码）：
         ERR_INVALID_ARGS: 未知卡片/槽位、类型不符、超硬上限
@@ -85,7 +93,44 @@ def update_slot(
         return OperationResult.fail(ERR_INVALID_ARGS, str(e))
     except Exception as e:  # noqa: BLE001
         return OperationResult.fail(ERR_INVALID_ARGS, f"卡片写入失败: {e}")
-    return OperationResult.succeed(out)
+    result = OperationResult.succeed(out)
+    _reconcile_after_card_update_safe(mem_conn, card_id, slot_key, out.get("value"), cfg)
+    return result
+
+
+def _reconcile_after_card_update_safe(
+    mem_conn: sqlite3.Connection,
+    card_id: str,
+    slot_key: str,
+    value: Any,
+    cfg: dict | None,
+) -> None:
+    """T-491 旁路触发：用户改卡后的手动档案对账（开关关 = 零调用）。
+
+    旁路铁律：对账是「让旧流水别和新卡打架」，不是「让卡写成功」——
+    任何异常只记日志，绝不回滚已写入的卡槽。
+    """
+    try:
+        from sgme.engine import card_reconcile
+
+        if cfg is None:
+            # 入口层（HTTP/MCP）会传 app.state.cfg；直接调用/脚本场景才现读一次。
+            from sgme import config as sgme_config
+
+            cfg = sgme_config.load_config(quiet=True)
+        if not card_reconcile.is_enabled(cfg):
+            return
+        stats = card_reconcile.reconcile_after_card_update(
+            card_id, slot_key, value, mem_conn, cfg,
+        )
+        if stats.get("slept") or stats.get("skipped"):
+            logger.info(
+                "卡片对账（改卡）: %s.%s slept=%s skipped=%s next_cursor=%s",
+                card_id, slot_key, stats.get("slept"), stats.get("skipped"),
+                stats.get("next_cursor"),
+            )
+    except Exception as e:  # noqa: BLE001——对账失败不影响卡写入
+        logger.warning("卡片对账触发失败（不影响卡写入）: %s", e)
 
 
 def history(

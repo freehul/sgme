@@ -1125,6 +1125,16 @@ DEFAULT_DREAM_CONFIG = {
 }
 
 
+# T-491（2026-12-03）：D-31 手动档案对账（卡片化重定义）灰度参数。
+# 默认关 = 零行为变化：改卡 / 提炼晋升都不扫描流水、不写 reconcile_audit。
+# 开启后仍受 max_items / max_chars 双上限约束（规则 5），单次超限记游标续查。
+DEFAULT_RECONCILE_CONFIG = {
+    "enabled": False,
+    "max_items": 100,       # 单次对账最多处置/检查的流水条数
+    "max_chars": 100_000,   # 单次扫描累计正文字符上限
+}
+
+
 # D-52 / D-50（2026-11-04）：TTL 到期五档处置与意义锚 M 的运行参数。
 # 分档阈值用**分位**而非绝对分：9.11.4 实测等权 M 的 p10–max 仅 0.268–0.865，
 # 旧绝对阈值 0.80 / 0.50 会把 86% 打成一档（三档严重不均衡）。
@@ -1313,6 +1323,28 @@ def _merge_scene_config(user_cfg: dict | None) -> dict:
         for cls, tokens in oc.items():
             if isinstance(tokens, list):
                 base["origin_class"][str(cls)] = [str(t) for t in tokens if str(t).strip()]
+    return base
+
+
+def _merge_reconcile_config(user_cfg: dict | None) -> dict:
+    """合并 reconcile 段默认值与用户配置（T-491；只认已知键）。
+
+    支持 ``reconcile: true`` 裸布尔写法（等价 enabled=true）；上限非法
+    （bool/0/负数/非整数）一律回落默认，避免把扫描锁死或一次扫全表。
+    """
+    base = dict(DEFAULT_RECONCILE_CONFIG)
+    if isinstance(user_cfg, bool):
+        base["enabled"] = user_cfg
+        return base
+    if not isinstance(user_cfg, dict):
+        return base
+    if isinstance(user_cfg.get("enabled"), bool):
+        base["enabled"] = user_cfg["enabled"]
+    for key in ("max_items", "max_chars"):
+        val = user_cfg.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            continue
+        base[key] = val
     return base
 
 
@@ -2691,6 +2723,8 @@ def load_config(
         "care": _merge_care_config(sgme_cfg.get("care")),
         # D-52/D-50（2026-11-04）：TTL 五档与意义锚参数（梦境与注入两侧读）
         "ttl": _merge_ttl_config(sgme_cfg.get("ttl")),
+        # T-491（2026-12-03）：D-31 手动档案对账开关与批量上限（默认关）
+        "reconcile": _merge_reconcile_config(sgme_cfg.get("reconcile")),
         # D-53（2026-11-04）：scene_key 来源类映射
         "scene": _merge_scene_config(sgme_cfg.get("scene")),
         # D-58/D-64（2026-11-04）：兼容期契约（capabilities + 409/410）

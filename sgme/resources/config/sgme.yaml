@@ -225,6 +225,17 @@ ttl:
   meaning_anchor:
     enabled: true             # 梦境任务先回填 meaning_anchor
     refresh_days: 1
+reconcile:
+  # T-491 / D-31（2026-12-03）：手动档案对账（卡片化重定义）灰度开关。
+  # 默认关 = 零行为变化：改卡 / 提炼晋升都不扫描流水、不写 reconcile_audit。
+  # 开 = ① 用户改卡后，与卡槽「同主体 + 明确冲突」的 active 流水软停用
+  #      （lifecycle=sleeping，天然退出注入）
+  # ② 提炼晋升的新流水与卡槽明确冲突 → needs_review=1 待审（手动优先）
+  # 判定保守：改口词表（D-28 同源）/ 数值冲突 / 同槽同主体互斥，判不了不动手。
+  # 单次对账受 max_items / max_chars 双上限约束，截断时游标记入审计表可续查。
+  enabled: false
+  max_items: 100             # 单次最多处置/检查的流水条数
+  max_chars: 100000          # 单次扫描累计正文字符上限
 scene:
   # D-53（2026-11-04）：scene_key 的「来源类」映射（coding/desktop/mobile/other）。
   # 未登记的 agent → default_class。coding 占 5/8 是有意收窄（见设计 3.0.2）。

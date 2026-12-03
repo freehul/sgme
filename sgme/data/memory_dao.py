@@ -579,6 +579,54 @@ def mark_superseded(
     return cur.rowcount > 0
 
 
+def sleep_memory(
+    conn: sqlite3.Connection,
+    memory_id: str,
+    *,
+    commit: bool = True,
+) -> bool:
+    """T-491（D-31 手动档案对账）：把一条活跃记忆软停用为 ``lifecycle='sleeping'``。
+
+    语义边界：
+    - 只动 ``lifecycle IS NULL`` 或 ``active`` 的行——``archived`` 不回退，
+      ``sleeping`` 重跑不重复处置（幂等兜底，规则 7）。
+    - **不写 status / 不删证据**：休眠只影响注入可见性（memory_dao 的
+      ``lifecycle IS NULL OR lifecycle='active'`` 谓词），检索与回溯仍可见。
+    - 审计（谁/为什么）落在 reconcile_audit，由调用方写；本函数不猜原因。
+    - ``commit=False`` 供调用方用 ``memory_dao.transaction`` 把「软停用 + 审计」
+      包成同一事务（审计写失败则回滚软停用，不留无审计的处置）。
+    """
+    cur = conn.execute(
+        "UPDATE memories SET lifecycle='sleeping' "
+        "WHERE memory_id=? AND status='active' "
+        "AND (lifecycle IS NULL OR lifecycle='active')",
+        (memory_id,),
+    )
+    if commit:
+        conn.commit()
+    return cur.rowcount > 0
+
+
+def mark_needs_review(
+    conn: sqlite3.Connection,
+    memory_id: str,
+    *,
+    commit: bool = True,
+) -> bool:
+    """T-491：把一条流水置为待审（``needs_review=1``），不进主注入块。
+
+    只从 0/NULL 升到 1（幂等）；已是 1 返回 False，调用方据此不重复写审计。
+    """
+    cur = conn.execute(
+        "UPDATE memories SET needs_review=1 "
+        "WHERE memory_id=? AND status='active' AND COALESCE(needs_review, 0)=0",
+        (memory_id,),
+    )
+    if commit:
+        conn.commit()
+    return cur.rowcount > 0
+
+
 SUPERSESSION_REASON_MARK = "替代记忆 "
 
 

@@ -107,4 +107,6 @@ def update_slot(
         b.get("value"),
         reason=b.get("reason"),
         changed_by=b.get("changed_by") or "user",
+        # T-491：对账开关从运行时配置读（默认关），不在 operations 层现读 yaml
+        cfg=request.app.state.cfg,
     )

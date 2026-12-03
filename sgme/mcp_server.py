@@ -1388,6 +1388,8 @@ def build_mcp_server():
         data = _op_json(
             update_slot, mem_conn, card_id, slot_key, value,
             reason=reason, changed_by="agent",
+            # T-491：对账开关从运行时配置读（默认关）
+            cfg=_app_state.get("cfg"),
         )
         return json.dumps(data, ensure_ascii=False)
 

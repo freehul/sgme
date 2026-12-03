@@ -247,6 +247,8 @@ def persist_memories(
         refine_mod.finalize_refinement(refine_result, mem_conn, cfg)
         _evaluate_cost_alert(mem_conn, cfg)
         _dispatch_after_persist_safe(refine_result, mem_conn, cfg)
+        # T-491：提炼晋升后的手动档案对账（旁路，开关默认关）
+        _reconcile_after_persist_safe(refine_result, mem_conn, cfg)
         return stats
     except Exception as e:
         # L1.5 异常 → 降级直存
@@ -265,6 +267,8 @@ def persist_memories(
         refine_mod.finalize_refinement(refine_result, mem_conn, cfg)
         _evaluate_cost_alert(mem_conn, cfg)
         _dispatch_after_persist_safe(refine_result, mem_conn, cfg)
+        # T-491：降级直存路径同样对账（新流水已带 memory_id）
+        _reconcile_after_persist_safe(refine_result, mem_conn, cfg)
         return stats
 
 
@@ -292,6 +296,39 @@ def _dispatch_after_persist_safe(
         )
     except Exception as e:  # noqa: BLE001
         logger.warning("三平面分流调用失败（不影响已落库记忆）: %s", e)
+
+
+def _reconcile_after_persist_safe(
+    refine_result,
+    mem_conn: sqlite3.Connection,
+    cfg: dict,
+    *,
+    memory_ids: list[str] | None = None,
+) -> None:
+    """T-491（D-31 手动档案对账）：提炼晋升后的旁路对账（开关默认关）。
+
+    位置：与 ``_dispatch_after_persist_safe`` 同级、落库完成之后——此时流水已带
+    memory_id。只做「新流水与卡槽明确冲突 → needs_review=1 + 审计」，**不改卡**。
+
+    旁路铁律：对账失败绝不影响已落库记忆；开关关 = 零调用（不 import、
+    不扫表），保证默认部署行为字节不变。
+    """
+    try:
+        from sgme.engine import card_reconcile
+
+        if not card_reconcile.is_enabled(cfg):
+            return
+        if memory_ids is None:
+            memory_ids = [
+                str(m.get("memory_id"))
+                for m in (getattr(refine_result, "memories", None) or [])
+                if m.get("memory_id")
+            ]
+        if not memory_ids:
+            return
+        card_reconcile.reconcile_after_persist(memory_ids, mem_conn, cfg)
+    except Exception as e:  # noqa: BLE001——对账失败不影响已落库记忆
+        logger.warning("卡片对账（提炼晋升）调用失败（旁路）: %s", e)
 
 
 def _write_unit_edges_safe(
@@ -604,6 +641,8 @@ def _persist_card_contract(
         "l15_error": None,
         "scope_rejected": 0,
     }
+    # T-491：本批 stream 新落库的 memory_id（提炼晋升对账的输入）
+    new_memory_ids: list[str] = []
     if stats["contract_empty"]:
         logger.info("卡片契约空输出（file=%s）：三数组全空，按合法空产出返回", file_id)
         return stats
@@ -715,6 +754,7 @@ def _persist_card_contract(
         # 与降级直存同款：即时回填向量（fail-open，embed 不可达只 WARNING）
         l15_mod._backfill_memory_vector(mem_conn, mid, content, cfg)
         stats["stored"] += 1
+        new_memory_ids.append(mid)
 
     # ---- card_patches → memory_cards（一槽一值 + 历史留痕）----
     for patch in patch_items:
@@ -753,6 +793,9 @@ def _persist_card_contract(
     refine_mod.finalize_refinement(refine_result, mem_conn, cfg)
     _evaluate_cost_alert(mem_conn, cfg)
     _dispatch_after_persist_safe(refine_result, mem_conn, cfg)
+    # T-491：提炼晋升对账（本通道的 stream 记忆未挂回 refine_result.memories，
+    # 显式传 memory_ids；卡补丁不走改卡触发——只有用户 upsert_slot 才触发）
+    _reconcile_after_persist_safe(refine_result, mem_conn, cfg, memory_ids=new_memory_ids)
     return stats
 
 

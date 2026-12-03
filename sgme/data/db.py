@@ -881,6 +881,37 @@ CREATE TABLE IF NOT EXISTS memory_card_history (
 CREATE INDEX IF NOT EXISTS idx_card_history_card ON memory_card_history(card_id, changed_at);
 """
 
+# ---------- 手动档案对账审计表（T-491 / D-31 卡片化重定义，2026-12-03） ----------
+# 「档案」= memory_cards 七卡（人卡），「流水」= memories（卡片化后 append-only 事实流水）。
+# 对账只在这个表留元数据，**不把档案全文 / 记忆正文导入**——快照只存 hash、长度、
+# 命中规则等可回溯字段（规则 4）。
+#
+# asset_type：memory = 被处置的流水记忆；scan = 一次扫描的游标台账（rule 5 续查用）。
+# action    ：sleep（改卡后软停用旧流水）/ needs_review（提炼晋升的新流水转待审）/
+#             scan_cursor（本批扫描起点 + 下批起点）。
+# 幂等：同一 (card_id, slot, asset_id, action, assertion_hash) 只允许一条处置记录；
+# 重跑扫描不得重复软停用（规则 7 的验收点）。
+RECONCILE_AUDIT_DDL = """
+CREATE TABLE IF NOT EXISTS reconcile_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  asset_type TEXT NOT NULL,             -- memory / scan
+  asset_id TEXT,                        -- 被处置的 memory_id；scan 行留空
+  card_id TEXT NOT NULL,
+  slot TEXT NOT NULL,
+  version INTEGER,                      -- 触发时卡片版本（改卡触发用；0=无卡）
+  assertion_hash TEXT,                  -- 卡槽断言的 sha256（不含全文，只做同一断言判定）
+  snapshot_json TEXT,                   -- 元数据快照（hash/长度/命中规则/游标；不含正文）
+  action TEXT NOT NULL,                 -- sleep / needs_review / scan_cursor
+  reason TEXT,                          -- 人可读归因（numeric_conflict: ... 等）
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reconcile_audit_card
+  ON reconcile_audit(card_id, slot, created_at);
+CREATE INDEX IF NOT EXISTS idx_reconcile_audit_asset
+  ON reconcile_audit(asset_id, action);
+"""
+
+
 # 槽位 schema（唯一的槽位真源；数据库只存值，不存结构）
 # 一槽一值；family 是多值槽（值可为字符串数组）
 #
@@ -1014,6 +1045,8 @@ def connect_memory(data_dir: str | Path | None = None) -> sqlite3.Connection:
     _migrate_local_tier_events_table(conn)
     # T-473 / T-476（2026-12-02）：治理层三表（L1 沉淀指针 / 统一审计 / 迁移台账）。
     _migrate_governance_tables(conn)
+    # T-491（2026-12-03）：手动档案对账审计表（D-31 七条卡片化重定义）。
+    _migrate_reconcile_audit_table(conn)
     return conn
 
 
@@ -2317,6 +2350,17 @@ def _migrate_memory_cards_table(conn: sqlite3.Connection) -> None:
     必须走迁移函数才能补齐新表。
     """
     conn.executescript(MEMORY_CARDS_DDL)
+    conn.commit()
+
+
+def _migrate_reconcile_audit_table(conn: sqlite3.Connection) -> None:
+    """老库迁移（T-491，2026-12-03）：建手动档案对账审计表 reconcile_audit。幂等。
+
+    与 `_migrate_memory_cards_table` 同模式：独立 DDL 常量 + 本迁移函数——老库
+    schema_versions 已登记 memory_v4，光靠 MEMORY_DDL 不会补出这张新表。
+    SCHEMA_VERSION 按项目惯例不动（迁移无条件幂等，CREATE IF NOT EXISTS）。
+    """
+    conn.executescript(RECONCILE_AUDIT_DDL)
     conn.commit()
 
 
