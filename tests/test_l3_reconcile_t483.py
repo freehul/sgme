@@ -256,6 +256,98 @@ def test_resolve_conflicts_update_paraphrase_becomes_confirm(mem_conn, cfg):
     assert memory_dao.get_memory(mem_conn, old_id) is not None
 
 
+def _reconcile_runs(mem_conn) -> list[dict]:
+    """取本库所有 reconcile 独立留痕记录（T-483 残余验收入口）。"""
+    rows = mem_conn.execute(
+        "SELECT action_counts, memories_count FROM refine_runs "
+        "WHERE provider='reconcile' ORDER BY started_at"
+    ).fetchall()
+    return [
+        {"action_counts": json.loads(r[0] or "{}"), "memories_count": r[1]}
+        for r in rows
+    ]
+
+
+def test_reconcile_confirm_to_update_marks_item_and_writes_run(mem_conn, cfg):
+    """改判 confirm→update：逐条决策/item 带标记，refine_runs 独立键可回算。"""
+    old_id = _insert_existing(mem_conn, UPDATE_NOTES_CAND, ["goals"])
+    new_memories = [{
+        "content": UPDATE_NOTES_NEW, "dimension_ids": ["goals"],
+        "memory_type": "fact", "priority": 60, "time_velocity": "static",
+    }]
+    body = json.dumps([{
+        "new_memory_index": 0, "candidate_ids": [old_id],
+        "action": "confirm", "reason": "同一事实的独立来源重复陈述",
+    }])
+    before = l3_adjudicate.RECONCILE_STATS["confirm_to_update"]
+
+    result = l3_adjudicate.resolve_conflicts(
+        new_memories, mem_conn, cfg, client=_mock_llm_client(body),
+    )
+
+    # 逐条留痕：决策项与原始 item 都带改判标记
+    assert result.decisions[0]["reconcile"] == "confirm_to_update"
+    assert new_memories[0]["_reconcile"] == "confirm_to_update"
+    # 模块计数与落库面都能回算（action_counts 独立键，不与模型原动作混淆）
+    assert l3_adjudicate.RECONCILE_STATS["confirm_to_update"] == before + 1
+    runs = _reconcile_runs(mem_conn)
+    assert len(runs) == 1
+    assert runs[0]["action_counts"] == {"reconcile_confirm_to_update": 1}
+    assert runs[0]["memories_count"] == 1
+
+
+def test_reconcile_update_to_confirm_writes_run(mem_conn, cfg):
+    """改判 update→confirm：同样落独立 refine_run，且模型原动作仍留在批记录。"""
+    old_id = _insert_existing(mem_conn, C2_CAND, ["skills"])
+    new_memories = [{
+        "content": C2_NEW, "dimension_ids": ["skills"],
+        "memory_type": "fact", "priority": 50, "time_velocity": "static",
+    }]
+    body = json.dumps([{
+        "new_memory_index": 0, "candidate_ids": [old_id],
+        "action": "update", "reason": "同一事实、同一主体",
+    }])
+    before = l3_adjudicate.RECONCILE_STATS["update_to_confirm"]
+
+    result = l3_adjudicate.resolve_conflicts(
+        new_memories, mem_conn, cfg, client=_mock_llm_client(body),
+    )
+
+    assert result.decisions[0]["reconcile"] == "update_to_confirm"
+    assert new_memories[0]["_reconcile"] == "update_to_confirm"
+    assert l3_adjudicate.RECONCILE_STATS["update_to_confirm"] == before + 1
+    runs = _reconcile_runs(mem_conn)
+    assert len(runs) == 1
+    assert runs[0]["action_counts"] == {"reconcile_update_to_confirm": 1}
+    # 批记录的 action_counts 仍记模型原动作（本批 1 条 update），改判在独立键里
+    batch = mem_conn.execute(
+        "SELECT action_counts FROM refine_runs WHERE stage='l1_conflict' "
+        "AND provider<>'reconcile' AND provider<>'near_dup' "
+        "AND provider<>'idempotent_skip' ORDER BY started_at LIMIT 1"
+    ).fetchone()
+    assert json.loads(batch[0])["update"] == 1
+
+
+def test_reconcile_no_change_writes_no_run(mem_conn, cfg):
+    """零改判不产噪音：不改判就不写 reconcile 记录、决策项不带标记。"""
+    old_id = _insert_existing(mem_conn, "用户的主力笔记本是 16GB 内存", ["status"])
+    new_memories = [{
+        "content": "用户的主力笔记本是 32GB 内存", "dimension_ids": ["status"],
+        "memory_type": "fact", "priority": 50, "time_velocity": "static",
+    }]
+    body = json.dumps([{
+        "new_memory_index": 0, "candidate_ids": [old_id],
+        "action": "update", "reason": "内存容量变化，属信息增量",
+    }])
+    result = l3_adjudicate.resolve_conflicts(
+        new_memories, mem_conn, cfg, client=_mock_llm_client(body),
+    )
+    assert result.decisions[0]["action"] == "update"
+    assert "reconcile" not in result.decisions[0]
+    assert "_reconcile" not in new_memories[0]
+    assert _reconcile_runs(mem_conn) == []
+
+
 def test_resolve_conflicts_update_path_variant_becomes_confirm(mem_conn, cfg):
     """C3 场景：仅路径写法差异 → 最终 confirm（单候选），候选保留且证据 +1。"""
     old_id = _insert_existing(mem_conn, C3_CAND, ["preferences"])

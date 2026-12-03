@@ -1054,7 +1054,8 @@ RECONCILE_SUPERSET_MIN_EXTRA = 4
 RECONCILE_EQUIV_MIN_COVER_NEW = 0.90
 RECONCILE_EQUIV_MIN_COVER_CAND = 0.80
 
-#: 兑底改判计数（进程内，仅日志/观测；不新增库表/列）。
+#: 兑底改判计数（进程内；跨进程回算走 refine_runs provider="reconcile" 的独立
+#: 记录——不新增库表/列）。
 RECONCILE_STATS: Counter = Counter()
 
 
@@ -1544,6 +1545,45 @@ def _record_local_precondition_run(
     RefineRunRecorder.finish(
         mem_conn, run_id, memories_count=sum(counts.values()),
         action_counts=counts, status="ok", error=None,
+    )
+
+
+def _record_reconcile_run(
+    mem_conn: sqlite3.Connection,
+    bucket_key: str,
+    counts: dict,
+    bucket_ctx,
+) -> None:
+    """T-483 残余（2026-12-03）：confirm/update 兜底改判数落 refine_runs 留痕。
+
+    背景：``result.decisions`` / ``RECONCILE_STATS`` 只在进程内，批路径
+    ``action_counts`` 又记的是**模型原动作**（``_finish_run`` 在改判前收尾），
+    改判率在落库面不可回算。
+
+    与 ``_record_prescreen_skip_run`` / ``_record_near_dup_run`` /
+    ``_record_local_precondition_run`` 同型独立记录：provider="reconcile"，
+    action_counts=``{"reconcile_confirm_to_update": n, "reconcile_update_to_confirm": m}``。
+    **有改判才写**（零改判不产噪音）；模型原动作仍留在批记录里，两者可按
+    bucket_key 配对回算改判率。
+    """
+    clean = {
+        f"reconcile_{tag}": int(n)
+        for tag, n in (counts or {}).items()
+        if isinstance(n, int) and n > 0
+    }
+    if not clean:
+        return
+    from sgme.data.refine_dao import RefineRunRecorder
+
+    pv = PromptStore().get("l1_conflict", bucket_ctx)
+    run_id = RefineRunRecorder.start(
+        mem_conn, file_id=bucket_key, stage="l1_conflict",
+        version=pv.version, variant=pv.variant,
+        provider="reconcile", bucket_key=bucket_key,
+    )
+    RefineRunRecorder.finish(
+        mem_conn, run_id, memories_count=sum(clean.values()),
+        action_counts=clean, status="ok", error=None,
     )
 
 
@@ -3068,6 +3108,8 @@ def resolve_conflicts(
             _cid = _c.get("memory_id")
             if _cid:
                 candidate_map.setdefault(_cid, _c)
+    #: T-483 残余（2026-12-03）：本次兜底改判计数（按 tag 分桶；循环后落 refine_runs）。
+    reconcile_counts: Counter = Counter()
 
     # 4.0b D21-21 落库守卫（唯一顺序口径）：**先 CONFIRM，再近重复，再 store**。
     # 全池同内容 = 同一事实再次出现 → 证据 +1（不新增行、不进隔离表）；
@@ -3115,6 +3157,8 @@ def resolve_conflicts(
         decision = by_index.get(i, ConflictDecision(i, [], "store", reason="无裁决默认 store"))
         action = decision.action
         reason = decision.reason
+        #: 本条的兜底改判标记（空 = 未改判；形如 confirm_to_update）。
+        reconcile_tag = ""
         # T-483（2026-12-03）：confirm/update 归一化兑底（确定性后处理，不调 LLM）。
         # 只作用于 LLM 批裁决项（规则已决 / 无候选默认项不在 batch_of_index），
         # 按正文关系纠正模型边界误判：有增量必须 update、等价复述必须 confirm。
@@ -3130,7 +3174,12 @@ def resolve_conflicts(
                     action, new_mem.get("content"), _cands,
                 )
                 if _note:
-                    RECONCILE_STATS[f"{action}_to_{_new_action}"] += 1
+                    reconcile_tag = f"{action}_to_{_new_action}"
+                    RECONCILE_STATS[reconcile_tag] += 1
+                    reconcile_counts[reconcile_tag] += 1
+                    # 落库面留痕（T-483 残余）：item 带标记，供后续链路/Debug 回溯；
+                    # 具体改判数在循环结束后写 refine_runs（provider="reconcile"）。
+                    new_mem["_reconcile"] = reconcile_tag
                     logger.info(
                         "L3 confirm/update 归一化兑底: new_memory#%d %s → %s candidates=%s",
                         i, action, _new_action, _new_cids,
@@ -3334,6 +3383,8 @@ def resolve_conflicts(
             "new_memory_index": i, "action": action,
             "candidate_ids": list(decision.candidate_ids or []),
             "reason": reason, "idempotent_skip": False,
+            # T-483 残余：逐条改判留痕（仅改判项带键，零改判不改决策形态）
+            **({"reconcile": reconcile_tag} if reconcile_tag else {}),
         })
         if action == "store":
             new_id, confirmed_id, quarantined = _store_with_guards(new_mem, soft=soft_skip)
@@ -3563,6 +3614,13 @@ def resolve_conflicts(
     # 缺口二（2026-11-30）：本地档写前置降级按原因独立记账（no_candidate 等，
     # 有降级才写；云端档恒为空 dict，零影响）
     _record_local_precondition_run(mem_conn, bucket_key, result.precondition_denials, bucket_ctx)
+    # T-483 残余（2026-12-03）：confirm/update 兜底改判独立留痕（有改判才写；
+    # 模型原动作仍在批记录 action_counts 里，改判率可按 bucket_key 配对回算）。
+    # 记账是旁路：新增审计面不得引入落库后的新失败点（异常只告警）。
+    try:
+        _record_reconcile_run(mem_conn, bucket_key, dict(reconcile_counts), bucket_ctx)
+    except Exception as _exc:  # noqa: BLE001 —— 审计面不阻塞主链
+        logger.warning("L3 兜底改判留痕失败（不阻塞落库）: %s", _exc)
 
     # 本地档观测汇总（一行；不新增库表/列，供日志侧回算护栏触发率）
     if local_l3_on:

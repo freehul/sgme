@@ -336,15 +336,24 @@ def _flatten_unit(
     # 不用 episodic：1.x 规则「episodic 仅限动态维度」会把主干的静态维度统统剥掉，
     # 而 2.0 的主干恰恰要带静态维度（架构约束、偏好都属主干）。
     _has_static = any(str(f.get("type") or "").strip() in _PERSONA_TYPES for f in facts)
+    # T-485 残余（2026-12-03）：main 单元 modality 优先保留 main_event 原值。
+    # 此前只取 facts 众数：facts 为空 → unknown，模型原始 done/planned 到不了
+    # item（valid_to 同源失效）。缺失/非法才回落 facts 众数（仍是 fact/unknown
+    # 口径）；derivation 与 type 归一链不动。
+    main_modality = l2_extraction._normalize_enum(
+        main.get("modality"), l2_extraction.VALID_MODALITY, ""
+    ) or _majority(
+        [f.get("modality") for f in facts], l2_extraction.VALID_MODALITY, "unknown"
+    )
     main_record = _base_record(
         content=content,
         dims=dims,
         memory_type="persona" if _has_static else "fact",
         route=route or None,
         occurred_at=str(main.get("occurred_at") or "").strip() or None,
-        # 主干按 unit 内 facts 的众数 modality 判有效期（与下面 extra.modality 同源）
+        # 主干按生效 modality（main_event 原值优先）判有效期（与下面 extra.modality 同源）
         valid_to=_valid_to_for(
-            _majority([f.get("modality") for f in facts], l2_extraction.VALID_MODALITY, "unknown"),
+            main_modality,
             str(main.get("occurred_at") or "").strip() or None,
         ),
         extra={
@@ -360,8 +369,7 @@ def _flatten_unit(
             # 正常项才取 facts 众数。
             "derivation": "inferred" if need_review else _majority(
                 [f.get("derivation") for f in facts], l2_extraction.VALID_DERIVATION, "fact"),
-            "modality": _majority([f.get("modality") for f in facts],
-                                  l2_extraction.VALID_MODALITY, "unknown"),
+            "modality": main_modality,
             "feeling": str(main.get("feeling") or "").strip() or None,
             "trait": trait or None,
             # D-68 软遗忘：单元级 forget 字段（2026-11-29 补——2.0 解析链此前整条丢弃，
@@ -401,8 +409,9 @@ def _flatten_unit(
 def _majority(values: list, valid: set[str], default: str) -> str:
     """取一组轴值的众数（非法值忽略）；全空/全非法时回落 default。
 
-    主干记录没有自己的 derivation/modality——它是对整个 unit 的概括，
-    所以按该 unit 内 facts 的多数意见定，避免「一条计划事实把整段标成 done」。
+    主干记录没有自己的 derivation——它是对整个 unit 的概括，所以 derivation
+    按该 unit 内 facts 的多数意见定，避免「一条计划事实把整段标成 done」。
+    modality 仅作 main_event 缺失/非法时的**回落**（T-485 残余：原值优先）。
     """
     from collections import Counter
 

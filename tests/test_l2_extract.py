@@ -264,6 +264,37 @@ def test_main_takes_majority_of_facts_axes():
     assert main["extra"]["modality"] == "done"
 
 
+def test_main_event_modality_preserved_when_facts_empty():
+    """T-485 残余：facts 为空时 main 单元 modality 取 main_event 原值，不再落 unknown。"""
+    unit = _unit(main_event={
+        "content": "用户计划下周三去上海出差",
+        "occurred_at": None,
+        "modality": "planned",
+    })
+    recs = parse_scene_output(json.dumps(unit, ensure_ascii=False), DIMS)
+    assert recs[0]["extra"]["modality"] == "planned"
+    items = records_to_items(recs, DIMS)
+    assert items[0]["modality"] == "planned"
+
+
+def test_main_event_modality_wins_over_facts_majority():
+    """T-485 残余：main_event.modality=planned 不被 facts 众数（done）覆盖。"""
+    unit = _unit(
+        main_event={"content": "用户计划下周三去上海出差", "occurred_at": None,
+                    "modality": "planned"},
+        facts=[
+            {"type": "事实", "content": "用户昨天复查结果正常", "subject": "self",
+             "certainty": "confirmed", "derivation": "fact", "modality": "done"},
+            {"type": "事实", "content": "用户昨天在写代码", "subject": "self",
+             "certainty": "confirmed", "derivation": "fact", "modality": "done"},
+        ],
+    )
+    recs = parse_scene_output(json.dumps(unit, ensure_ascii=False), DIMS)
+    assert recs[0]["extra"]["modality"] == "planned"
+    items = records_to_items(recs, DIMS)
+    assert items[0]["modality"] == "planned"
+
+
 def test_main_derivation_inferred_when_needs_review():
     """降级待审的主干一律 inferred——宁可漏注入不可错断言。"""
     unit = _unit(facts=[], main_event={"content": "用户在聊技术", "occurred_at": None,
