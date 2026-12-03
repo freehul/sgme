@@ -141,19 +141,13 @@ def _extract_json_object(text: str) -> dict[str, Any]:
         return whole
     if isinstance(whole, list):
         raise ValueError("顶层是 JSON 数组（旧 v029 结构），本层只接受 JSON 对象")
-    s_arr = candidate.find("[")
-    if s_arr != -1:
-        try:
-            maybe_arr, _end = json.JSONDecoder().raw_decode(candidate[s_arr:])
-        except json.JSONDecodeError:
-            maybe_arr = None
-        if isinstance(maybe_arr, list):
-            raise ValueError("顶层是 JSON 数组（旧 v029 结构），本层只接受 JSON 对象")
 
     attempts = [candidate]
     # 尾逗号（本地小模型高频）
     attempts.append(re.sub(r",(\s*[}\]])", r"\1", candidate))
-    # 首个 { 到最后一个 }（容忍前后废话）
+    # 首个 { 到最后一个 }（容忍前后废话 / 尾随杂字符——2026-12-03 实测模型会在
+    # 合法对象后多输出一个引号或一句废话，此切片是唯一可靠恢复路径，必须排在
+    # 「数组误判」之前：对象内部的三空数组会命中 find("[") 造成假数组拒绝）。
     s, e = candidate.find("{"), candidate.rfind("}")
     if s != -1 and e > s:
         attempts.append(candidate[s:e + 1])
@@ -165,6 +159,17 @@ def _extract_json_object(text: str) -> dict[str, Any]:
             continue
         if isinstance(data, dict):
             return data
+
+    # 所有对象恢复路径都失败后，才判断是否为旧 v029 数组：只有**整体**以 [ 开头
+    # 才判数组（对象内部的 [] 不算；否则合法对象+尾随废话会被误判成数组拒绝）。
+    s_arr = candidate.lstrip().find("[")
+    if s_arr == 0:
+        try:
+            maybe_arr, _end = json.JSONDecoder().raw_decode(candidate.lstrip())
+        except json.JSONDecodeError:
+            maybe_arr = None
+        if isinstance(maybe_arr, list):
+            raise ValueError("顶层是 JSON 数组（旧 v029 结构），本层只接受 JSON 对象")
     raise ValueError("无法从输出中提取 JSON 对象（顶层必须是 {...}，不是数组）")
 
 

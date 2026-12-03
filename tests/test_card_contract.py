@@ -152,6 +152,20 @@ def test_top_level_legacy_array_rejected():
     assert any("JSON 对象" in e for e in ei.value.errors)
 
 
+def test_trailing_quote_after_valid_object_recovered():
+    """模型输出「合法对象 + 尾随杂字符（引号）」不得误判为旧数组（2026-12-03 实测）。"""
+    good = json.dumps(_payload(), ensure_ascii=False)
+    c = parse_card_contract(good + '"', dimensions=DIMS)
+    assert c.card_patches
+
+
+def test_trailing_garbage_after_valid_object_recovered():
+    """合法对象后跟一段废话同样可恢复（与尾逗号修复同款容错）。"""
+    good = json.dumps(_payload(), ensure_ascii=False)
+    c = parse_card_contract(good + "\n以上为输出。", dimensions=DIMS)
+    assert c.card_patches
+
+
 def test_unknown_card_rejected_whole_block():
     """一坏一好 → 整块拒绝（不返回好的一半）。"""
     data = _payload(card_patches=[
