@@ -14,6 +14,7 @@ conn 参数模式与 refine.refine_file 一致（不持有连接生命周期）�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -424,6 +425,140 @@ def _fallback_direct_store(
             "unit_edges": unit_edges}
 
 
+def _persist_nominations(
+    nomination_items: list[dict],
+    mem_conn: sqlite3.Connection,
+    file_id: str,
+    agent_tag: str | None,
+    stats: dict,
+) -> None:
+    """T-489 波次 3：v030 提名接线（只记线索，不写正文）。
+
+    - ``kind=skill`` → ``skill_nominations`` 提名指针（D-36：不建候选、不落记忆池）；
+      幂等键 ``(source_ref, content_hash)``，写前预检 pending 指针，命中计 skipped；
+      ``content_hash`` = 归一后的 ``title + gist``（重试提炼同一条目不重复提名）。
+    - ``kind=wiki`` → ``wiki_pages`` 草稿（A-5 转 wiki 既有口径：``status='draft'``、
+      tag ``wiki-candidate``；category 取缺省交给 wiki_classify 自动分类——A-5 的
+      category 来自 domain，提名无 domain 不凭空造）。page_id 由
+      ``(source_ref, content_hash)`` 确定性生成；建页前做 A-5 R5 同题预查
+      （active + draft 两层精确 title），撞题只跳过登记、绝不覆盖既有页。
+
+    失败语义：单条失败只 WARNING 并计 skipped，不阻塞主流程（与 card_patches 段同款）。
+    """
+    if not nomination_items:
+        return
+    from sgme.data import skill_nomination_dao
+
+    wiki_conn: sqlite3.Connection | None = None
+    wiki_unavailable = False
+    for item in nomination_items:
+        kind = str(item.get("kind") or "")
+        title = str(item.get("title") or "").strip()
+        gist = str(item.get("gist") or "").strip()
+        source_ref = str(item.get("source_ref") or "").strip()
+        if not (title and gist and source_ref):
+            stats["nominations_skipped"] += 1
+            logger.warning("卡片契约提名字段不完整（跳过该条）: kind=%s", kind)
+            continue
+        content_hash = skill_nomination_dao.normalize_content_hash(f"{title}\n{gist}")
+        try:
+            if kind == "skill":
+                if skill_nomination_dao.find_pending_by_source(
+                    mem_conn, source_ref, content_hash
+                ) is not None:
+                    stats["nominations_skipped"] += 1
+                    continue
+                skill_nomination_dao.create(
+                    mem_conn,
+                    source_ref=source_ref,
+                    content_hash=content_hash,
+                    content_excerpt=gist,
+                )
+                stats["skill_nominated"] += 1
+            elif kind == "wiki":
+                if wiki_conn is None and not wiki_unavailable:
+                    wiki_conn = _open_wiki_conn_for_nominations(mem_conn)
+                    wiki_unavailable = wiki_conn is None
+                if wiki_conn is None:
+                    stats["nominations_skipped"] += 1
+                    continue
+                page_id = "nom-" + hashlib.sha256(
+                    f"{source_ref}\n{content_hash}".encode()
+                ).hexdigest()[:16]
+                same = wiki_conn.execute(
+                    "SELECT page_id FROM wiki_pages "
+                    "WHERE page_id=? OR (title=? AND status IN ('active','draft')) LIMIT 1",
+                    (page_id, title),
+                ).fetchone()
+                if same is not None:
+                    stats["nominations_skipped"] += 1
+                    logger.info(
+                        "wiki 提名撞题/已存在，跳过登记（不覆盖）: title=%s existing=%s",
+                        title, same["page_id"],
+                    )
+                    continue
+                actor = f"agent_{agent_tag or 'unknown'}"
+                from sgme.data import wiki_dao
+
+                wiki_dao.insert_page(
+                    wiki_conn, page_id,
+                    title=title,
+                    content=gist,
+                    tags=["wiki-candidate"],
+                    source_type="card_nomination",
+                    source_file=file_id,
+                    description=gist,
+                    status="draft",
+                    page_type="topic",
+                    author=actor,
+                    updated_by=actor,
+                    revision_summary="T-489 v030 提名落 wiki 草稿",
+                    origin={
+                        "session_ids": [file_id],
+                        "source_ref": source_ref,
+                        "references": [{"type": "file", "value": file_id}],
+                    },
+                    references=[{"type": "file", "value": file_id}],
+                    time_kind="ingested",
+                )
+                stats["wiki_nominated"] += 1
+            else:  # 契约校验层已限定 kind，防御手工构造对象
+                stats["nominations_skipped"] += 1
+        except Exception as e:  # noqa: BLE001——单条提名失败不拖垮其余落库
+            stats["nominations_skipped"] += 1
+            logger.warning(
+                "卡片契约提名失败（跳过该条，不阻塞落库）kind=%s title=%s: %s",
+                kind, title, e,
+            )
+    if wiki_conn is not None:
+        try:
+            from sgme.data import db as db_mod
+
+            db_mod.close(wiki_conn)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _open_wiki_conn_for_nominations(
+    mem_conn: sqlite3.Connection,
+) -> sqlite3.Connection | None:
+    """按 memory.db 推导 data_dir 自建 wiki.db 连接（失败返回 None）。
+
+    照 ``routing._open_wiki_conn`` 先例：调用方只持有 mem_conn，为提名接线改
+    persist_memories 签名会波及全部落库路径；连接用完即关。
+    """
+    try:
+        from sgme.data import db as db_mod
+
+        data_dir = db_mod.resolve_data_dir(mem_conn)
+        if data_dir is None:
+            return None
+        return db_mod.connect_wiki(data_dir)
+    except Exception as e:  # noqa: BLE001——wiki 库不可用不该影响记忆落库
+        logger.warning("提名落 wiki 草稿跳过：wiki.db 连接失败（%s）", e)
+        return None
+
+
 def _persist_card_contract(
     refine_result: refine_mod.RefineResult,
     mem_conn: sqlite3.Connection,
@@ -439,7 +574,9 @@ def _persist_card_contract(
       按类型分层表分档（波次 2）。
     - ``card_patches`` → ``memory_card_dao.upsert_slot``（一槽一值覆盖 + 历史留痕）；
       ``confidence`` 暂存进历史 ``reason``（字段形状未定，不新增列）。
-    - ``nominations`` → 只计数 + 一条汇总日志（提名队列属波次 3，本批不落表）。
+    - ``nominations`` → 波次 3（T-489）提名接线：``kind=skill`` 落
+      ``skill_nominations`` 指针、``kind=wiki`` 落 ``wiki_pages`` 草稿；
+      两类均幂等（重试提炼不重复提名）、单条失败不阻塞主流程。
     - 空契约（三数组全空）是合法产出：直接返回 ``contract_empty=True``，不报错。
 
     scope/guardrail 与常规路径同口径：``scope=agent`` 必须带 owner 且与当前
@@ -457,7 +594,11 @@ def _persist_card_contract(
     stats = {
         "stored": 0,
         "card_patches": 0,
+        # 兼容字段：提名总数（旧调用方读它）；分类计数见下三键
         "nominations": len(nomination_items),
+        "skill_nominated": 0,
+        "wiki_nominated": 0,
+        "nominations_skipped": 0,
         "contract_empty": not (stream_items or patch_items or nomination_items),
         "fallback": False,
         "l15_error": None,
@@ -598,12 +739,13 @@ def _persist_card_contract(
                 patch.get("card"), patch.get("slot"), e,
             )
 
-    # ---- nominations → 波次 1 只计数（波次 3 接提名队列，不落表）----
+    # ---- nominations → T-489：skill 指针 / wiki 草稿（幂等，失败不阻塞）----
     if nomination_items:
+        _persist_nominations(nomination_items, mem_conn, file_id, agent_tag, stats)
         logger.info(
-            "卡片契约提名 %d 条（波次 1 只计数，波次 3 接提名队列）: %s",
-            len(nomination_items),
-            [(n.get("kind"), n.get("title")) for n in nomination_items[:5]],
+            "卡片契约提名 file=%s：总数 %d / skill %d / wiki %d / 跳过 %d",
+            file_id, len(nomination_items), stats["skill_nominated"],
+            stats["wiki_nominated"], stats["nominations_skipped"],
         )
 
     # 与常规路径同序收尾：finalize 对空 memories 直接返回（占位保持调用顺序），

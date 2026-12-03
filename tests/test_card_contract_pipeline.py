@@ -496,3 +496,152 @@ def test_refine_file_wires_contract_end_to_end(tmp_path, monkeypatch):
     finally:
         db_mod.close(mem_conn)
         db_mod.close(session_conn)
+
+
+# ---------- 9. T-489 波次 3：提名接线（skill 指针 / wiki 草稿） ----------
+
+
+def _nom_contract(*nominations: dict) -> cc_mod.CardContract:
+    """最小可落库契约：一条流水 + 指定提名（流水用于验证「提名失败不阻塞」）。"""
+    return _parse_contract(
+        card_patches=[],
+        stream=[{"scope": "user", "owner": None, "content": "流水仍须落库", "tags": []}],
+        nominations=list(nominations),
+    )
+
+
+def test_pipeline_skill_nomination_creates_pointer(mem_conn):
+    """kind=skill → skill_nominations 指针（真实 DAO，不 mock）。"""
+    from sgme.data import skill_nomination_dao as nomination_dao
+
+    title = "部署前检查流程"
+    gist = "部署 SGME 前必须先检查磁盘余量。"
+    contract = _nom_contract(
+        {"kind": "skill", "title": title, "gist": gist, "source_ref": "chunk-1"},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["skill_nominated"] == 1
+    assert stats["wiki_nominated"] == 0
+    assert stats["nominations_skipped"] == 0
+    assert stats["nominations"] == 1  # 兼容字段：提名总数
+    row = mem_conn.execute("SELECT * FROM skill_nominations").fetchone()
+    assert row is not None
+    assert row["source_ref"] == "chunk-1"
+    assert row["status"] == "pending"
+    assert row["content_excerpt"] == gist
+    # 幂等指纹 = 归一后的 (title + gist)（重试提炼同一条目不重复提名）
+    assert row["content_hash"] == nomination_dao.normalize_content_hash(f"{title}\n{gist}")
+
+
+def test_pipeline_wiki_nomination_writes_draft(mem_conn, tmp_path):
+    """kind=wiki → wiki_pages 草稿（A-5 转 wiki 口径：draft + wiki-candidate 标签）。"""
+    gist = "优甲乐 50µg 每日早晨，医生诊断为甲减。"
+    contract = _nom_contract(
+        {"kind": "wiki", "title": "甲减用药记录", "gist": gist, "source_ref": "chunk-9"},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["wiki_nominated"] == 1
+    assert stats["skill_nominated"] == 0
+    assert stats["nominations_skipped"] == 0
+    wiki = db_mod.connect_wiki(tmp_path)
+    try:
+        row = wiki.execute(
+            "SELECT * FROM wiki_pages WHERE title='甲减用药记录'"
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "draft"  # 不越过人审直接 active
+        assert gist in row["content"]
+        assert "wiki-candidate" in json.loads(row["tags"] or "[]")
+        origin = json.loads(row["origin_json"])
+        assert origin["source_ref"] == "chunk-9"
+        assert origin["session_ids"] == ["file-card-1"]
+    finally:
+        db_mod.close(wiki)
+
+
+def test_pipeline_nominations_idempotent_on_rerun(mem_conn, tmp_path):
+    """重试提炼：同契约重跑不重复提名 / 不重复建 wiki 页。"""
+    contract = _nom_contract(
+        {"kind": "skill", "title": "部署前检查流程", "gist": "部署前先查磁盘。", "source_ref": "chunk-1"},
+        {"kind": "wiki", "title": "甲减用药记录", "gist": "优甲乐每日早晨。", "source_ref": "chunk-9"},
+    )
+    result = _refine_result(contract)
+
+    first = pipeline.persist_memories(result, mem_conn, _pipeline_cfg(True))
+    second = pipeline.persist_memories(result, mem_conn, _pipeline_cfg(True))
+
+    assert first["skill_nominated"] == 1
+    assert first["wiki_nominated"] == 1
+    assert second["skill_nominated"] == 0
+    assert second["wiki_nominated"] == 0
+    assert second["nominations_skipped"] == 2
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM skill_nominations").fetchone()["n"] == 1
+    wiki = db_mod.connect_wiki(tmp_path)
+    try:
+        n = wiki.execute(
+            "SELECT COUNT(*) AS n FROM wiki_pages WHERE title='甲减用药记录'"
+        ).fetchone()["n"]
+        assert n == 1
+    finally:
+        db_mod.close(wiki)
+
+
+def test_pipeline_wiki_nomination_same_title_skipped(mem_conn, tmp_path):
+    """A-5 R5 同题预查：active/draft 撞题只跳过登记，不覆盖既有页。"""
+    from sgme.data import wiki_dao
+
+    wiki = db_mod.connect_wiki(tmp_path)
+    try:
+        wiki_dao.insert_page(
+            wiki, "manual-page-1",
+            title="甲减用药记录",
+            content="人工已建的正式页正文",
+            status="active",
+            author="user",
+        )
+    finally:
+        db_mod.close(wiki)
+
+    contract = _nom_contract(
+        {"kind": "wiki", "title": "甲减用药记录", "gist": "提炼又提了一次同名页。", "source_ref": "chunk-9"},
+    )
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["wiki_nominated"] == 0
+    assert stats["nominations_skipped"] == 1
+    wiki = db_mod.connect_wiki(tmp_path)
+    try:
+        rows = wiki.execute(
+            "SELECT page_id, content, status FROM wiki_pages WHERE title='甲减用药记录'"
+        ).fetchall()
+        assert len(rows) == 1
+        assert rows[0]["page_id"] == "manual-page-1"
+        assert rows[0]["content"] == "人工已建的正式页正文"
+        assert rows[0]["status"] == "active"
+    finally:
+        db_mod.close(wiki)
+
+
+def test_pipeline_nomination_failure_does_not_block_stream(mem_conn, monkeypatch):
+    """提名落库抛异常：只 WARNING，流水仍落库（与 card_patches 段同款）。"""
+    from sgme.data import skill_nomination_dao
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("提名落库失败（模拟）")
+
+    monkeypatch.setattr(skill_nomination_dao, "create", boom)
+    contract = _nom_contract(
+        {"kind": "skill", "title": "部署前检查流程", "gist": "部署前先查磁盘。", "source_ref": "chunk-1"},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["stored"] == 1
+    assert stats["skill_nominated"] == 0
+    assert stats["nominations_skipped"] == 1
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 1
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM skill_nominations").fetchone()["n"] == 0
