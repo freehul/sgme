@@ -8,7 +8,8 @@
 5. 非法卡名 → 整块拒绝（CardContractError → RefineError）
 6. 多块契约合并去重（card_patches/stream/nominations 三数组）
 7. pipeline 落库：stream 进 memories、card_patches 进 memory_cards、空契约直返、
-   scope=agent 无 active-role 丢弃计数（L3 不介入）
+   scope=agent 无 active-role 丢弃计数（L3 不介入）；stream.type 透传为
+   type_axis 并按 ttl_policy 分层表取 TTL（本波用桩验证传参）
 8. 调用方传入的 BucketCtx.overrides 不被就地修改（v030 只在副本上叠加）
 """
 
@@ -128,6 +129,7 @@ def test_switch_on_parses_contract_into_meta(monkeypatch):
     assert set(payload) == {"card_patches", "stream", "nominations"}
     assert payload["card_patches"][0]["card"] == "health"
     assert payload["stream"][0]["content"] == "用户患有甲减，每天早晨服药"
+    assert payload["stream"][0]["type"] == "episodic"  # 缺省归一，进 meta 供落库层分档
     assert payload["nominations"][0]["kind"] == "wiki"
     # 渲染用的是 v030（含三数组契约说明）
     assert "card_patches" in captured[0]
@@ -291,6 +293,20 @@ def _parse_contract(**overrides) -> cc_mod.CardContract:
 
 def test_pipeline_persists_stream_and_card_patch(mem_conn, monkeypatch):
     _guard_l3_unused(monkeypatch)
+    # TTL 真值由 ttl_policy 分层表决定（另一泳道施工中）；本测试用桩验证
+    # 「ttl_days 初值 None + 契约 type 透传 + 落库用返回值」三段，不锁死天数。
+    ttl_calls: list[dict] = []
+
+    def fake_ttl(ttl_days, dimension_ids, dimensions, memory_type=None,
+                 type_axis=None, type_axis_days=None):
+        ttl_calls.append({
+            "ttl_days": ttl_days, "dimension_ids": list(dimension_ids),
+            "memory_type": memory_type, "type_axis": type_axis,
+            "type_axis_days": type_axis_days,
+        })
+        return 90
+
+    monkeypatch.setattr(pipeline.l15_mod, "_backfill_ttl", fake_ttl)
     contract = _parse_contract()
     result = _refine_result(contract)
 
@@ -302,6 +318,10 @@ def test_pipeline_persists_stream_and_card_patch(mem_conn, monkeypatch):
     assert stats["contract_empty"] is False
     assert stats["fallback"] is False
     assert stats["l15_error"] is None
+    # type 缺省 → episodic，ttl_days 初值 None（交给分层表分档）
+    assert ttl_calls[0]["ttl_days"] is None
+    assert ttl_calls[0]["type_axis"] == "episodic"
+    assert ttl_calls[0]["memory_type"] == "episodic"
 
     row = mem_conn.execute(
         "SELECT memory_id, content, memory_type, type_axis, scope, owner_role_id,"
@@ -311,7 +331,7 @@ def test_pipeline_persists_stream_and_card_patch(mem_conn, monkeypatch):
     assert row["content"] == "用户患有甲减，每天早晨服药"
     assert row["memory_type"] == "episodic"
     assert row["type_axis"] == "episodic"
-    assert row["ttl_days"] == 90  # §30 波次 1 流水统一 90d
+    assert row["ttl_days"] == 90  # 桩返回值原样落库（真值由 ttl_policy 决定）
     assert row["scope"] == "user"
     assert row["owner_role_id"] is None
     assert row["derivation"] == "inferred"
@@ -328,6 +348,49 @@ def test_pipeline_persists_stream_and_card_patch(mem_conn, monkeypatch):
     ).fetchone()
     assert card is not None
     assert json.loads(card["slots"])["用药"] == "每天早晨服优甲乐 50µg"
+
+
+def test_pipeline_stream_type_procedural_passthrough(mem_conn, monkeypatch):
+    """显式 type 透传：type_axis / extra.type_axis / _backfill_ttl 参数同源。
+
+    TTL 值同样用桩（分层表真值属另一泳道），此处锁「契约 type 不被写死 episodic
+    覆盖」——这是本波最容易静默失效的一环。
+    """
+    _guard_l3_unused(monkeypatch)
+    ttl_calls: list[dict] = []
+
+    def fake_ttl(ttl_days, dimension_ids, dimensions, memory_type=None,
+                 type_axis=None, type_axis_days=None):
+        ttl_calls.append({
+            "ttl_days": ttl_days, "memory_type": memory_type,
+            "type_axis": type_axis, "type_axis_days": type_axis_days,
+        })
+        return 30
+
+    monkeypatch.setattr(pipeline.l15_mod, "_backfill_ttl", fake_ttl)
+    contract = _parse_contract(
+        card_patches=[],
+        nominations=[],
+        stream=[{
+            "scope": "user", "owner": None,
+            "content": "用户总结出 NAS 升级检查顺序：先备份、再 compose config、最后切版本",
+            "tags": ["goals"], "type": "procedural",
+        }],
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["stored"] == 1
+    assert ttl_calls[0]["ttl_days"] is None
+    assert ttl_calls[0]["type_axis"] == "procedural"
+    assert ttl_calls[0]["memory_type"] == "procedural"
+    row = mem_conn.execute(
+        "SELECT memory_type, type_axis, ttl_days FROM memories"
+    ).fetchone()
+    # memory_type 列保持旧五值口径（20+ 读者依赖），新轴看 type_axis
+    assert row["memory_type"] == "episodic"
+    assert row["type_axis"] == "procedural"
+    assert row["ttl_days"] == 30  # 桩返回值原样落库
 
 
 def test_pipeline_empty_contract_returns_contract_empty(mem_conn, monkeypatch):

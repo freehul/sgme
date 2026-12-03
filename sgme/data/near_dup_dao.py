@@ -172,9 +172,14 @@ def restore(
 
     dims = item["dimension_ids"] or []
     # 延迟导入（见 docstring：防加载期跨层循环；与 l3_adjudicate._backfill_ttl 同源）
+    from sgme.config import card_mode_enabled
     from sgme.engine.ttl_policy import backfill_ttl
 
-    ttl = backfill_ttl(None, dims, (cfg or {}).get("dimensions") or [], memory_type="persona")
+    ttl = backfill_ttl(
+        None, dims, (cfg or {}).get("dimensions") or [], memory_type="persona",
+        # T-488 卡模式：补录路径也跟随灰度开关（开关关 = 旧规则不变）
+        card_mode=card_mode_enabled(cfg),
+    )
 
     source_ref = item.get("source_ref")
     sources = [(source_ref, "session")] if source_ref else None

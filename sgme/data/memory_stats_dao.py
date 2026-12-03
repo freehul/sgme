@@ -22,13 +22,22 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def record_inject(conn: sqlite3.Connection, memory_id: str, injected_at: str | None = None) -> bool:
+def record_inject(
+    conn: sqlite3.Connection,
+    memory_id: str,
+    injected_at: str | None = None,
+    renew_ttl: bool = False,
+) -> bool:
     """记录一次注入：`last_injected_at = now`，**按不同自然日**给 `recall_count` 计数。
 
     Args:
         conn: memory.db 连接（memory_stats 与 memories 同库）。
         memory_id: 被注入的记忆 id。
         injected_at: 注入时刻（UTC ISO 8601），缺省取当前时间。
+        renew_ttl: T-488 卡模式灰度开关（默认 False = 现行行为不变）。True 时
+            同时把该记忆的 `ttl_renewed_at` 推到本次注入时刻（§30.12「命中即
+            续期」）；只对 `ttl_days IS NOT NULL` 的记忆生效（永久记忆没有 TTL
+            可续）。搜索命中链路**禁止**调用本函数（A2 边界不动）。
 
     Returns:
         True 表示统计已写入；False 表示 best-effort 失败（已记 WARNING，调用方不必处理）。
@@ -64,6 +73,15 @@ def record_inject(conn: sqlite3.Connection, memory_id: str, injected_at: str | N
             """,
             (memory_id, ts, ts),
         )
+        if renew_ttl:
+            # T-488 / §30.12「命中即续期」：只续有 TTL 的记忆（ttl_days IS NULL
+            # 的语义记忆永久有效，写续期无意义）。record_inject 调用方本就逐条
+            # 循环，这里搭车单条 UPDATE，不额外放大写热点。
+            conn.execute(
+                "UPDATE memories SET ttl_renewed_at=? "
+                "WHERE memory_id=? AND ttl_days IS NOT NULL",
+                (ts, memory_id),
+            )
         conn.commit()
         return True
     except Exception as e:  # best-effort：统计失败绝不打断 inject 主流程

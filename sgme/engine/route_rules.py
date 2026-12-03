@@ -20,7 +20,8 @@
     decide_route(item):
         content 为空 / item 非法                → PENDING_ROUTE
         ① ideas 标签 或 type=想法/idea          → PENDING_ROUTE idea_requires_user   # 不许 discard
-        ② type=state（一次性中间态）            → discard state_not_longterm（§3.4 冻结四类之一）
+        ② type=state（一次性中间态）            → discard state_not_longterm（§3.4 冻结四类之一；
+                                                   T-488 卡模式开时改判 memory state_stream，TTL 7d）
         ③ Q3 raw 产物：命令行 / 报错栈 / 代码原文 → PENDING_ROUTE raw_artifact_pending_route
                                                   （D21-29：超出冻结四类，不得自造 discard）
         ④ 旧标签 projects/tasks / 项目类型      → project project_status（§10.2 矩阵）
@@ -98,7 +99,7 @@ ROUTE_VALUES: tuple[str, ...] = (
 #: 值 = `decide_route` 返回的 route_reason；`forget_request` 已由 T-472 在 S0 接线，
 #: `near_duplicate` 由近重复拦截接线；此处登记来源，禁止在别处新造 discard 原因。
 DISCARD_REASONS: frozenset[str] = frozenset({
-    "state_not_longterm",   # 来源 1：type=state（一次性中间态）
+    "state_not_longterm",   # 来源 1：type=state（一次性中间态；T-488 卡模式开时放行入流水）
     "forget_request",       # 来源 2：用户明确要求忘记（S0，T-472 已接线）
     "near_duplicate",       # 来源 3：近重复且被隔离（相似度 ≥0.92 且主条存在）
     "no_information",       # 来源 4：无信息量块（四条字符级判据全不命中）
@@ -342,7 +343,17 @@ def _is_forget_request(item: dict) -> bool:
     )
 
 
-def decide_route(item: dict) -> tuple[str, str, float]:
+def _card_mode_enabled() -> bool:
+    """读取卡模式灰度总开关（拿不到 item/cfg 的判定层用；失败按关）。"""
+    try:
+        from sgme.config import card_mode_enabled
+
+        return bool(card_mode_enabled())
+    except Exception:  # noqa: BLE001——开关读取失败绝不影响路由判定
+        return False
+
+
+def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, float]:
     """零 LLM 判定一条候选信息的六值路由（B-1 唯一判定流程，见模块 docstring）。
 
     Args:
@@ -354,6 +365,9 @@ def decide_route(item: dict) -> tuple[str, str, float]:
             - ``speaker`` / ``source_role`` / ``role``（str）：说话方（assistant 科普判定）；
             - ``memory_type`` / ``forget`` / ``forget_topic`` / ``forget_kind``：软遗忘
               信号（S0 短路，见 ``_is_forget_request``）。
+        card_mode: T-488 卡模式灰度开关。None（缺省）= 读配置
+            ``ttl.card_mode.enabled``；开 = state 放行入流水（route=memory，
+            reason=state_stream），关 = 维持 state→discard。
 
     Returns:
         ``(route, reason, confidence)`` 三元组：
@@ -387,9 +401,14 @@ def decide_route(item: dict) -> tuple[str, str, float]:
     if "ideas" in tags or type_axis == "idea":
         return (PENDING_ROUTE, "idea_requires_user", 1.0)
 
-    # ② type=state：一次性中间态不落长期（§2.3；§3.4 冻结来源 1）
+    # ② type=state：一次性中间态默认 discard（§2.3；§3.4 冻结来源 1）。
+    # T-488 卡模式：开关开时 state 入流水（route=memory，TTL 由 ttl_policy
+    # 按 type_axis=state 分 7d），不再 discard；开关关仍走冻结来源 1。
     if type_axis == "state":
-        return _discard("state_not_longterm", 0.9)
+        enabled = _card_mode_enabled() if card_mode is None else bool(card_mode)
+        if not enabled:
+            return _discard("state_not_longterm", 0.9)
+        return ("memory", "state_stream", 0.9)
 
     # ③ Q3：命令原文 / 报错栈 / 代码原文 —— D21-29 起不属于冻结四类，不许 discard，
     #    落 PENDING_ROUTE 交人工（route_reason 保留判据来源，供误判率统计）。

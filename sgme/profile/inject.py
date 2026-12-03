@@ -54,12 +54,15 @@ def query_section(
     lifecycle_active: bool = True,
     exclude_anchor: bool = True,
     exclude_valid_expired: bool = True,
+    skip_ttl_filter: bool = False,
     agent_id: str | None = None,
 ) -> list[dict]:
     """执行单个 section 的查询（纯 SQL，零 LLM）。
 
     - 维度过滤：match=all → AND；match=any → OR
     - TTL 过滤：ttl_filter=true（默认）→ ttl_days IS NULL OR updated_at > now-ttl
+    - skip_ttl_filter（T-488 卡模式）：True 时忽略 section.ttl_filter，移除 TTL
+      硬过滤（到期降权由 dream 处置）；默认 False = 现行行为不变。
     - time_window：updated_at > 阈值
     - priority_min：priority >= 阈值
     - 默认排序：动态维度 updated_at DESC / 静态 priority DESC
@@ -87,6 +90,8 @@ def query_section(
         mem_conn, dims, match=match, limit=limit,
         include_expired=include_expired, time_window_start=time_window_start,
         order_by=sort, priority_min=priority_min,
+        # T-488 卡模式：到期不再硬排除（降权由 dream 的 ttl_disposition 承担）
+        skip_ttl_filter=skip_ttl_filter,
         # 2.0 D-23：needs_review=1（解析降级/缺维度）不许进主注入块与人格证据
         exclude_review=True,
         # 2.0 D-67：技能/知识候选不进画像——skill_candidate 是可复用经验（该进技能库），
@@ -109,7 +114,7 @@ def query_section(
     # T-203 G1：priority_min 已下推 SQL，此处 results 即最终注入集，统计不再虚高
     from sgme.data.memory_stats_dao import record_inject
     for r in results:
-        record_inject(mem_conn, r["memory_id"])
+        record_inject(mem_conn, r["memory_id"], renew_ttl=skip_ttl_filter)
     return results
 
 
@@ -418,15 +423,22 @@ def inject(
     template: dict,
     dimensions: list[dict],
     *,
+    card_mode: bool = False,
     agent_id: str | None = None,
 ) -> dict:
     """完整注入：遍历模板 sections → query_section → build_inject_blocks。
 
     Tier0 已砍除（D-79，2026-11-05）；画像由 core 记忆卡承担。
     T-460：``agent_id`` 透传给每个 section（多 Agent scope，None=不过滤）。
+    card_mode（T-488）：True 时注入侧移除 TTL 硬过滤 + 命中写续期；
+    默认 False = 现行行为不变。
     """
     section_results = [
-        query_section(mem_conn, s, dimensions, agent_id=agent_id)
+        query_section(
+            mem_conn, s, dimensions,
+            skip_ttl_filter=card_mode,
+            agent_id=agent_id,
+        )
         for s in template.get("sections", [])
     ]
     result = build_inject_blocks(template, section_results, dimensions=dimensions)

@@ -16,8 +16,12 @@ C2 规则（2026-09-25 用户批，v0.4 决策①）：
 - 一条记忆命中多个维度时取**最小** TTL（最严约束优先）；
 - **T-475（2026-12-02）按 type_axis 分层**（设计总纲 §10.11）：semantic /
   procedural / convention 不按时间淘汰（分别由 SUPERSEDE / 证据门控 / 版本替换
-  治理），episodic 仍按维度 TTL；``state`` 由 route S0 判 discard（不进长期池），
-  TTL 层不另造规则。type_axis 缺失/未知/2.0 中文七值时回落上述旧规则。
+  治理），episodic 仍按维度 TTL；
+- **T-488（2026-12-03）卡模式灰度**（设计总纲 §30.12）：``ttl.card_mode.enabled``
+  开启后整表切 ``CARD_MODE_TYPE_AXIS_DAYS``（semantic 永久 / episodic 90 /
+  procedural 30 / convention 7 / state 7），state 由 route 放行入流水；
+  开关关时 state 仍由 route S0 判 discard，TTL 层不另造规则。type_axis
+  缺失/未知/2.0 中文七值始终回落上述旧规则。
 
 expired 后仍可被 /v1/search 召回（检索只排除 rejected + valid_to 过滤），
 退出注入即可满足「注入清爽」，知识不丢（v0.3 主线：TTL 降权不删）。
@@ -32,8 +36,7 @@ _DYNAMIC_TYPES = ("persona", "instruction")
 
 #: T-475 / 设计 §10.11：TTL 按 type_axis 分层。
 #: 值语义：``inherit`` = 继续走 memory_type + 维度规则；``None`` = 不按时间淘汰；
-#: 正整数 = 固定天数。未登记的类型（含 state / 2.0 中文七值）回落旧行为——
-#: state 本应由 route S0 判 discard，不进长期池，TTL 层不另造规则。
+#: 正整数 = 固定天数。未登记的类型（含 state / 2.0 中文七值）回落旧行为。
 TYPE_AXIS_INHERIT = "inherit"
 DEFAULT_TYPE_AXIS_DAYS: dict[str, int | str | None] = {
     "semantic": None,             # 不衰减，只被 SUPERSEDE
@@ -41,6 +44,32 @@ DEFAULT_TYPE_AXIS_DAYS: dict[str, int | str | None] = {
     "procedural": None,           # 证据门控（skill 状态机），不按时间淘汰
     "convention": None,           # 版本替换（supersede），不按时间淘汰
 }
+
+#: T-488 / 设计 §30.12（2026-12-03 拍板）：卡模式灰度开关开启后的分档表。
+#: semantic 永久（identity 锚定）/ episodic 90d / procedural 30d /
+#: convention 7d / state 7d（state 由 route 放行入流水，不再 discard）。
+#: 开关关 = 走 ``DEFAULT_TYPE_AXIS_DAYS``（现行行为字节不变）。
+CARD_MODE_TYPE_AXIS_DAYS: dict[str, int | str | None] = {
+    "semantic": None,
+    "episodic": 90,
+    "procedural": 30,
+    "convention": 7,
+    "state": 7,
+}
+
+
+def _card_mode_enabled() -> bool:
+    """读取卡模式灰度总开关（``ttl.card_mode.enabled``）。
+
+    配置层已按开关整表替换 ``type_axis_days``（config._merge_ttl_config）；
+    本函数只服务未显式传表的直接调用（如回溯补录），读取失败一律按关处理。
+    """
+    try:
+        from sgme import config as cfg_mod
+
+        return bool(cfg_mod.card_mode_enabled())
+    except Exception:  # noqa: BLE001——开关读取失败绝不影响 TTL 推导
+        return False
 
 
 def _axis_policy(
@@ -110,6 +139,7 @@ def backfill_ttl(
     memory_type: str | None = None,
     type_axis: str | None = None,
     type_axis_days: dict | None = None,
+    card_mode: bool | None = None,
 ) -> int | None:
     """TTL 回填（记忆级显式值优先 → 按 type_axis 分层 → 按 memory_type + 维度）。
 
@@ -118,9 +148,12 @@ def backfill_ttl(
         dimension_ids: 该记忆的维度标签 id 列表。
         dimensions: 注册表维度列表（含 ttl_days 默认值）。
         memory_type: 记忆类型（episodic/fact/persona/instruction；None 按旧行为）。
-        type_axis: 2.1 类型轴（semantic/episodic/procedural/convention）。None/未知
+        type_axis: 2.1 类型轴（semantic/episodic/procedural/convention/state）。None/未知
             时回落旧行为——这是「默认行为不破坏」的兼容口。
         type_axis_days: 分层配置表；None 时用 ``DEFAULT_TYPE_AXIS_DAYS``。
+        card_mode: T-488 卡模式灰度开关。True → 强制 §30.12 分档表；
+            False → 用 ``type_axis_days``（现行口径）；None → 读配置开关
+            （关则用 ``type_axis_days``，开则切卡模式表）。签名向后兼容。
     """
     # D21-33（2026-12-02）：ideas 已退出画像维度轴，原「含 ideas 维度强制 TTL=None」
     # 特判随之删除——历史 ideas 标签行按其它维度/记忆类型正常推导 TTL（不再延长）。
@@ -128,7 +161,13 @@ def backfill_ttl(
     if ttl_days is not None:
         return ttl_days
 
-    hit, fixed = _axis_policy(type_axis, type_axis_days)
+    if card_mode is None:
+        use_card_mode = _card_mode_enabled()
+    else:
+        use_card_mode = bool(card_mode)
+    table = CARD_MODE_TYPE_AXIS_DAYS if use_card_mode else type_axis_days
+
+    hit, fixed = _axis_policy(type_axis, table)
     if hit:
         return fixed
 

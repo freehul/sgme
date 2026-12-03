@@ -185,9 +185,9 @@ versions:
     status: approved
   - version: v030
     file: versions/l1_extraction/v030.txt
-    sha256: 86791beb9bdc7009a70af5db17a1a4c0d03f5f4169cd5eeb01cd16ccd41ea4fe
+    sha256: c5a5f66f470c14ba8ee9bf97a422f3bbd8dc1aae14ffed94ebb81e999426e315
     created_at: '2026-12-02T09:54:58Z'
-    note: §30.5 卡片化写入契约（2026-12-02 起草，candidate 不切 active）：输出改为 card_patches / stream / nominations 三数组，禁止旧单元结构（type/type_axis/顶层 scope/dimensions.primary/facts/certainty/route_reason）；card_patches 钉七卡（含 health）与槽位，stream.tags 只取注册表维度；无内容=三空数组。配套解析校验层 engine/card_contract.py（默认关 refine.card_contract.enabled=false）。激活前置：30 件批次按 §30.7 验收 + 开关灰度；本批只登记不切换，active 仍 v029。
+    note: '§30.5 卡片化写入契约（2026-12-02 起草，candidate 不切 active；2026-12-03 波次 2 增 stream[].type 可选五值 semantic/episodic/procedural/state/convention、缺省 episodic，TTL 按 type_axis 分层取档）：输出改为 card_patches / stream / nominations 三数组，禁止旧单元结构（type_axis/顶层 scope/dimensions.primary/facts/certainty/route_reason）；card_patches 钉七卡（含 health）与槽位，stream.tags 只取注册表维度；无内容=三空数组。配套解析校验层 engine/card_contract.py（默认关 refine.card_contract.enabled=false）。激活前置：30 件批次按 §30.7 验收 + 开关灰度；本批只登记不切换，active 仍 v029。'
     status: candidate
   - version: v031
     file: versions/l1_extraction/v031.txt

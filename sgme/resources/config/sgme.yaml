@@ -196,10 +196,18 @@ dream:
   # T-473：L1 沉淀指针保留天数（与 raw 冷归档同节奏；Dream 每轮清理）
   sediment_retention_days: 180
 ttl:
+  # T-488 / §30.12（2026-12-03）：卡模式灰度总开关（默认关 = 现行行为不变）。
+  # 开 = ① type_axis_days 整表切 §30.12（semantic 永久 / episodic 90 /
+  # procedural 30 / convention 7 / state 7）② state 放行入流水 ③ 注入侧移除
+  # TTL 硬过滤（到期降权由 dream 的 ttl_disposition 置 lifecycle/inject_tier）
+  # ④ 注入命中写 ttl_renewed_at 续期（search 命中保持只读）。
+  # ⚠️ 开启后本段自定义 type_axis_days 会被整表覆盖（灰度 = 整机制切换）。
+  card_mode:
+    enabled: false
   # T-475 / 设计总纲 §10.11：TTL 按 type_axis 分层（2026-12-02）。
   # inherit = 随 memory_type + 维度默认（旧行为）；null = 不按时间淘汰；
-  # 正整数 = 固定天数。state 由 route S0 判 discard，不在此表另造规则；
-  # 2.0 中文七值/缺失类型自动回落旧行为。
+  # 正整数 = 固定天数。state 默认由 route S0 判 discard，不在此表另造规则；
+  # 卡模式开启后 state 入流水并按 7d 分档。2.0 中文七值/缺失类型自动回落旧行为。
   type_axis_days:
     semantic: null
     episodic: inherit

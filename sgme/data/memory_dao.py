@@ -968,6 +968,7 @@ def list_memories_by_dimension(
     lifecycle_active: bool = False,
     exclude_anchor: bool = False,
     exclude_valid_expired: bool = False,
+    skip_ttl_filter: bool = False,
     agent_id: str | None = None,
     owner_role_id: str | None = None,
     role_scope: bool = False,
@@ -998,6 +999,10 @@ def list_memories_by_dimension(
       长期记忆不进主块（进锚点块），避免过时状态霸占主注入槽。
     - exclude_valid_expired（2.0 D-52 闸门 A）：注入侧传 True——modality 为
       planned/wished 且 valid_to 已过的断言退出注入（保留检索与回溯）。
+    - skip_ttl_filter（T-488 卡模式）：True = 移除 TTL 硬过滤——到期不再直接
+      排除，降权交给 dream 的 ttl_disposition 置 lifecycle/inject_tier；
+      lifecycle/exclude_anchor/exclude_valid_expired 等可见性条件**不变**。
+      默认 False（现行 SQL 字节不变）。
     - agent_id（T-460）：多 Agent scope 过滤（NULL 无主 / 'default' 共享 /
       同 agent 可见）；下推到 SQL（**LIMIT 之前**），避免先截断后过滤导致
       section 缩水。默认 None 不过滤（scope 关闭时行为不变）。
@@ -1019,9 +1024,10 @@ def list_memories_by_dimension(
     params: list[Any] = list(dims)
     # 用户纠错「不采用」的记忆不参与候选池（2026-08-06）
     sql += " AND m.status != 'rejected'"
-    if not include_expired:
+    if not include_expired and not skip_ttl_filter:
         # D-52（2026-11-04）：TTL 起算改用 COALESCE(ttl_renewed_at, updated_at)
-        # ——续期基准列只影响「到期判定」，不动 updated_at（记录时刻/热度证据）
+        # ——续期基准列只影响「到期判定」，不动 updated_at（记录时刻/热度证据）。
+        # T-488 卡模式（skip_ttl_filter=True）：整段省略——到期降权由 dream 处置。
         sql += (
             " AND (m.ttl_days IS NULL OR julianday(COALESCE(m.ttl_renewed_at, m.updated_at))"
             " > julianday('now') - m.ttl_days)"

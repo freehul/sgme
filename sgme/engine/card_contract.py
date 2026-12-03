@@ -9,9 +9,14 @@
 
     {
       "card_patches": [{"card": "health", "slot": "用药", "value": "…", "confidence": 0.9}],
-      "stream": [{"scope": "user", "owner": null, "content": "…", "tags": ["goals"]}],
+      "stream": [{"scope": "user", "owner": null, "content": "…", "tags": ["goals"],
+                  "type": "episodic"}],
       "nominations": [{"kind": "wiki", "title": "…", "gist": "…", "source_ref": "<chunk>"}]
     }
+
+``stream[].type``（§30.12）是**可选**五值枚举 semantic / episodic / procedural /
+state / convention，缺省/空 → episodic；归一化输出恒带 ``type`` 供落库层按类型
+分档取 TTL。
 
 纪律
 ----
@@ -35,6 +40,16 @@ from sgme.data.db import CARD_MAX_CHARS, CARD_SCHEMA, SLOT_MAX_CHARS
 
 #: stream 条目的 scope 枚举（与 v029 单元级 scope 同值，但语义是流水条目归属）
 VALID_SCOPES: tuple[str, ...] = ("user", "agent", "project", "none")
+
+#: stream 条目的类型轴枚举（§30.12 五值，语义与 route_rules 的 2.1 type_axis 一致）：
+#: semantic=身份/偏好/能力/事实｜episodic=一次经历｜procedural=可复用做法｜
+#: state=一次性中间态｜convention=对 agent 行为的约束。
+VALID_STREAM_TYPES: tuple[str, ...] = (
+    "semantic", "episodic", "procedural", "state", "convention",
+)
+
+#: type 可省略：缺省/空串按「一次经历」处理（与波次 1 的流水口径兼容）
+DEFAULT_STREAM_TYPE = "episodic"
 
 #: 提名类型（§30.2 提名队列：技能库 / 知识库）
 VALID_NOMINATION_KINDS: tuple[str, ...] = ("wiki", "skill")
@@ -335,6 +350,22 @@ def _validate_stream(
             errors.append(f"{where}.owner 仅 scope=agent 允许非空")
             continue
 
+        # type（§30.12）：可选，五值枚举，缺省/空 → episodic；非法值整块拒绝。
+        raw_type = item.get("type")
+        if raw_type is None:
+            stream_type = DEFAULT_STREAM_TYPE
+        elif isinstance(raw_type, str):
+            stream_type = raw_type.strip().lower() or DEFAULT_STREAM_TYPE
+        else:
+            # 非字符串不能被 `or ""` 吞成缺省（[]/0/False 都是脏结构）
+            errors.append(f"{where}.type 必须是字符串或省略")
+            continue
+        if stream_type not in VALID_STREAM_TYPES:
+            errors.append(
+                f"{where}.type 非法: {raw_type!r}（允许: {list(VALID_STREAM_TYPES)}）"
+            )
+            continue
+
         content = item.get("content")
         if not isinstance(content, str) or not content.strip():
             errors.append(f"{where}.content 必须是非空字符串")
@@ -372,6 +403,7 @@ def _validate_stream(
             "owner": owner_norm,
             "content": content,
             "tags": tag_list,
+            "type": stream_type,
         })
     return out
 
@@ -431,11 +463,13 @@ __all__ = [
     "CardContract",
     "CardContractError",
     "CONTRACT_KEYS",
+    "DEFAULT_STREAM_TYPE",
     "NOMINATION_GIST_MAX_CHARS",
     "NOMINATION_TITLE_MAX_CHARS",
     "STREAM_MAX_CHARS",
     "VALID_NOMINATION_KINDS",
     "VALID_SCOPES",
+    "VALID_STREAM_TYPES",
     "is_enabled",
     "parse_card_contract",
     "parse_if_enabled",

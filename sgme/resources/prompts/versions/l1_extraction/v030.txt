@@ -19,7 +19,7 @@
     {"card": "health", "slot": "用药", "value": "每天早晨服优甲乐 50µg", "confidence": 0.95}
   ],
   "stream": [
-    {"scope": "user", "owner": null, "content": "用户上周把 NAS 升级到 2.1", "tags": ["goals"]}
+    {"scope": "user", "owner": null, "content": "用户上周把 NAS 升级到 2.1", "tags": ["goals"], "type": "episodic"}
   ],
   "nominations": [
     {"kind": "wiki", "title": "NAS 升级 2.1 的步骤", "gist": "记录升级顺序与回滚点", "source_ref": "<chunk>"}
@@ -51,8 +51,9 @@
 7. 收不到可用信息时 card_patches 输出 []，不要为了凑数写空泛句。
 
 ## 二、stream：事实流水（append-only，发生过什么）
-- 每条：{"scope": "user|agent|project|none", "owner": null 或角色 id, "content": "≤200 字中文", "tags": ["维度 id"]}
+- 每条：{"scope": "user|agent|project|none", "owner": null 或角色 id, "content": "≤200 字中文", "tags": ["维度 id"], "type": "episodic"}
 - scope：user=用户本人或他的世界；agent=当前角色的第一人称经历；project=只在某项目成立的状态/决策；none=脱离情境的客观事实或方法。
+- type（可选，缺省按 episodic 处理）：semantic=身份/偏好/能力/事实；episodic=一次经历；procedural=可复用做法；convention=对 agent 行为的约束；state=一次性中间态。只能写这五个值之一；拿不准或只是普通流水事件就不写。
 - owner：仅 scope=agent 时填会话里明确出现的角色 id；其余 scope 必须 null。不知道角色 id 就不要写 scope=agent。
 - tags：0~3 个，只能从 dimensions 清单里选；拿不准就留空数组。
 - 一条事实一个对象；同一输出内不得重复。纯工具日志、报错栈、空转确认（好的/收到）→ 不输出。
@@ -65,15 +66,15 @@
 - 没把握就不提名（nominations 输出 []）。
 
 ## 四、禁止项
-- 禁止输出旧单元结构：`type` / `type_axis` / 单元顶层 `scope` / `dimensions.primary` / `facts` / `certainty` / `route_reason`。
-  （stream 条目里的 `scope` 是本发明契约要求的字段，不是旧字段。）
+- 禁止输出旧单元结构：`type_axis` / 单元顶层 `type` / 单元顶层 `scope` / `dimensions.primary` / `facts` / `certainty` / `route_reason`。
+  （stream 条目里的 `scope` 与 `type` 是本契约要求的字段，不是旧字段；stream 的 `type` 只能取五值枚举之一。）
 - 禁止顶层输出 JSON 数组（旧 v029 格式）；禁止代码围栏、禁止注释、禁止在 JSON 后写说明。
 - 禁止编造：没有原文依据的卡值、流水、提名一律不写。
 
 ## 示例
 输入 chunk_time=2026-12-02T09:00:00Z；conversation="[user] 我每天早上吃优甲乐，医生说我甲减，不能断。下周三去复查。"
 输出：
-{"card_patches":[{"card":"health","slot":"慢病","value":"甲减","confidence":0.95},{"card":"health","slot":"用药","value":"每天早晨服优甲乐，不可断药","confidence":0.95},{"card":"health","slot":"体检","value":"下周三复查","confidence":0.9}],"stream":[{"scope":"user","owner":null,"content":"用户患有甲减，每天早晨服优甲乐，下周三复查","tags":["health"]}],"nominations":[]}
+{"card_patches":[{"card":"health","slot":"慢病","value":"甲减","confidence":0.95},{"card":"health","slot":"用药","value":"每天早晨服优甲乐，不可断药","confidence":0.95},{"card":"health","slot":"体检","value":"下周三复查","confidence":0.9}],"stream":[{"scope":"user","owner":null,"content":"用户患有甲减，每天早晨服优甲乐，下周三复查","tags":["health"],"type":"semantic"}],"nominations":[]}
 
 输入 conversation="[user] 收到，谢谢"
 输出：
@@ -81,7 +82,7 @@
 
 输入 chunk_time=2026-12-02T10:00:00Z；conversation="[user] 我总结了一套 NAS 升级的检查顺序，先备份再 compose config，最后切版本。这个值得记下来。"
 输出：
-{"card_patches":[],"stream":[{"scope":"user","owner":null,"content":"用户总结出 NAS 升级检查顺序：先备份、再跑 compose config、最后切版本","tags":["goals"]}],"nominations":[{"kind":"wiki","title":"NAS 升级检查顺序","gist":"先备份，再 compose config，最后切版本","source_ref":"<chunk>"}]}
+{"card_patches":[],"stream":[{"scope":"user","owner":null,"content":"用户总结出 NAS 升级检查顺序：先备份、再跑 compose config、最后切版本","tags":["goals"],"type":"procedural"}],"nominations":[{"kind":"wiki","title":"NAS 升级检查顺序","gist":"先备份，再 compose config，最后切版本","source_ref":"<chunk>"}]}
 
 ## 现在开始
 chunk_time: {{chunk_time}}

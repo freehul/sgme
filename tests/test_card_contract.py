@@ -3,7 +3,7 @@
 覆盖：
 1. v030 三数组输出的正例（card_patches / stream / nominations）
 2. 高频空输出（三个空数组）
-3. 逐项校验：卡存在 / 槽存在 / 单槽 120 / 整卡 400 / confidence / scope / tags / 提名 kind
+3. 逐项校验：卡存在 / 槽存在 / 单槽 120 / 整卡 400 / confidence / scope / tags / type（五值，缺省 episodic）/ 提名 kind
 4. **整块拒绝**：任一条不合规即抛 CardContractError，不部分接受
 5. 兼容口径：旧 schema 字段暂不被拒（仅新格式校验）；顶层旧数组不被当契约
 6. 开关默认关（refine.card_contract.enabled=false），parse_if_enabled 返回 None
@@ -71,6 +71,7 @@ def test_parse_valid_contract():
     assert c.stream == [{
         "scope": "user", "owner": None,
         "content": "用户患有甲减，每天早晨服药", "tags": ["health"],
+        "type": "episodic",  # 可选字段缺省归一为 episodic
     }]
     assert c.nominations[0]["kind"] == "wiki"
     assert c.is_empty() is False
@@ -99,6 +100,42 @@ def test_json_fence_and_think_block_tolerated():
 def test_missing_tags_defaults_to_empty_list():
     data = _payload(stream=[{"scope": "user", "owner": None, "content": "一条流水"}])
     assert _parse(data).stream[0]["tags"] == []
+
+
+def test_stream_type_defaults_to_episodic():
+    """type 可选：缺省/空串 → episodic（§30.12 五值枚举的默认档）。"""
+    data = _payload(stream=[{"scope": "user", "owner": None, "content": "一条流水"}])
+    assert _parse(data).stream[0]["type"] == "episodic"
+
+    data = _payload(stream=[{"scope": "user", "owner": None, "content": "一条流水", "type": "  "}])
+    assert _parse(data).stream[0]["type"] == "episodic"
+
+
+def test_stream_type_five_values_passthrough():
+    """显式 type 五值原样进入归一化 dict（供落库层按类型分档取 TTL）。"""
+    for t in ("semantic", "episodic", "procedural", "convention", "state"):
+        data = _payload(stream=[
+            {"scope": "user", "owner": None, "content": "一条流水", "type": t},
+        ])
+        assert _parse(data).stream[0]["type"] == t
+
+
+def test_bad_stream_type_rejected_whole_block():
+    """非法 type → 整块拒绝（不静默回落 episodic，避免脏类型进 TTL 分层表）。"""
+    data = _payload(stream=[
+        {"scope": "user", "owner": None, "content": "一条流水", "type": "episode"},
+    ])
+    with pytest.raises(CardContractError) as ei:
+        _parse(data)
+    assert any("type" in e for e in ei.value.errors)
+
+    # 非字符串同样非法（不能被 `or ""` 吞成缺省 episodic）
+    data = _payload(stream=[
+        {"scope": "user", "owner": None, "content": "一条流水", "type": []},
+    ])
+    with pytest.raises(CardContractError) as ei:
+        _parse(data)
+    assert any("type" in e for e in ei.value.errors)
 
 
 # ---------- 整块拒绝：结构 / 卡 / 槽 / 字数 / 枚举 ----------

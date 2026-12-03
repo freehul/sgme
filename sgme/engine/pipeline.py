@@ -54,11 +54,6 @@ _ZERO_STATS = {
     "scope_rejected": 0,
 }
 
-#: §30 波次 1：stream 统一按流水语义给 90d TTL。§30.12 的分档承载字段待第 4 步定，
-#: 届时改由 ttl_policy 按 type_axis 分档；当前若走旧 episodic 口径会落到
-#: min(维度, 30d)，与「流水 90d」的产品语义不符，故显式给 90d。
-CARD_STREAM_TTL_DAYS = 90
-
 
 def _evaluate_cost_alert(mem_conn: sqlite3.Connection, cfg: dict) -> None:
     """P1-9：记账后评估成本告警（只告警不停服；失败不阻塞提炼）。"""
@@ -439,7 +434,9 @@ def _persist_card_contract(
 
     与常规路径的分工（波次 1 刻意收窄）：
     - ``stream`` 条目 → 逐条直接 store（**不经 L3 裁决**）：这是「事实流水」，
-      本波只验证写入契约连通性；冲突/合并留给后续波次。
+      本波只验证写入契约连通性；冲突/合并留给后续波次。条目 ``type``（§30.12
+      五值，缺省 episodic）透传为 ``memories.type_axis``，TTL 交 ``ttl_policy``
+      按类型分层表分档（波次 2）。
     - ``card_patches`` → ``memory_card_dao.upsert_slot``（一槽一值覆盖 + 历史留痕）；
       ``confidence`` 暂存进历史 ``reason``（字段形状未定，不新增列）。
     - ``nominations`` → 只计数 + 一条汇总日志（提名队列属波次 3，本批不落表）。
@@ -518,15 +515,19 @@ def _persist_card_contract(
         kept_stream = guarded
 
     # ---- stream → memories 直接 store（复用降级直存同款 memory_dao.insert_memory）----
-    # 波次 1 语义：统一按流水处理 → type_axis=episodic + TTL 90d（CARD_STREAM_TTL_DAYS）。
-    # §30.12 的分档承载字段待第 4 步定，届时 TTL 改由 ttl_policy 按 type_axis 分档。
+    # 波次 2（§30.12）：type 由契约条目给出（semantic/episodic/procedural/state/
+    # convention，校验层已归一、缺省 episodic）；TTL 不再写死 90d——ttl_days 初值
+    # 传 None，由 ttl_policy 按 type_axis 分层表取档。
     occurred_at = getattr(refine_result, "card_contract_chunk_time", None)
     type_axis_days = (cfg.get("ttl") or {}).get("type_axis_days")
     src_ref = f"{file_id}:0"
+    default_type = card_contract_mod.DEFAULT_STREAM_TYPE
     for item in kept_stream:
         content = str(item.get("content") or "").strip()
         if not content:
             continue
+        # 契约条目类型（防御：手工构造的 CardContract 可能没有 type）
+        stream_type = str(item.get("type") or default_type).strip().lower() or default_type
         # 幂等：同源同内容已存在 → 跳过（重试提炼不造重复记忆，同降级直存口径）
         existing = memory_dao.find_active_by_source_ref_content(mem_conn, src_ref, content)
         if existing:
@@ -537,15 +538,15 @@ def _persist_card_contract(
             continue
         tags = [str(t) for t in (item.get("tags") or []) if str(t).strip()]
         ttl = l15_mod._backfill_ttl(
-            CARD_STREAM_TTL_DAYS,
+            None,
             tags,
             dimensions,
-            memory_type="episodic",
-            type_axis="episodic",
+            memory_type=stream_type,
+            type_axis=stream_type,
             type_axis_days=type_axis_days,
         )
         extra: dict = {
-            "type_axis": "episodic",
+            "type_axis": stream_type,
             "derivation": "inferred",
             "modality": "done",
             "needs_review": 0,
@@ -556,6 +557,8 @@ def _persist_card_contract(
         mid = memory_dao.insert_memory(
             mem_conn,
             content=content,
+            # memory_type 列保持旧五值口径（persona/episodic/instruction/fact 有
+            # 20+ 读者）；2.1 的类型轴以 extra.type_axis 为准。
             memory_type="episodic",
             priority=50,
             time_velocity="dynamic",

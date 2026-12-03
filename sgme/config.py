@@ -1129,6 +1129,15 @@ DEFAULT_DREAM_CONFIG = {
 # 分档阈值用**分位**而非绝对分：9.11.4 实测等权 M 的 p10–max 仅 0.268–0.865，
 # 旧绝对阈值 0.80 / 0.50 会把 86% 打成一档（三档严重不均衡）。
 DEFAULT_TTL_CONFIG = {
+    # T-488 / §30.12（2026-12-03）：卡模式灰度总开关。
+    # 关（默认）= 现行口径字节不变；开 = ① type_axis_days 整表切 §30.12
+    # （semantic 永久 / episodic 90 / procedural 30 / convention 7 / state 7）
+    # ② route 放行 state 入流水 ③ 注入侧移除 TTL 硬过滤（降权由 dream 处置）
+    # ④ 注入命中写 ttl_renewed_at 续期。⚠️ 开启后 yaml 自定义 type_axis_days
+    # 会被整表覆盖——灰度语义是「整机制切换」，不是逐键叠加。
+    "card_mode": {
+        "enabled": False,
+    },
     # T-475 / 设计总纲 §10.11：TTL 按 type_axis 分层（值见 engine.ttl_policy：
     # inherit=随维度/记忆类型；None=不按时间淘汰；正整数=固定天数）。
     # state 由 route S0 判 discard，不在此表另造规则。
@@ -1387,7 +1396,60 @@ def _merge_ttl_config(user_cfg: dict | None) -> dict:
                     continue
                 if 0.0 < fv < 1.0:
                     base[section][k] = fv
+    # T-488 / §30.12（2026-12-03）：卡模式灰度总开关。
+    # 兼容 dict（card_mode.enabled）与 bool（card_mode: true）两种写法。
+    card_usr = user_cfg.get("card_mode")
+    if isinstance(card_usr, dict):
+        if isinstance(card_usr.get("enabled"), bool):
+            base["card_mode"]["enabled"] = card_usr["enabled"]
+    elif isinstance(card_usr, bool):
+        base["card_mode"]["enabled"] = card_usr
+    # 开关开 → type_axis_days 整表切 §30.12 分档表（延迟导入避免
+    # config ↔ engine 模块加载期循环；与 _merge_cost_alert_config 同款）。
+    if base["card_mode"]["enabled"]:
+        from sgme.engine.ttl_policy import CARD_MODE_TYPE_AXIS_DAYS
+
+        base["type_axis_days"] = dict(CARD_MODE_TYPE_AXIS_DAYS)
     return base
+
+
+def _card_mode_flag(raw: object) -> bool:
+    """解析 card_mode 配置值（dict.enabled / 裸 bool / 其它一律 False）。"""
+    if isinstance(raw, dict):
+        return raw.get("enabled") is True
+    if isinstance(raw, bool):
+        return raw
+    return False
+
+
+#: card_mode 磁盘读取缓存（仅未传 cfg 的低频路径用；mtime_ns+size 失效）。
+_CARD_MODE_DISK_CACHE: dict[str, object] = {}
+
+
+def card_mode_enabled(cfg: dict | None = None) -> bool:
+    """读取卡模式灰度总开关 ``ttl.card_mode.enabled``（默认关，非法值按关）。
+
+    - 传 ``cfg``（运行时配置）→ 直接读内存字典，零 I/O；
+    - 不传 → 读 ``_runtime_config_path()`` 指向的 sgme.yaml（mtime_ns+size
+      缓存，配置改写后下一次调用即生效）。供 route_rules / ttl_policy 这类
+      拿不到 cfg 的判定层使用。
+    """
+    if isinstance(cfg, dict):
+        return _card_mode_flag((cfg.get("ttl") or {}).get("card_mode"))
+    try:
+        path = _runtime_config_path()
+        st = path.stat()
+        fp = (str(path), st.st_mtime_ns, st.st_size)
+        if _CARD_MODE_DISK_CACHE.get("fp") != fp:
+            raw = _read_yaml(path)
+            ttl_raw = raw.get("ttl") if isinstance(raw, dict) else None
+            _CARD_MODE_DISK_CACHE["enabled"] = _card_mode_flag(
+                (ttl_raw or {}).get("card_mode") if isinstance(ttl_raw, dict) else None
+            )
+            _CARD_MODE_DISK_CACHE["fp"] = fp
+        return bool(_CARD_MODE_DISK_CACHE.get("enabled"))
+    except Exception:  # noqa: BLE001——开关读取失败按关处理（绝不阻断判定）
+        return False
 
 
 def _read_yaml(path: Path) -> Any:

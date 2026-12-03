@@ -20,6 +20,7 @@ import re
 import sqlite3
 
 from sgme.data import chunk_failure_dao
+from sgme.engine import card_contract as card_contract_mod
 from sgme.engine import l2_extraction
 from sgme.engine import pipeline as pipeline_mod
 from sgme.engine import refine as refine_mod
@@ -76,7 +77,7 @@ def _retry_cfg(cfg: dict) -> tuple[int, float]:
 
 def replay_pending(
     mem_conn: sqlite3.Connection,
-    session_conn: sqlite3.Connection,
+    session_conn: sqlite3.Connection | None,
     cfg: dict,
     limit: int | None = None,
 ) -> dict:
@@ -84,9 +85,14 @@ def replay_pending(
 
     Returns:
         {"replayed": 尝试数, "resolved": 出队数, "failed": 仍失败数,
-         "memories": 新增记忆数, "pending": 剩余积压数}
+         "memories": 新增记忆数（契约通道 = 新增流水数）,
+         "pending": 剩余积压数,
+         "contract_stream": 契约流水新增数, "card_patches": 卡槽写入数}
     """
-    out = {"replayed": 0, "resolved": 0, "failed": 0, "memories": 0, "pending": 0}
+    out = {
+        "replayed": 0, "resolved": 0, "failed": 0, "memories": 0, "pending": 0,
+        "contract_stream": 0, "card_patches": 0,
+    }
     if mem_conn is None:
         return out
     chunk_failure_dao.ensure_table(mem_conn)
@@ -103,6 +109,10 @@ def replay_pending(
         mem_conn, limit=int(limit or DEFAULT_BATCH), max_attempts=_max_attempts(cfg),
     )
     dimensions = (cfg or {}).get("dimensions") or []
+    # §30 波次 2（2026-12-03）：补跑与主提炼同开关、同 refine 段。
+    # 开关关 = 现 v029 补跑路径（memories 落库口径）零变化。
+    refine_cfg = (cfg or {}).get("refine") or {}
+    card_contract_enabled = card_contract_mod.is_enabled(refine_cfg)
     retry_times, backoff = _retry_cfg(cfg)
 
     for row in rows:
@@ -110,8 +120,12 @@ def replay_pending(
         file_id = row.get("file_id") or ""
         chunk_text = row.get("chunk_text") or ""
         sunk_refs_text = row.get("sunk_refs_text") or ""
+        seq_ts = _seq_ts_from_chunk(chunk_text)
+        # 块级时间锚：与 refine_file 同口径（块内最大消息时间）。v027+ 提示词含
+        # {{chunk_time}}，缺锚会整块渲染失败——补跑此前没传，等于每块必失败。
+        chunk_time = max(seq_ts.values()) if seq_ts else None
         try:
-            raw_memories, _provider, _meta = l2_extraction.extract_memories(
+            raw_memories, _provider, meta = l2_extraction.extract_memories(
                 [chunk_text],
                 dimensions,
                 (cfg or {}).get("llm") or {},
@@ -121,6 +135,10 @@ def replay_pending(
                 chunk_retry_times=retry_times,
                 chunk_retry_backoff_s=backoff,
                 cache_enabled=_cache_enabled(cfg),
+                chunk_ts=[chunk_time] if chunk_time else None,
+                # §30 波次 2：契约通道（开关开时 memories 恒空，三数组在 meta）
+                card_contract_enabled=card_contract_enabled,
+                refine_cfg=refine_cfg,
             )
         except Exception as e:  # noqa: BLE001——单块失败不影响其它块
             attempts = chunk_failure_dao.bump(mem_conn, row["failure_id"], str(e))
@@ -139,13 +157,35 @@ def replay_pending(
         normalized, _stats = refine_mod.normalize_memories(
             raw_memories, dimensions, mem_conn,
             file_id=file_id,
-            seq_ts=_seq_ts_from_chunk(chunk_text),
+            seq_ts=seq_ts,
             sunk_refs=sunk_refs,
         )
-        if normalized:
-            result = refine_mod.RefineResult(file_id=file_id, memories=normalized)
+        # §30 波次 2：契约通道产出（memories 恒空）从 meta 还原 CardContract。
+        # 「与主结果合并」在落库层完成：pipeline.persist_memories →
+        # _persist_card_contract 对 stream 按 (source_ref, content) 幂等去重、
+        # card_patches 按槽 upsert——与 _merge_card_contracts 的值去重口径一致，
+        # 补跑重试也不会造重复。
+        contract = None
+        contract_chunk_time = None
+        if card_contract_enabled and isinstance(meta, dict):
+            payload = meta.pop("card_contract", None)
+            contract_chunk_time = meta.pop("card_contract_chunk_time", None)
+            if isinstance(payload, dict):
+                contract = card_contract_mod.CardContract(
+                    card_patches=list(payload.get("card_patches") or []),
+                    stream=list(payload.get("stream") or []),
+                    nominations=list(payload.get("nominations") or []),
+                )
+        result = refine_mod.RefineResult(file_id=file_id, memories=normalized)
+        if contract is not None:
+            result.card_contract = contract
+            result.card_contract_chunk_time = contract_chunk_time
+            # 与 refine_file 同口径：prompt_versions 记版本（不含契约正文）
+            result.prompt_versions["l1_extraction"] = meta
+        # 契约通道 memories 恒空——不能沿用 `if normalized` 判定，否则契约被静默丢弃。
+        if normalized or result.card_contract is not None:
             try:
-                pipeline_mod.persist_memories(
+                persist_stats = pipeline_mod.persist_memories(
                     result, mem_conn, cfg,
                     agent_tag=pipeline_mod._resolve_file_agent(session_conn, file_id),
                 )
@@ -154,14 +194,21 @@ def replay_pending(
                 out["failed"] += 1
                 logger.warning("块级补跑落库失败（file=%s）: %s", file_id, e)
                 continue
-            out["memories"] += len(normalized)
+            if normalized:
+                out["memories"] += len(normalized)
+            else:
+                stored = int((persist_stats or {}).get("stored", 0) or 0)
+                out["memories"] += stored
+                out["contract_stream"] += stored
+                out["card_patches"] += int((persist_stats or {}).get("card_patches", 0) or 0)
         chunk_failure_dao.resolve(mem_conn, row["failure_id"])
         out["resolved"] += 1
 
     out["pending"] = chunk_failure_dao.count(mem_conn)
     if out["replayed"]:
         logger.info(
-            "块级补跑: 尝试=%d 出队=%d 失败=%d 新增记忆=%d 积压=%d",
-            out["replayed"], out["resolved"], out["failed"], out["memories"], out["pending"],
+            "块级补跑: 尝试=%d 出队=%d 失败=%d 新增记忆=%d 契约流水=%d 卡槽=%d 积压=%d",
+            out["replayed"], out["resolved"], out["failed"], out["memories"],
+            out["contract_stream"], out["card_patches"], out["pending"],
         )
     return out

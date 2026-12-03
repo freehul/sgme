@@ -384,6 +384,10 @@ def _inject_layered(
     try:
         scope_agent = _scope_agent_id(cfg, agent_id, caller)
         mi = ((cfg.get("memory") or {}).get("inject") or {})
+        # T-488 卡模式：注入侧 TTL 降权 + 命中续期（同一开关，默认关=行为不变）
+        from sgme.config import card_mode_enabled
+
+        card_mode_on = card_mode_enabled(cfg)
 
         def _int_cfg(key: str, default: int) -> int:
             try:
@@ -505,6 +509,8 @@ def _inject_layered(
             rows = memory_dao.list_memories_by_dimension(
                 mem_conn, dims, match=match, limit=limit,
                 include_expired=not rf["exclude_valid_expired"],
+                # T-488 卡模式：到期不再硬排除（降权由 dream 置 lifecycle/inject_tier）
+                skip_ttl_filter=card_mode_on,
                 lifecycle_active=rf["lifecycle_active"],
                 # T-460：I3 按需段同样按请求方 agent 过滤
                 agent_id=scope_agent,
@@ -534,7 +540,7 @@ def _inject_layered(
 
             for it in i2_items + i3_items:
                 if it.get("memory_id"):
-                    record_inject(mem_conn, it["memory_id"])
+                    record_inject(mem_conn, it["memory_id"], renew_ttl=card_mode_on)
         except Exception:  # noqa: BLE001——统计旁路失败静默（A2 政策口径）
             pass
 
