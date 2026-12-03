@@ -24,9 +24,11 @@ from pathlib import Path
 
 from sgme.engine import cost_alert
 from sgme.migration import dual_write_enabled
+from sgme.engine import card_contract as card_contract_mod
 from sgme.engine import l3_adjudicate as l15_mod
 from sgme.engine import refine as refine_mod
 from sgme.prompts import BucketCtx
+from sgme.data import memory_card_dao
 from sgme.data import memory_dao
 from sgme.data import session_dao
 
@@ -51,6 +53,11 @@ _ZERO_STATS = {
     # T-474：scope=agent 写侧拒绝数（批处理丢弃 + 计数，不静默）
     "scope_rejected": 0,
 }
+
+#: §30 波次 1：stream 统一按流水语义给 90d TTL。§30.12 的分档承载字段待第 4 步定，
+#: 届时改由 ttl_policy 按 type_axis 分档；当前若走旧 episodic 口径会落到
+#: min(维度, 30d)，与「流水 90d」的产品语义不符，故显式给 90d。
+CARD_STREAM_TTL_DAYS = 90
 
 
 def _evaluate_cost_alert(mem_conn: sqlite3.Connection, cfg: dict) -> None:
@@ -90,6 +97,18 @@ def _resolve_file_agent(session_conn: sqlite3.Connection | None, file_id: str) -
         return None
 
 
+def _has_persistable(result) -> bool:
+    """结果是否值得进落库：旧结构记忆非空，或带卡片契约（§30 第 2 步通道）。
+
+    契约通道的 ``memories`` 恒为 ``[]``（三数组在 ``card_contract``），若沿用
+    ``if result.memories`` 判定会把契约整份跳过——这是本接线最易静默失效的点。
+    """
+    return bool(
+        getattr(result, "memories", None)
+        or getattr(result, "card_contract", None) is not None
+    )
+
+
 def persist_memories(
     refine_result: refine_mod.RefineResult,
     mem_conn: sqlite3.Connection,
@@ -106,6 +125,12 @@ def persist_memories(
     v0.7 三库拆分：L1.5 与 L2 全部落在 memory.db，本函数不再需要第二个连接，
     原 conn 形参（wiki_conn）随之移除——纯连接来源调整，业务逻辑一行未改。
     """
+    # §30 第 2 步（2026-12-03）：v030 卡片契约通道（并存期，双保险判开关——
+    # 既要求开关为真，也要求 result 真带了契约；关 = 现路径零变化）。
+    if (getattr(refine_result, "card_contract", None) is not None
+            and card_contract_mod.is_enabled((cfg or {}).get("refine") or {})):
+        return _persist_card_contract(refine_result, mem_conn, cfg, agent_tag)
+
     if not refine_result.memories:
         return dict(_ZERO_STATS)
 
@@ -404,6 +429,188 @@ def _fallback_direct_store(
             "unit_edges": unit_edges}
 
 
+def _persist_card_contract(
+    refine_result: refine_mod.RefineResult,
+    mem_conn: sqlite3.Connection,
+    cfg: dict,
+    agent_tag: str | None = None,
+) -> dict:
+    """§30 第 2 步：v030 卡片契约落库通道（并存期，开关默认关）。
+
+    与常规路径的分工（波次 1 刻意收窄）：
+    - ``stream`` 条目 → 逐条直接 store（**不经 L3 裁决**）：这是「事实流水」，
+      本波只验证写入契约连通性；冲突/合并留给后续波次。
+    - ``card_patches`` → ``memory_card_dao.upsert_slot``（一槽一值覆盖 + 历史留痕）；
+      ``confidence`` 暂存进历史 ``reason``（字段形状未定，不新增列）。
+    - ``nominations`` → 只计数 + 一条汇总日志（提名队列属波次 3，本批不落表）。
+    - 空契约（三数组全空）是合法产出：直接返回 ``contract_empty=True``，不报错。
+
+    scope/guardrail 与常规路径同口径：``scope=agent`` 必须带 owner 且与当前
+    active-role 一致，否则丢弃 + 计数（不猜归属、不炸整块）；guardrail 开关开时
+    对 stream 正文做 block/mask（默认关 = 零成本）。
+    """
+    contract = refine_result.card_contract
+    file_id = refine_result.file_id or "unknown"
+    cfg = cfg or {}
+    dimensions = cfg.get("dimensions") or []
+    stream_items = list(getattr(contract, "stream", None) or [])
+    patch_items = list(getattr(contract, "card_patches", None) or [])
+    nomination_items = list(getattr(contract, "nominations", None) or [])
+
+    stats = {
+        "stored": 0,
+        "card_patches": 0,
+        "nominations": len(nomination_items),
+        "contract_empty": not (stream_items or patch_items or nomination_items),
+        "fallback": False,
+        "l15_error": None,
+        "scope_rejected": 0,
+    }
+    if stats["contract_empty"]:
+        logger.info("卡片契约空输出（file=%s）：三数组全空，按合法空产出返回", file_id)
+        return stats
+
+    # #33 同款：L1 版本 → memories.prompt_version（契约通道固定 v030）
+    prompt_version: str | None = None
+    pm = (refine_result.prompt_versions or {}).get("l1_extraction") or {}
+    if pm.get("version") and pm.get("version") != "chunked":
+        prompt_version = f"{pm.get('stage', 'l1_extraction')}:{pm['version']}"
+
+    # ---- scope_guard（与 persist_memories :118-139 同款语义：丢弃 + 计数）----
+    from sgme.data import scope_guard as scope_guard_mod
+
+    active_role = scope_guard_mod.resolve_active_role_id()
+    kept_stream: list[dict] = []
+    for item in stream_items:
+        if str(item.get("scope") or "") == "agent":
+            ok, _reason = scope_guard_mod.agent_scope_allowed(
+                {"scope": "agent", "owner_role_id": item.get("owner")},
+                active_role=active_role,
+            )
+            if not ok:
+                stats["scope_rejected"] += 1
+                continue
+        kept_stream.append(item)
+    if stats["scope_rejected"]:
+        logger.warning(
+            "卡片契约 stream 中 scope=agent 写侧拒绝 %d 条（无 active-role 或 owner 不一致；不落库）",
+            stats["scope_rejected"],
+        )
+
+    # ---- guardrail 写前（默认关；与常规路径同口径，只作用于 stream 正文）----
+    grd = (cfg.get("guardrail") or {})
+    if grd.get("enabled", False) and kept_stream:
+        from sgme.operations import guardrail
+
+        guarded: list[dict] = []
+        for item in kept_stream:
+            action, masked, matched = guardrail.decision(grd, item.get("content", ""))
+            if action == guardrail.ACTION_BLOCK:
+                logger.warning(
+                    "Guardrail 写前拦截契约流水: %s (matched=%s)",
+                    str(item.get("content"))[:40], matched,
+                )
+                continue
+            if action == guardrail.ACTION_MASK and masked != item.get("content", ""):
+                item = dict(item)
+                item["content"] = masked
+            guarded.append(item)
+        kept_stream = guarded
+
+    # ---- stream → memories 直接 store（复用降级直存同款 memory_dao.insert_memory）----
+    # 波次 1 语义：统一按流水处理 → type_axis=episodic + TTL 90d（CARD_STREAM_TTL_DAYS）。
+    # §30.12 的分档承载字段待第 4 步定，届时 TTL 改由 ttl_policy 按 type_axis 分档。
+    occurred_at = getattr(refine_result, "card_contract_chunk_time", None)
+    type_axis_days = (cfg.get("ttl") or {}).get("type_axis_days")
+    src_ref = f"{file_id}:0"
+    for item in kept_stream:
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        # 幂等：同源同内容已存在 → 跳过（重试提炼不造重复记忆，同降级直存口径）
+        existing = memory_dao.find_active_by_source_ref_content(mem_conn, src_ref, content)
+        if existing:
+            logger.info(
+                "卡片契约 stream 幂等跳过: content 已存在 %s（source_ref=%s）",
+                existing, src_ref,
+            )
+            continue
+        tags = [str(t) for t in (item.get("tags") or []) if str(t).strip()]
+        ttl = l15_mod._backfill_ttl(
+            CARD_STREAM_TTL_DAYS,
+            tags,
+            dimensions,
+            memory_type="episodic",
+            type_axis="episodic",
+            type_axis_days=type_axis_days,
+        )
+        extra: dict = {
+            "type_axis": "episodic",
+            "derivation": "inferred",
+            "modality": "done",
+            "needs_review": 0,
+            "scope": item.get("scope") or "none",
+        }
+        if extra["scope"] == "agent":
+            extra["owner_role_id"] = item.get("owner")
+        mid = memory_dao.insert_memory(
+            mem_conn,
+            content=content,
+            memory_type="episodic",
+            priority=50,
+            time_velocity="dynamic",
+            ttl_days=ttl,
+            dimension_ids=tags,
+            sources=[(src_ref, "session")],
+            agent_tag=agent_tag,
+            prompt_version=prompt_version,
+            occurred_at=occurred_at,
+            extra=extra,
+            write_2_0=dual_write_enabled(cfg, agent_tag),
+        )
+        # 与降级直存同款：即时回填向量（fail-open，embed 不可达只 WARNING）
+        l15_mod._backfill_memory_vector(mem_conn, mid, content, cfg)
+        stats["stored"] += 1
+
+    # ---- card_patches → memory_cards（一槽一值 + 历史留痕）----
+    for patch in patch_items:
+        try:
+            confidence = patch.get("confidence")
+            reason = (
+                "card_contract" if confidence is None
+                else f"card_contract confidence={confidence}"
+            )
+            memory_card_dao.upsert_slot(
+                mem_conn,
+                str(patch.get("card") or ""),
+                str(patch.get("slot") or ""),
+                patch.get("value"),
+                changed_by="agent",
+                reason=reason,
+            )
+            stats["card_patches"] += 1
+        except Exception as e:  # noqa: BLE001——单条卡 patch 失败不拖垮其余落库
+            logger.warning(
+                "卡片契约写槽失败（跳过该条）: %s.%s: %s",
+                patch.get("card"), patch.get("slot"), e,
+            )
+
+    # ---- nominations → 波次 1 只计数（波次 3 接提名队列，不落表）----
+    if nomination_items:
+        logger.info(
+            "卡片契约提名 %d 条（波次 1 只计数，波次 3 接提名队列）: %s",
+            len(nomination_items),
+            [(n.get("kind"), n.get("title")) for n in nomination_items[:5]],
+        )
+
+    # 与常规路径同序收尾：finalize 对空 memories 直接返回（占位保持调用顺序），
+    # 成本告警/三平面分发为安全包装，失败不影响已落库结果。
+    refine_mod.finalize_refinement(refine_result, mem_conn, cfg)
+    _evaluate_cost_alert(mem_conn, cfg)
+    _dispatch_after_persist_safe(refine_result, mem_conn, cfg)
+    return stats
+
+
 def should_commit(result, max_ratio: float = 0.0) -> bool:
     """块级失败的文件不得推进游标（2026-11-03）。
 
@@ -586,7 +793,7 @@ def refine_one(
     l3_stats = (
         persist_memories(result, mem_conn, cfg,
                          agent_tag=_resolve_file_agent(session_conn, file_id))
-        if result.memories else dict(_ZERO_STATS)
+        if _has_persistable(result) else dict(_ZERO_STATS)
     )
     # 落库成功（persist_memories 正常返回）之后才推进游标 + 内容哈希；
     # 无增量结果（memories 空）同样走这里收敛为 refined（T-223 设计选择）。
@@ -618,7 +825,7 @@ def refine_many(
         l3_stats = (
             persist_memories(r, mem_conn, cfg,
                              agent_tag=_resolve_file_agent(session_conn, r.file_id))
-            if r.memories else dict(_ZERO_STATS)
+            if _has_persistable(r) else dict(_ZERO_STATS)
         )
         # 块级失败（D-80）：成功块照常提交 + 失败块入补跑队列
         commit_with_chunk_queue(r, mem_conn, session_conn, cfg)
@@ -673,7 +880,7 @@ def async_refine_worker(
                 logger.warning(
                     "async refine file=%s 首链熔断中，本次延后（保持 status=new）", file_id)
                 return
-            if result.memories:
+            if _has_persistable(result):
                 persist_memories(result, mem_conn, cfg,
                                  agent_tag=_resolve_file_agent(session_conn, file_id))
             commit_with_chunk_queue(result, mem_conn, session_conn, cfg)  # T-223 + D-80
@@ -696,7 +903,7 @@ def async_refine_worker(
                             "async refine 延后（首链熔断或已暂停），本批中止（已处理 %d 个，剩余保持 new）",
                             processed)
                         break
-                    if r.memories:
+                    if _has_persistable(r):
                         # F-5（2026-09-24 深度审查）：批量分支补 agent_tag——
                         # 此前漏传，T-140 多 Agent 隔离打标在异步默认路径静默缺失。
                         persist_memories(r, mem_conn, cfg,

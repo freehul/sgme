@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 from sgme import config
+from sgme.engine import card_contract as card_contract_mod
 from sgme.engine import l2_extraction, local_tier, normalize
 from sgme.llm import provider as llm_provider
 from sgme.prompts import BucketCtx
@@ -252,6 +253,11 @@ class RefineResult:
     # T-439（2026-12-02）：零记忆二次提取（research pass）统计；未触发为空 dict。
     # 键：enabled/skipped_reason/candidates/pages/merged/dropped/errors/chunks。
     research_pass: dict = field(default_factory=dict)
+    # §30 第 2 步（2026-12-03）：v030 卡片契约通道产出（开关开才非 None）。
+    # 直接复用解析层 CardContract 类型：pipeline 落库时不再二次解析字符串。
+    card_contract: card_contract_mod.CardContract | None = None
+    # 契约通道的块级时间锚（单块/多块同锚才非 None），落 stream 的 occurred_at。
+    card_contract_chunk_time: str | None = None
 
 
 #: 自注入画像块（dsh/hermes 把 Tier0 画像当 user 消息写进原件时的标记）
@@ -812,9 +818,17 @@ def refine_file(
     if local_lm is not None:
         chunk_size = local_tier.local_chunk_size(local_lm, chunk_size)
     # 本地档钉版提示词（refine.local_model.prompt_version，如 v029）；云端档不钉版
-    prompt_overrides = (
+    refine_cfg = _refine_section(cfg)
+    # §30 第 2 步（2026-12-03）：卡片契约开关。默认关 = 现 v029 链路零变化。
+    card_contract_enabled = card_contract_mod.is_enabled(refine_cfg)
+    prompt_overrides = dict(
         local_tier.local_prompt_overrides(local_lm) if local_lm is not None else {}
     )
+    # 契约开关开 + 未显式钉 l1_extraction 版本 → 默认注入 v030（candidate 不切
+    # manifest active；仅在本次提炼按 overrides 钉用）。显式钉了别的版本时本处
+    # 不覆盖，但 l2_extraction 侧为契约一致性仍会强制 v030（契约只能配 v030）。
+    if card_contract_enabled and "l1_extraction" not in prompt_overrides:
+        prompt_overrides["l1_extraction"] = l2_extraction.CARD_CONTRACT_PROMPT_VERSION
     bucket_ctx = BucketCtx(bucket_key=file_id, overrides=prompt_overrides)
     # T-447①（2026-12-02）：按链首 provider context_window + 当前钉版提示词体积
     # 配平块长（只降不升）。16K ctx + v026（≈10.4k token）下 8K 块会 panic；
@@ -874,7 +888,27 @@ def refine_file(
                 else None
             ),
             fallback_max_attempts=fallback_max_attempts,
+            # §30 第 2 步（2026-12-03）：v030 卡片契约通道（默认关 = 零变化）
+            card_contract_enabled=card_contract_enabled,
+            refine_cfg=refine_cfg,
         )
+        # 契约通道：从 meta 还原 CardContract 实例（不重复解析字符串），
+        # 时间锚以兄弟键透传；prompt_versions 里不留契约正文（体积/隐私）。
+        cc_payload = prompt_meta.pop("card_contract", None)
+        cc_chunk_time = prompt_meta.pop("card_contract_chunk_time", None)
+        if cc_payload is not None:
+            result.card_contract = card_contract_mod.CardContract(
+                card_patches=list(cc_payload.get("card_patches") or []),
+                stream=list(cc_payload.get("stream") or []),
+                nominations=list(cc_payload.get("nominations") or []),
+            )
+            result.card_contract_chunk_time = cc_chunk_time
+            logger.info(
+                "卡片契约通道产出: patches=%d stream=%d nominations=%d (file=%s)",
+                len(result.card_contract.card_patches),
+                len(result.card_contract.stream),
+                len(result.card_contract.nominations), file_id,
+            )
         result.prompt_versions["l1_extraction"] = prompt_meta
         # 块级失败（2026-11-03）：单块失败被 continue 吞掉，整份仍会标 refined →
         # 静默缺内容。这里把失败数报到结果上，由 pipeline 的提交闸拦下（不推进游标）。
@@ -946,16 +980,22 @@ def refine_file(
     try:
         from sgme.engine import research_pass as research_pass_mod
 
-        rp_stats = research_pass_mod.maybe_run(
-            file_id=file_id,
-            memories_count=len(normalized_memories),
-            pruned_chars=pruned_chars,
-            failed_chunks=result.failed_chunks,
-            conversations=conversations,
-            mem_conn=mem_conn,
-            cfg=cfg,
-            agent_tag=rf.get("agent_id"),
-            client=client,
+        # §30 第 2 步：契约通道的 memories 恒空，不构成「零记忆」信号——
+        # 否则开关开时每个文件都会误触发二次提取（research pass）；直接跳过。
+        rp_stats = (
+            {}
+            if result.card_contract is not None
+            else research_pass_mod.maybe_run(
+                file_id=file_id,
+                memories_count=len(normalized_memories),
+                pruned_chars=pruned_chars,
+                failed_chunks=result.failed_chunks,
+                conversations=conversations,
+                mem_conn=mem_conn,
+                cfg=cfg,
+                agent_tag=rf.get("agent_id"),
+                client=client,
+            )
         )
         result.research_pass = rp_stats
         if rp_stats.get("prompt_version"):

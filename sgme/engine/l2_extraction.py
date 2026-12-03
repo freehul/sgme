@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from sgme import config
+from sgme.engine import card_contract as card_contract_mod
 from sgme.engine import local_tier
 from sgme.llm import chain as llm_chain
 from sgme.llm import provider as llm_provider
@@ -1356,6 +1357,8 @@ def _extract_chunk_with_retry(
     empty_retry_max_attempts: int | None = None,
     fallback_llm_cfg: dict | None = None,
     fallback_max_attempts: int = 3,
+    card_contract_enabled: bool = False,
+    refine_cfg: dict | None = None,
 ):
     """单块提炼 + 退避重试（2026-11-03）。
 
@@ -1389,6 +1392,8 @@ def _extract_chunk_with_retry(
                 chunk_time=chunk_time,  # 2.1 §7.4 块级时间锚：v027+ 模板含 {{chunk_time}}，漏传即整块渲染失败（2026-11-25 生产实锤修复）
                 empty_retry_max_attempts=empty_retry_max_attempts,
                 attempt_log=attempt_log,
+                card_contract_enabled=card_contract_enabled,
+                refine_cfg=refine_cfg,
             )
         except RefineError as e:
             last_err = e
@@ -1399,7 +1404,8 @@ def _extract_chunk_with_retry(
                 time.sleep(wait_s)
             continue
         # 空结果：本地已按 empty_retry_max_attempts 重试耗尽 → 仅该块回退云端
-        if not result[0] and fallback_llm_cfg is not None:
+        # 契约通道的空产出是**合法结果**（三空数组已解析成功），不回退云端。
+        if not result[0] and fallback_llm_cfg is not None and not card_contract_enabled:
             fb = _try_cloud_fallback(
                 chunk, dimensions, fallback_llm_cfg, local_llm_cfg=llm_cfg,
                 client=client, bucket_ctx=bucket_ctx, mem_conn=mem_conn,
@@ -1408,6 +1414,8 @@ def _extract_chunk_with_retry(
                 chunk_index=chunk_index, chunk_time=chunk_time,
                 attempts=len(attempt_log),
                 max_attempts=fallback_max_attempts,
+                card_contract_enabled=card_contract_enabled,
+                refine_cfg=refine_cfg,
             )
             if fb is not None:
                 return fb
@@ -1424,6 +1432,8 @@ def _extract_chunk_with_retry(
             chunk_index=chunk_index, chunk_time=chunk_time,
             attempts=len(attempt_log),
             max_attempts=fallback_max_attempts,
+            card_contract_enabled=card_contract_enabled,
+            refine_cfg=refine_cfg,
         )
         if fb is not None:
             return fb
@@ -1440,6 +1450,85 @@ def _tag_chunk_ts(memories: list[dict], ts: str | None) -> None:
         return
     for m in memories:
         m.setdefault("_chunk_ts", ts)
+
+
+# ---------- §30 第 2 步：v030 卡片化写入契约（2026-12-03） ----------
+
+#: 契约通道固定钉用的提示词版本（v030 登记为 candidate，manifest active 仍 v029）。
+CARD_CONTRACT_PROMPT_VERSION = "v030"
+
+
+def _card_contract_bucket_ctx(bucket_ctx: BucketCtx | None) -> BucketCtx:
+    """复制调用方上下文并叠加 v030 钉版（**绝不就地改**传入的 overrides 对象）。
+
+    契约通道要求输出三数组结构，只能配 v030 模板；A/B / 本地档钉版等既有语义
+    在副本上保留，仅覆盖 ``l1_extraction`` 一项。
+    """
+    base = bucket_ctx or BucketCtx()
+    overrides = dict(base.overrides or {})
+    overrides["l1_extraction"] = CARD_CONTRACT_PROMPT_VERSION
+    return BucketCtx(bucket_key=base.bucket_key, overrides=overrides)
+
+
+def _resolve_refine_cfg(
+    llm_cfg: dict | None, refine_cfg: dict | None
+) -> dict:
+    """取 refine 段：显式参数 > ``llm_cfg["refine"]`` > 运行时配置（与 refine.py 同源）。
+
+    绝大多数调用方（refine_file）直接把 cfg["refine"] 传进来；兜底只为
+    直接调用 ``extract_memories`` 的脚本/测试，避免要求它们额外组装配置。
+    """
+    if isinstance(refine_cfg, dict):
+        return refine_cfg
+    if isinstance(llm_cfg, dict) and isinstance(llm_cfg.get("refine"), dict):
+        return llm_cfg["refine"]
+    try:
+        from sgme.config import load_config
+
+        return (load_config() or {}).get("refine") or {}
+    except Exception:  # noqa: BLE001——配置读取失败按空段（开关即关），不阻塞提炼
+        return {}
+
+
+def _merge_card_contracts(parts: list[dict]) -> dict:
+    """多块契约合并去重：patches 按 (card,slot,value)、stream 按 content、提名按 (kind,title)。
+
+    为什么按值而非按块拼接：同一事实常被相邻块重复抽到（块重叠 1200 字）；
+    不合并会让同一槽位/同一流水条在落库侧重复写一遍。值用 JSON 串归一
+    （多值槽是列表，直接进 set 不可哈希）。保留**首次出现**的顺序。
+    """
+    patches: list[dict] = []
+    stream: list[dict] = []
+    nominations: list[dict] = []
+    seen_p: set[str] = set()
+    seen_s: set[str] = set()
+    seen_n: set[tuple[str, str]] = set()
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        for p in part.get("card_patches") or []:
+            key = json.dumps(
+                [p.get("card"), p.get("slot"), p.get("value")],
+                ensure_ascii=False, sort_keys=True,
+            )
+            if key in seen_p:
+                continue
+            seen_p.add(key)
+            patches.append(p)
+        for s in part.get("stream") or []:
+            key = str(s.get("content") or "")
+            if key in seen_s:
+                continue
+            seen_s.add(key)
+            stream.append(s)
+        for n in part.get("nominations") or []:
+            key = (str(n.get("kind") or ""), str(n.get("title") or ""))
+            if key in seen_n:
+                continue
+            seen_n.add(key)
+            nominations.append(n)
+    return {"card_patches": patches, "stream": stream, "nominations": nominations}
+
 
 
 def extract_memories(
@@ -1460,6 +1549,8 @@ def extract_memories(
     empty_retry_max_attempts: int | None = None,
     fallback_llm_cfg: dict | None = None,
     fallback_max_attempts: int = 3,
+    card_contract_enabled: bool = False,
+    refine_cfg: dict | None = None,
 ) -> tuple[list[dict], str, dict]:
     """完整 L1 提取：render → call_with_fallback → parse。
 
@@ -1473,6 +1564,11 @@ def extract_memories(
     - fallback_llm_cfg：本地档可选开关（2026-11-30）——某块空/解析失败时仅该块
       回退云端 refinement 链；None = 现行行为（零云端调用）。
       ``fallback_max_attempts`` = 回退的有界重试预算（默认 3，有效 1..3）。
+    - ``card_contract_enabled``（§30 第 2 步，2026-12-03）：True = 每块钉 v030 并把
+      LLM 输出按卡片契约解析，``meta["card_contract"]`` 挂三数组（多块合并去重），
+      本函数返回的 memories 恒为 ``[]``（契约通道不产旧结构记忆）；False（默认）
+      = 现 v029 链路字节不变。``refine_cfg`` 为 refine 段（读 card_contract.enabled），
+      None 时回退 ``llm_cfg["refine"]`` / 运行时配置。
     - 返回 (记忆列表, provider_name, prompt_meta)
       prompt_meta = {"stage": "l1_extraction", "version": ..., "variant": ...}；
       分块混合版本时 version="chunked" 并附 chunks 明细；
@@ -1509,11 +1605,15 @@ def extract_memories(
             empty_retry_max_attempts=empty_retry_max_attempts,
             fallback_llm_cfg=fallback_llm_cfg,
             fallback_max_attempts=fallback_max_attempts,
+            card_contract_enabled=card_contract_enabled,
+            refine_cfg=refine_cfg,
         )
         # 本地档长块静默空产出（2026-12-01，关闭云端回退的前置条件）：重试耗尽
         # 仍空 + 块长超「有意空」门槛 → 计块级失败，交上层闸门/补跑队列，不再静默
         # refined（此前空结果当合法产出，该块内容永久丢失；实测 12.6% 块静默空）。
+        # 契约通道的 [] 是**已解析成功的合法产出**（三数组全空的空契约），跳过此判定。
         if (not memories and empty_retry_max_attempts is not None
+                and not card_contract_enabled
                 and len(chunks[0]) >= EMPTY_RETRY_MIN_CONV_CHARS):
             meta = dict(meta)
             meta["chunk_failures"] = 1
@@ -1553,6 +1653,8 @@ def extract_memories(
                 empty_retry_max_attempts=empty_retry_max_attempts,
                 fallback_llm_cfg=fallback_llm_cfg,
                 fallback_max_attempts=fallback_max_attempts,
+                card_contract_enabled=card_contract_enabled,
+                refine_cfg=refine_cfg,
             )
             chunk_metas.append(meta)
         except RefineError as e:
@@ -1577,7 +1679,9 @@ def extract_memories(
         # 本地档长块静默空产出（2026-12-01）：重试耗尽仍空 + 块长超「有意空」
         # 门槛 → 计失败块（error 前缀 empty_output），与解析失败同口径入补跑队列。
         # 云端档（empty_retry_max_attempts=None）保持 T-433 语义：空是合法产出。
+        # 契约通道的 [] 是已解析成功的空契约，跳过此判定。
         if (not memories and empty_retry_max_attempts is not None
+                and not card_contract_enabled
                 and len(chunk) >= EMPTY_RETRY_MIN_CONV_CHARS):
             failed_details.append({
                 "index": idx,
@@ -1603,7 +1707,15 @@ def extract_memories(
         1 for d in failed_details
         if str(d.get("error") or "").startswith("empty_output")
     )
-    if not all_memories and failed_chunks > empty_failures:
+    # 契约通道（§30 第 2 步）：成功块产出的契约本身就是有效结果——不能因为
+    # memories 恒空就按「全部分块失败」判死、把已解析的契约整份丢掉；只有
+    # **一个成功块都没有**时才沿用下面的判死逻辑。
+    contract_parts = (
+        [m["card_contract"] for m in chunk_metas if isinstance(m.get("card_contract"), dict)]
+        if card_contract_enabled else []
+    )
+    if (not all_memories and failed_chunks > empty_failures
+            and not (card_contract_enabled and contract_parts)):
         raise RefineError(
             f"L1 分块失败（{failed_chunks}/{len(chunks)} 块）且未提取到任何记忆"
         )
@@ -1621,6 +1733,24 @@ def extract_memories(
     meta["chunk_failures"] = failed_chunks
     meta["chunk_total"] = len(chunks)
     meta["chunk_failure_details"] = failed_details
+    # 契约通道（§30 第 2 步）：跨块合并三数组（按值去重，保留首现顺序）。
+    # 块级时间锚：全部成功块锚一致才透出，混合锚（不同块不同时刻）落 None——
+    # 不在契约形状里塞逐条时间（§30.5 三数组形状冻结）。
+    if card_contract_enabled:
+        merged_contract = _merge_card_contracts(contract_parts)
+        meta["card_contract"] = merged_contract
+        anchor_times = {
+            str(m.get("card_contract_chunk_time"))
+            for m in chunk_metas if m.get("card_contract_chunk_time")
+        }
+        if len(anchor_times) == 1:
+            meta["card_contract_chunk_time"] = anchor_times.pop()
+        logger.info(
+            "卡片契约合并: 成功块 %d/%d → patches=%d stream=%d nominations=%d",
+            len(contract_parts), len(chunks),
+            len(merged_contract["card_patches"]), len(merged_contract["stream"]),
+            len(merged_contract["nominations"]),
+        )
     # E5 截断计量（2026-11-05）：逐块合计（单块路径由 _extract_memories_chunk 自带
     # 该键，此处只处理多块；仅计量，不影响提交/重试）。
     truncated_total = sum(int(m.get("l1_truncated_chunks") or 0) for m in chunk_metas)
@@ -1860,6 +1990,8 @@ def _try_cloud_fallback(
     chunk_time: str | None = None,
     attempts: int = 0,
     max_attempts: int = 3,
+    card_contract_enabled: bool = False,
+    refine_cfg: dict | None = None,
 ) -> tuple[list[dict], str, dict] | None:
     """本地档某块空/解析失败 → **仅该块**用云端 refinement 链有界重跑。
 
@@ -1908,6 +2040,8 @@ def _try_cloud_fallback(
                 chunk_time=chunk_time,
                 single_attempt=True,
                 empty_retry_max_attempts=1,
+                card_contract_enabled=card_contract_enabled,
+                refine_cfg=refine_cfg,
             )
         except llm_provider.PrimaryUnavailable:
             raise
@@ -1948,6 +2082,8 @@ def _extract_memories_chunk(
     empty_retry_max_attempts: int | None = None,
     single_attempt: bool = False,
     attempt_log: list[int] | None = None,
+    card_contract_enabled: bool = False,
+    refine_cfg: dict | None = None,
 ) -> tuple[list[dict], str, dict]:
     """单块 L1 提取（PromptStore 版本 + refine_run 逐块记录）。
 
@@ -1964,14 +2100,21 @@ def _extract_memories_chunk(
     """
     from sgme.data.refine_dao import RefineRunRecorder
 
-    pv = PromptStore().get("l1_extraction", bucket_ctx)
+    # §30 第 2 步（2026-12-03）：契约通道钉 v030（只改副本，不动调用方 overrides）；
+    # 开关关 → 原 bucket_ctx 原样使用，现 v029 链路零变化。
+    cc_enabled = bool(card_contract_enabled)
+    cc_refine_cfg = _resolve_refine_cfg(llm_cfg, refine_cfg) if cc_enabled else None
+    prompt_ctx = _card_contract_bucket_ctx(bucket_ctx) if cc_enabled else bucket_ctx
+    pv = PromptStore().get("l1_extraction", prompt_ctx)
     prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time)
     # D-80（2026-11-06）：块级缓存——同 (prompt 全文 + 模型链) 直接复用，零 LLM 调用。
     # 背景：失败重跑把同一批块反复重发（实测平均 3.7 次、最坏 23 轮），全是白付。
+    # 契约通道不读写块缓存：缓存列存的是旧结构 memories 数组，没有契约形状的
+    # 序列化位（波次 1 不做契约缓存，返回空数组是合法结果，重算成本可接受）。
     chunk_hash = chunk_sha(conversation)
     model_fp = llm_fingerprint(llm_cfg)
     ckey: str | None = None
-    if cache_enabled and mem_conn is not None:
+    if cache_enabled and mem_conn is not None and not cc_enabled:
         from sgme.data import chunk_cache_dao
 
         ckey = chunk_cache_dao.cache_key(prompt, model_fp)
@@ -2085,6 +2228,59 @@ def _extract_memories_chunk(
                 logger.warning("L1 提供商空响应（attempt=%s, provider=%s）", attempt, provider_name)
                 raise last_error
 
+            # §30.5（2026-12-03，第 2 步）：卡片契约通道在 parse 阶段分流。
+            # 成功 → 不产旧结构 memories，三数组序列化进 meta["card_contract"]；
+            # 不合规 → 整块拒绝（CardContractError），与解析失败同款加提示重试。
+            # 开关关时 cc_enabled=False，本段整体跳过（现 v029 链路零变化）。
+            if cc_enabled:
+                try:
+                    contract = card_contract_mod.parse_if_enabled(
+                        text, refine_cfg=cc_refine_cfg, dimensions=dimensions,
+                    )
+                except card_contract_mod.CardContractError as e:
+                    last_error = RefineError(f"card_contract 契约不合规: {e}")
+                    logger.warning("L1 卡片契约解析失败 (attempt=%s): %s", attempt, e)
+                    if attempt < max_attempts:
+                        prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time) + \
+                            "\n\n# 注意\n上次输出不符合卡片化写入契约：必须只输出一个 JSON 对象，" \
+                            "且显式包含 card_patches / stream / nominations 三个数组" \
+                            "（无内容也要输出三个空数组 []），不要输出旧单元数组或任何其他文字。"
+                    continue
+                # 开关为真时 parse_if_enabled 必返回契约；None 只可能来自
+                # 「两处配置读取之间被热关」，按旧链继续（等价本次回退）。
+                if contract is not None:
+                    payload = {
+                        "card_patches": list(contract.card_patches),
+                        "stream": list(contract.stream),
+                        "nominations": list(contract.nominations),
+                    }
+                    _finish_run("ok", 0, {
+                        "extracted": 0,
+                        "empty": 1 if contract.is_empty() else 0,
+                        "card_patches": len(payload["card_patches"]),
+                        "stream": len(payload["stream"]),
+                        "nominations": len(payload["nominations"]),
+                        "thinking_budget": thinking_budget or 0,
+                        "l1_truncated_chunks": truncated,
+                    })
+                    if truncated:
+                        logger.warning(
+                            "L1 输出截断（finish_reason=length）: version=%s 卡片契约通道——"
+                            "仅计量，不改重试/判定", pv.version,
+                        )
+                    meta = {"stage": "l1_extraction", "version": pv.version,
+                            "variant": pv.variant, "l1_truncated_chunks": truncated,
+                            "card_contract": payload}
+                    if chunk_time:
+                        # 块级时间锚以兄弟键透出，不塞进三数组契约形状（§30.5 形状冻结）
+                        meta["card_contract_chunk_time"] = _to_utc_z(chunk_time)
+                    logger.info(
+                        "L1 块完成（卡片契约）: version=%s patches=%d stream=%d nominations=%d",
+                        pv.version, len(payload["card_patches"]),
+                        len(payload["stream"]), len(payload["nominations"]),
+                    )
+                    return [], provider_name, meta
+
             try:
                 memories = _parse_extraction_output(
                     text, dimensions,
@@ -2171,6 +2367,12 @@ def _extract_memories_chunk(
 
         # 重试预算耗尽
         _finish_run("error", 0, _truncated_counts(truncated), str(last_error))
+        # 契约通道的块级失败必须带 card_contract 前缀（D-80 failed_details 据此
+        # 区分「输出格式不合契约」与解析/网络失败）；开关关保持原错误串。
+        if cc_enabled:
+            raise RefineError(
+                f"card_contract 整块失败（重试 {max_attempts - 1} 次仍失败）: {last_error}"
+            )
         raise RefineError(f"L1 提取失败（重试 {max_attempts - 1} 次仍失败）: {last_error}")
     finally:
         # 兜底：正常/已记账路径由 `_run_done` 短路；仅异常逃逸时补记 error，
