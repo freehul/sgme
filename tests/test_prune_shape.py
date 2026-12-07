@@ -88,3 +88,57 @@ class TestLedger:
                 _msg(role="assistant", content="z" * 6000, seq=2)]
         out = prune.prune_messages(msgs, {"tool_output": "drop", "max_msg_chars": 4000})
         assert len(out) == 2  # 不抛错、条数不变（旧调用点不传 ledger）
+
+
+class TestPlatformInjectionPrefixes:
+    """2026-12-07 400 事故回归：平台注入前缀必须匹配**实际格式**。
+
+    背景：旧清单写 ``[PRIOR CONTEXT]`` / ``[ASYNC DELEGATION]``（带闭括号），而平台
+    实际写 ``[CONTEXT COMPACTION — REFERENCE ONLY]`` / ``[ASYNC DELEGATION BATCH
+    COMPLETE — ...``，前缀全匹配不上 → 47k~192k 字符的压缩块整条进分块，撑爆模型
+    上下文窗口（LM Studio 返回 400 exceed_context_size_error）。
+    """
+
+    def test_context_compaction_block_dropped(self):
+        """上下文压缩块必须整条丢弃（实测最长 192286 字符，100% 超 4000）。"""
+        block = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted\n" + "x" * 50000
+        msgs = [_msg(role="user", content=block, seq=4261)]
+        out = prune.prune_messages(msgs, None)  # 不传配置 = 走默认清单
+        assert out == [], "压缩块必须被默认前缀拦掉"
+
+    def test_async_delegation_variants_dropped(self):
+        """三个 ASYNC DELEGATION 变体都要拦住（带内容头的实际格式）。"""
+        for head in (
+            "[ASYNC DELEGATION BATCH COMPLETE — deleg_c4a18289]",
+            "[ASYNC DELEGATION TASK FAILED — deleg_x]",
+            "[ASYNC DELEGATION COMPLETE — deleg_y]",
+        ):
+            msgs = [_msg(role="user", content=head + "\n" + "y" * 8000, seq=1)]
+            out = prune.prune_messages(msgs, None)
+            assert out == [], f"{head} 应被丢弃"
+
+    def test_user_real_content_never_dropped(self):
+        """用户真话前缀不得误伤：OUT-OF-BAND / STILL IN PROGRESS 内含原文，老格式是时间戳头。"""
+        for content in (
+            "[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nqwen3.8",
+            "[STILL IN PROGRESS — the active request restated]\n把这条做完",
+            "[Sat 2026-08-15 18:11:30 CST] 可能是因为我的电脑没开机。",
+            "[Thu 2026-08-06 08:39:47 CST] 收到消息没有？",
+        ):
+            msgs = [_msg(role="user", content=content, seq=1)]
+            out = prune.prune_messages(msgs, None)
+            assert len(out) == 1, f"用户真话被误删：{content[:40]}"
+
+    def test_background_notice_kept(self):
+        """[IMPORTANT: Background process …] 保留：1487 条里仅 1 条超 4000，价值高于体积。"""
+        content = "[IMPORTANT: Background process proc_x completed normally (exit code 0).]"
+        msgs = [_msg(role="user", content=content, seq=1)]
+        out = prune.prune_messages(msgs, None)
+        assert len(out) == 1
+
+    def test_dropped_injection_not_in_ledger(self):
+        """系统注入是整条丢弃，不进 l1_truncated 台账（台账只记截断）。"""
+        entries: list[dict] = []
+        msgs = [_msg(role="user", content="[CONTEXT COMPACTION — REFERENCE ONLY]\n" + "z" * 9000, seq=5)]
+        prune.prune_messages(msgs, None, ledger=entries.append)
+        assert entries == []

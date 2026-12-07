@@ -6,14 +6,26 @@
 
 策略（按消息角色）：
 - tool：默认只保留工具名（drop 输出）；可配置 truncate 保留前 N 字符
-- user/assistant：跳过系统注入前缀消息（[PRIOR CONTEXT]/[ASYNC DELEGATION]/MEDIA:）
+- user/assistant：跳过系统注入前缀消息（见 ``skip_system_prefixes``）
 - 单条超长消息：截断到 max_msg_chars（防单消息撑爆甜点区）
+
+⚠️ 前缀清单必须是**平台实际注入格式**，不能凭记忆写（2026-12-07 教训）：旧清单里
+``[PRIOR CONTEXT]`` / ``[ASYNC DELEGATION]`` 带闭括号，而平台实际写的是
+``[CONTEXT COMPACTION — REFERENCE ONLY]`` / ``[ASYNC DELEGATION BATCH COMPLETE — ...``，
+前缀一条都匹配不上 → 47k~192k 字符的压缩块整条漏进分块，撑爆模型上下文窗口（400）。
+新增前缀必须拿生产 raw 目录做前缀频次 + 长度分布统计来定，**不得拍脑袋**：
+``[CONTEXT COMPACTION``（205 条全部 >4000 字符，最长 19 万）与 ``[ASYNC DELEGATION``
+（349 条中 207 条 >4000）必须跳过；``[IMPORTANT: Background process``（1487 条最长
+仅 5305）与 ``[OUT-OF-BAND USER MESSAGE``/``[STILL IN PROGRESS`` 保留——前者价值
+高于体积，后两者内含用户原话。
 
 配置（config/sgme.yaml → prune 段）：
   prune:
     tool_output: drop | truncate | keep    # 默认 drop
     tool_truncate_chars: 300                # truncate 时保留的输出长度
-    skip_system_prefixes: ["[PRIOR CONTEXT]", "[ASYNC DELEGATION]", "MEDIA:"]
+    skip_system_prefixes:                   # 平台注入前缀（按实际格式写，见文件头警告）
+      ["[PRIOR CONTEXT]", "[ASYNC DELEGATION]", "[ASYNC DELEGATION ",
+       "[CONTEXT COMPACTION ", "MEDIA:"]
     max_msg_chars: 4000                     # 单条消息截断上限（0=不截断）
 """
 
@@ -35,15 +47,28 @@ DEFAULT_CONFIG = {
     # （偏好/约束都在原话里），截掉等于让提炼猜。
     "user_msg_no_truncate": True,
     "skip_system_prefixes": [
+        # 旧格式（带闭括号；保留以兼容历史原文）
         "[PRIOR CONTEXT]", "[ASYNC DELEGATION]", "MEDIA:",
+        # 2026-12-07：平台实际注入格式（旧清单匹配不到，压缩块整条漏进分块撑爆窗口）。
+        # 依据：生产 raw 目录前缀频次 + 长度分布统计——
+        #   [CONTEXT COMPACTION   205 条，100% 超 4000 字符，最长 192286
+        #   [ASYNC DELEGATION     349 条，207 条超 4000，最长 95592
+        # 前缀带空格是为了盖住 [ASYNC DELEGATION BATCH COMPLETE / TASK FAILED / COMPLETE
+        # 三个变体；不写成 [ASYNC DELEGATION]（闭括号）——那正是本次失效的原因。
+        "[ASYNC DELEGATION ",
+        "[CONTEXT COMPACTION ",
     ],
     "max_msg_chars": 4000,
 }
 
 # 已知系统注入前缀（Hermes 平台消息）
+# ⚠️ 必须与 DEFAULT_CONFIG["skip_system_prefixes"] 同步：本元组是「平台注入长什么样」的
+# 单一事实源，清单过期就会重演 2026-12-07 的压缩块漏网（400）。
 _SYSTEM_PREFIXES = (
     "[PRIOR CONTEXT]",
-    "[ASYNC DELEGATION]",
+    "[ASYNC DELEGATION]",          # 旧格式
+    "[ASYNC DELEGATION ",          # BATCH COMPLETE / TASK FAILED / COMPLETE
+    "[CONTEXT COMPACTION ",        # 上下文压缩块（最长实测 192286 字符）
     "MEDIA:",
     "[SYSTEM]",
 )
