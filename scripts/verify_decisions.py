@@ -121,6 +121,8 @@ FILES = {
     "refine": S / "engine" / "refine.py",
     "local_tier": S / "engine" / "local_tier.py",   # T-452：D-94～D-96 本地提炼档断言用
     "pipeline": S / "engine" / "pipeline.py",
+    "cards": S / "operations" / "cards.py",
+    "card_reconcile": S / "engine" / "card_reconcile.py",
     # D-80（2026-11-06）：块级成本治理（缓存 / 失败块补跑）
     "chunk_cache_dao": S / "data" / "chunk_cache_dao.py",
     "chunk_failure_dao": S / "data" / "chunk_failure_dao.py",
@@ -476,16 +478,18 @@ def _(self):
     ]
 
 
-@check("D-31", "双分数不加 + 手动档案对账（七条对账规则）", "partial")
+@check("D-31", "双分数不加 + 手动档案对账（七条对账规则）", "done")
 def _(self):
     # 2026-12-02 取证：
     # ① 已落地——L2 route 承担价值判断（discard 四类），L3 规则层只判「与存量关系」
     #    （store/skip/supersede/llm 四动作），无 importance/置信度自评双分数；
     #    低价值淘汰用使用热度（memory_stats.last_recalled_at/recall_count + recall_aging；
     #    注意 view_count 只在 wiki_pages，memories 侧口径是 recall_count——偏差待回写）。
-    # ② 未落地（partial 缺口，见台账 D-31 行）——手动档案对账七条（手动优先/触发苛刻/
-    #    软停用旧记忆/不全文导入/不确定不动手/批量上限/快照去重）：全仓无 manual_profile/
-    #    doc_reconcile；D-79 core 卡只有人工编辑+历史。承接=新任务或按 §30.11 卡片化重定义。
+    # ② 已落地（2026-12-03 T-491 卡片化重定义；2026-12-07 审计复核补断言）——
+    #    手动档案对账七条 = card_reconcile 模块（手动优先=无定时任务／触发苛刻=改口+数值+
+    #    钟点+极性四类保守规则／软停用=lifecycle sleeping 不删证据／只存元数据=审计表无全文／
+    #    判不了不动手／双上限 100 条·10 万字符游标续查／快照去重）；双触发写侧 =
+    #    operations/cards.py（改卡）+ engine/pipeline.py（提炼落库）；reconcile.enabled 默认关。
     no_importance = "importance" not in src("l3_rules") and "importance" not in src("l3_adjudicate")
     return [
         # 2026-12-02 并行泳道 D21-21 给 DecisionKind 增加 confirm（CONFIRM 动作），
@@ -499,6 +503,15 @@ def _(self):
          *has("route_rules", "def decide_route", "discard")),
         ("① 低价值淘汰用使用热度（memories 侧=recall_count）",
          *has("memory_stats_dao", "last_recalled_at", "recall_count")),
+        # ② 手动档案对账七条（T-491，2026-12-07 审计补断言）
+        ("② 卡片对账模块（七条规则 + enabled 默认关）",
+         *has("card_reconcile", "def is_enabled", "改口词表", "_numeric_signatures")),
+        ("② reconcile_audit 审计表（只存元数据）",
+         *has("db", "CREATE TABLE IF NOT EXISTS reconcile_audit")),
+        ("② 双触发写侧：改卡后对账",
+         *has("cards", "_reconcile_after_card_update_safe", "card_reconcile.is_enabled")),
+        ("② 双触发写侧：提炼落库后对账",
+         *has("pipeline", "_reconcile_after_persist_safe", "card_reconcile.is_enabled")),
     ]
 
 

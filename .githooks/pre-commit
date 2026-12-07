@@ -39,6 +39,22 @@ else
     fi
 fi
 
+# ============================================================
+# 第三道：状态回写提醒（warn-only，2026-12-07 对齐审计新增）
+#
+# 背景：12-02～12-07 多批改动（T-456/457/465/490/491）均未同批回写台账与总纲，
+#       使 9 条决策的文档状态落后于代码。第二道只防「文档说已实现、代码没有」，
+#       防不住反向的「代码做了、文档没记」。
+# 规则：改了 sgme/ 下 Python 源码即提醒回写。台账/总纲在私有仓 SGME-internal，
+#       跨仓无法自动判定，故只提醒不拦截。
+# ============================================================
+_SYNC_CODE="$(git diff --cached --name-only | grep -cE '^sgme/.*\.py$' || true)"
+if [ "${_SYNC_CODE:-0}" -gt 0 ]; then
+    echo "[pre-commit] ⚠ 状态回写提醒：本批改了 $_SYNC_CODE 个 sgme/ 代码文件。"
+    echo "[pre-commit]   AGENTS.md 硬规则：同批回写 Backlog 状态行 + D-决策施工台账 + 设计总纲"
+    echo "[pre-commit]   （文档在私有仓 SGME-internal，需单独提交）。仅提醒，不拦截。"
+fi
+
 if [ "${GIT_COMMIT_SKIP_SCAN:-}" = "1" ]; then
     echo "[pre-commit] GIT_COMMIT_SKIP_SCAN=1 —— 已跳过数据卫生扫描（留痕）" >&2
     exit 0
