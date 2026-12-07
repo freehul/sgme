@@ -929,6 +929,8 @@ def call_model_messages(
         "temperature": temperature,
         "top_p": 0.9,
         "stream": False,
+        # Qwen3 系模型默认开启思考，训练口径是 enable_thinking=False（评测与训练同口径）
+        "enable_thinking": False,
     }
     with make_client(timeout_s=timeout_s) as cli:
         resp = cli.post(host.rstrip("/") + "/chat/completions", json=body)
