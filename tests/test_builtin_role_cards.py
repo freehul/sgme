@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 
@@ -60,8 +61,17 @@ def test_builtin_card_has_identity_slot(role_id: str) -> None:
 
 @pytest.mark.parametrize("role_id", BUILTIN)
 def test_builtin_card_has_no_model_or_vendor_name(role_id: str) -> None:
-    """卡内出现模型名/厂商名 → 模型会把它当成自己的名字（实测踩过）。"""
-    data = _card(role_id)["data"]
+    """卡内出现模型名/厂商名 → 模型会把它当成自己的名字（实测踩过）。
+
+    扫描范围是**角色设定**（data 全子树），但排除 ``extensions.sgme_metrics``：
+    那是 D-74 运行时指标（T-492 起记录 ``system_prompt_sha`` / ``provider_models``），
+    只在 ``role_metrics`` 读写、Assembly 链不读它（``grep sgme_metrics operations/care.py``
+    为空），因此不构成「模型把它当自己名字」的风险，也不该把测量事实从卡里抹掉。
+    """
+    data = copy.deepcopy(_card(role_id)["data"])
+    ext = data.get("extensions")
+    if isinstance(ext, dict):
+        ext.pop("sgme_metrics", None)
     blob = json.dumps(data, ensure_ascii=False)
     hits = [n for n in FORBIDDEN_NAMES if n.lower() in blob.lower()]
     assert hits == [], f"{role_id} 出现模型/厂商名：{hits}"

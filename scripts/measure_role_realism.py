@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -75,40 +76,89 @@ def _list_role_ids() -> list[str]:
     return out
 
 
-def _generate(role_id: str, cfg: dict, question: str) -> str:
-    """用装配出的人格层 + 用户问题跑一次生成（返回回复原文）。"""
+def _system_prompt(role_id: str, cfg: dict) -> str:
+    """装配人格层 system_prompt（零 LLM）。T-492：它的 sha 是本卡的「可比性指纹」。"""
     from sgme.data import db as db_mod
-    from sgme.llm import chain as llm_chain
 
     mem_conn = db_mod.connect_memory(Path(sgme_config.DATA_DIR))
     try:
         res = care_ops.assemble(role_id, mem_conn, cfg, render=True, user_name="你")
         if not res.ok or not res.data:
             raise RuntimeError(f"装配失败：{res.message}")
-        system_prompt = res.data.get("system_prompt") or ""
+        return res.data.get("system_prompt") or ""
     finally:
         mem_conn.close()
+
+
+def _generate(system_prompt: str, cfg: dict, question: str) -> tuple[str, str]:
+    """跑一次生成。返回 (回复原文, 实际 provider 名)。
+
+    注意：``call_with_fallback`` 返回的是 **provider 名**（如 agnes），不是模型名——
+    模型名须由调用方按配置链反查（见 ``_provider_model_map``）。
+    """
+    from sgme.llm import chain as llm_chain
+
     prompt = f"{system_prompt}\n\n用户：{question}\n你的回复："
-    out, _provider, _usage = llm_chain.call_with_fallback(
+    out, provider, _usage = llm_chain.call_with_fallback(
         cfg["llm"], prompt, chain_name="refinement", client=None,
     )
-    return (out or "").strip()
+    return (out or "").strip(), str(provider or "")
+
+
+def _chain_nodes(cfg: dict, chain_name: str = "refinement") -> list[dict]:
+    """取降级链节点列表（实际结构：``cfg["llm"]["chains"][chain_name]``）。"""
+    chains = (cfg.get("llm") or {}).get("chains") or {}
+    nodes = chains.get(chain_name) or []
+    return [n for n in nodes if isinstance(n, dict)]
+
+
+def _provider_model_map(cfg: dict, chain_name: str = "refinement") -> dict[str, str]:
+    """provider 名 → 模型名（provider 名本身不是模型名，须从链节点反查）。
+
+    链末节点可能是 ``{"provider": "rule", "rule": "drop_batch"}``——无 model，
+    记作 ``"?"``，表示该级不产生模型输出。
+    """
+    out: dict[str, str] = {}
+    for node in _chain_nodes(cfg, chain_name):
+        p = str(node.get("provider") or "").strip()
+        m = str(node.get("model") or "").strip()
+        if p:
+            out[p] = m or "?"
+    return out
+
+
+def _sha8(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
 def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
               set_baseline: bool) -> dict:
+    system_prompt = _system_prompt(role_id, cfg)          # 零 LLM，每卡一次
+    sp_sha = _sha8(system_prompt)
+    p2m = _provider_model_map(cfg)
+
     items: list[dict] = []
+    pm_counts: dict[str, int] = {}
     for idx, q in enumerate(QUESTIONS):
         if replies is not None and str(idx) in replies:
             reply = str(replies[str(idx)])
         else:
             print(f"  [{idx + 1}/{len(QUESTIONS)}] {q}")
-            reply = _generate(role_id, cfg, q)
+            reply, provider = _generate(system_prompt, cfg, q)
+            if provider:
+                key = f"{provider}/{p2m.get(provider) or '?'}"
+                pm_counts[key] = pm_counts.get(key, 0) + 1
         items.append({"question": q, "reply": reply})
+
+    meta = {
+        "system_prompt_sha": sp_sha,
+        "provider_models": pm_counts,
+        "questions": f"d74-{len(QUESTIONS)}",
+    }
     res = role_metrics.metrics_record(
-        role_id, items, set_as_baseline=set_baseline,
+        role_id, items, set_as_baseline=set_baseline, meta=meta,
     )
-    return {"ok": res.ok, "data": res.data, "error": res.message}
+    return {"ok": res.ok, "data": res.data, "error": res.message, "meta": meta}
 
 
 def main() -> int:
@@ -135,6 +185,21 @@ def main() -> int:
 
     if args.dry_run or not (args.apply or args.role):
         print("DRY-RUN：不调 LLM、不写卡。真正执行请加 --apply（或指定 --role）。")
+        # T-492：指纹可本地算出（装配零 LLM）；候选链只是「将尝试的」顺序，
+        # 实际落到哪个 provider 只有真跑后才知道，故此处不得声称「实际模型」。
+        print("\n可比性指纹（真跑时写入 run.meta）：")
+        for rid in role_ids:
+            try:
+                sp = _system_prompt(rid, cfg)
+                print(f"  {rid:<10} system_prompt_sha={_sha8(sp)}（{len(sp)} 字）")
+            except Exception as exc:  # noqa: BLE001
+                print(f"  {rid:<10} 装配失败：{exc}", file=sys.stderr)
+        print("\n候选降级链（顺序即尝试顺序，非实际使用）：")
+        for node in _chain_nodes(cfg):
+            pm = _provider_model_map(cfg)
+            p = node.get("provider")
+            print(f"  - {p} / {pm.get(str(p), node.get('rule') or '?')}")
+        print("\n问题集：")
         for q in QUESTIONS:
             print(f"  - {q}")
         return 0
@@ -161,6 +226,14 @@ def main() -> int:
         for k in ("first_sentence_len", "exclaim_rate", "restate_rate", "ai_taste_rate"):
             if k in data:
                 print(f"  {k}: {data[k]}")
+        meta = out.get("meta") or {}
+        if meta:
+            print(f"  指纹：sha={meta.get('system_prompt_sha')} "
+                  f"provider_models={meta.get('provider_models')} "
+                  f"题集={meta.get('questions')}")
+        mm = data.get("baseline_meta_mismatch")
+        if mm:
+            print(f"  ⚠ 与基线不可比（差异键）：{mm}")
         print(f"  baseline: {'已写入' if args.set_baseline else '未动'}")
     return 0 if failed == 0 else 2
 

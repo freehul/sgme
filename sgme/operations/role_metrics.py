@@ -209,6 +209,24 @@ def metrics_record(
 
     if not roles_mod.save_metrics(_roles_dir(), role_id, new_box):
         return OperationResult.fail(ERR_NOT_FOUND, f"角色不存在: {role_id}")
+
+    # T-492 可比性指纹比对：只标记、不阻断、**不改 baseline**
+    # 两侧键取并集——旧基线（无 meta）会列出全部当前键，语义是「旧基线不可比，属预期」。
+    baseline_meta_mismatch: dict[str, Any] | None = None
+    bmeta = (new_box.get("baseline") or {}).get("meta") or {}
+    if meta and isinstance(bmeta, dict):
+        cur_meta = dict(meta)
+        diff = {
+            k: (bmeta.get(k), cur_meta.get(k))
+            for k in (set(bmeta) | set(cur_meta))
+            if bmeta.get(k) != cur_meta.get(k)
+        }
+        if diff:
+            baseline_meta_mismatch = diff
+            logger.warning(
+                "真实感基线元信息不一致（%s）：%s —— 本次结果与基线不可直接比较",
+                role_id, diff)
+
     logger.info("真实感指标已记录: %s（label=%s, n=%d）", role_id, run["label"], len(computed))
     return OperationResult.succeed({
         "role_id": role_id,
@@ -216,6 +234,7 @@ def metrics_record(
         "at": at,
         **agg,
         "baseline_set": "baseline" in new_box,
+        "baseline_meta_mismatch": baseline_meta_mismatch,
         "runs_total": len(runs),
     })
 
