@@ -886,7 +886,9 @@ def _(self):
     # 已落地 = 四指标 + 基线脚本；未落地 = 四卡快照与阈值拍板（§八第 21 条 ⬜）
     return [
         ("四项指标实现", *has("role_metrics", "AI_TASTE_PATTERNS")),
-        ("指标落卡", *has("role_metrics", "sgme_metrics")),
+        ("指标落 data/role_metrics（T-494：不再写进入库的角色卡）",
+         *has("role_metrics", "_metrics_dir")),
+        ("测量快照目录常量", *has("config", "ROLE_METRICS_DIR")),
         ("测量脚本", (ROOT / "scripts" / "measure_role_realism.py").exists(),
          "scripts/measure_role_realism.py"),
     ]

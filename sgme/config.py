@@ -542,6 +542,11 @@ def _merge_memory_config(user_cfg: dict | None) -> dict:
 
 # 数据目录（T-23：未设 SGME_HOME = 项目根，零回归；设置后跟随 $SGME_HOME）
 DATA_DIR = _USER_ROOT / "data"
+# D-74 测量快照（T-494）：运行时数据，落 data/ 下——`/data/` 已整体 gitignore，不入库。
+# 2026-12-07 前它写在 roles/<id>.json 的 extensions.sgme_metrics 里，导致每跑一次基线
+# 就产生一次 git 改动、并把 provider/模型名带进公开仓。
+ROLE_METRICS_DIR = DATA_DIR / "role_metrics"
+
 RAW_DIR = _USER_ROOT / "raw"
 # 日志目录（T-23：跟随 SGME_HOME，程序与运行数据分离）
 LOG_DIR = _USER_ROOT / "logs"

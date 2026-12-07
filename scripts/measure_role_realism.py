@@ -33,7 +33,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -131,8 +133,32 @@ def _sha8(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
+def _reset_baseline(role_id: str) -> str | None:
+    """T-494：清掉旧 baseline 前先备份整个盒子，返回备份路径（无则 None）。
+
+    调用时机在**采样成功之后**——采样失败时磁盘未动，旧基线仍然可用。
+    """
+    from sgme import config as _cfg
+    from sgme.care import roles as _roles
+
+    md = Path(_cfg.ROLE_METRICS_DIR)
+    box = _roles.load_metrics(md, role_id)
+    if not box:
+        return None
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    bak = md / f"{role_id}.json.bak-{ts}"
+    try:
+        shutil.copy2(md / f"{role_id}.json", bak)
+        box.pop("baseline", None)
+        _roles.save_metrics(md, role_id, box)
+    except OSError as exc:
+        raise RuntimeError(f"重置基线失败（{role_id}）：{exc}") from exc
+    print(f"  已备份旧盒子 → {bak.name}，并清掉 baseline 键")
+    return str(bak)
+
+
 def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
-              set_baseline: bool) -> dict:
+              set_baseline: bool, reset_baseline: bool = False) -> dict:
     system_prompt = _system_prompt(role_id, cfg)          # 零 LLM，每卡一次
     sp_sha = _sha8(system_prompt)
     p2m = _provider_model_map(cfg)
@@ -149,6 +175,10 @@ def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
                 key = f"{provider}/{p2m.get(provider) or '?'}"
                 pm_counts[key] = pm_counts.get(key, 0) + 1
         items.append({"question": q, "reply": reply})
+
+    # 采样已完成（上面的循环），此刻才允许动盘——失败点在采样时就退出，磁盘未动
+    if reset_baseline and set_baseline:
+        _reset_baseline(role_id)
 
     meta = {
         "system_prompt_sha": sp_sha,
@@ -168,6 +198,9 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不调 LLM 不写卡")
     ap.add_argument("--set-baseline", action="store_true",
                     help="首次运行写 baseline 快照（已存在则只更新 latest/runs）")
+    ap.add_argument("--reset-baseline", action="store_true",
+                    help="T-494：重采基线。先备份旧盒子、清掉 baseline 再写新基线；"
+                         "必须与 --set-baseline 同用（采样成功后才动盘）")
     ap.add_argument("--replies", help="用已有回复 JSON 代替实时生成（省 token）")
     args = ap.parse_args()
 
@@ -175,6 +208,11 @@ def main() -> int:
     if not role_ids:
         print("没有找到角色卡", file=sys.stderr)
         return 1
+
+    if args.reset_baseline and not args.set_baseline:
+        print("--reset-baseline 必须与 --set-baseline 同用（否则基线会被删空）",
+              file=sys.stderr)
+        return 2
 
     cfg = sgme_config.load_config()
     print(f"角色：{', '.join(role_ids)}")
@@ -213,7 +251,7 @@ def main() -> int:
     for rid in role_ids:
         print(f"\n=== {rid} ===")
         try:
-            out = _run_role(rid, cfg, replies, args.set_baseline)
+            out = _run_role(rid, cfg, replies, args.set_baseline, args.reset_baseline)
         except Exception as exc:  # noqa: BLE001
             print(f"  失败：{exc}", file=sys.stderr)
             failed += 1

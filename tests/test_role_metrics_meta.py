@@ -30,6 +30,7 @@ def roles_dir(tmp_path, monkeypatch):
     rd = tmp_path / "roles"
     rd.mkdir(exist_ok=True)
     monkeypatch.setattr(sgme_config, "ROLES_DIR", rd)
+    monkeypatch.setattr(sgme_config, "ROLE_METRICS_DIR", tmp_path / "data" / "role_metrics")
     return rd
 
 
@@ -52,10 +53,10 @@ def _items() -> list[dict]:
 
 
 def _box(roles_dir, role_id):
-    """读回角色卡的 sgme_metrics 盒子。"""
+    """读回测量快照（T-494：落 data/role_metrics，不再在角色卡里）。"""
     c = roles_mod.get_role(roles_dir, role_id)
     assert c is not None
-    return roles_mod.load_metrics(c)
+    return roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, role_id)
 
 
 # ---------- ① meta 透传到 run ----------

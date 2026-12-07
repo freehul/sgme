@@ -53,6 +53,11 @@ def _roles_dir() -> Path:
     return Path(sgme_config.ROLES_DIR)
 
 
+def _metrics_dir() -> Path:
+    """D-74 测量快照落点（T-494）：``data/role_metrics/``，不入库。"""
+    return Path(sgme_config.ROLE_METRICS_DIR)
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -191,7 +196,7 @@ def metrics_record(
     if meta:
         run["meta"] = dict(meta)
 
-    box = roles_mod.load_metrics(card)
+    box = roles_mod.load_metrics(_metrics_dir(), role_id)
     runs = [r for r in (box.get("runs") or []) if isinstance(r, dict)]
     runs.append(dict(run))
     if len(runs) > roles_mod.METRICS_RUNS_KEEP:
@@ -207,7 +212,7 @@ def metrics_record(
     elif set_as_baseline:
         new_box["baseline"] = dict(run)
 
-    if not roles_mod.save_metrics(_roles_dir(), role_id, new_box):
+    if not roles_mod.save_metrics(_metrics_dir(), role_id, new_box):
         return OperationResult.fail(ERR_NOT_FOUND, f"角色不存在: {role_id}")
 
     # T-492 可比性指纹比对：只标记、不阻断、**不改 baseline**
@@ -248,7 +253,7 @@ def metrics_get(role_id: str, now: str | None = None) -> OperationResult:
     card = roles_mod.get_role(_roles_dir(), role_id)
     if card is None:
         return OperationResult.fail(ERR_NOT_FOUND, f"角色不存在: {role_id}")
-    box = roles_mod.load_metrics(card)
+    box = roles_mod.load_metrics(_metrics_dir(), role_id)
 
     violations = roles_mod.load_violations(card)
     today = (now or _now_iso())[:10]

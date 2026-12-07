@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -583,36 +584,45 @@ METRICS_REPLY_MAX = 300
 METRICS_RUNS_KEEP = 20
 
 
-def load_metrics(card: dict[str, Any]) -> dict[str, Any]:
-    """读角色卡 extensions.sgme_metrics（无则空对象）。
+def load_metrics(metrics_dir: Path, role_id: str) -> dict[str, Any]:
+    """读 ``<metrics_dir>/<role_id>.json``（无则空对象）。
 
-    结构：``{baseline, latest, runs, updated_at}``，全部可选；解析权在 operations 层。
+    T-494：测量快照改落 ``data/role_metrics/``（``/data/`` 已整体 gitignore），
+    不再写进入库的角色卡。结构：``{baseline, latest, runs, updated_at}``，全部可选。
+    文件损坏只告警并返回空对象——只读路径不能因一个坏文件炸掉装配。
     """
-    ext = (card.get("data") or {}).get("extensions") or {}
-    if not isinstance(ext, dict):
+    fp = Path(metrics_dir) / f"{role_id}.json"
+    if not fp.exists():
         return {}
-    box = ext.get(METRICS_EXT_KEY)
+    try:
+        box = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("真实感指标读取失败（%s）：%s", role_id, exc)
+        return {}
     return box if isinstance(box, dict) else {}
 
 
-def save_metrics(roles_dir: Path, role_id: str, metrics: dict[str, Any]) -> bool:
-    """写回 extensions.sgme_metrics（读-改-写角色卡）。角色不存在返回 False。
+def save_metrics(metrics_dir: Path, role_id: str, metrics: dict[str, Any]) -> bool:
+    """写 ``<metrics_dir>/<role_id>.json``（原子写；目录不存在则创建）。
 
-    只写角色卡文件，**绝不写 memory.db**——测量快照是角色档案，不是用户事实。
+    T-494：**不再改角色卡**——因此也不会顺带刷新 ``data.updated_at``。
+    绝不写 memory.db：测量快照是运行时观测，不是用户事实。
     """
-    card = get_role(roles_dir, role_id)
-    if card is None:
+    d = Path(metrics_dir)
+    fp = d / f"{role_id}.json"
+    tmp = d / f"{role_id}.json.tmp"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, fp)          # 原子替换：不留半文件
+    except OSError as exc:
+        logger.error("真实感指标写入失败（%s）：%s", role_id, exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
-    data = dict(card.get("data") or {})
-    ext = dict(data.get("extensions") or {})
-    ext[METRICS_EXT_KEY] = metrics
-    data["extensions"] = ext
-    save_role(roles_dir, role_id, {
-        "spec": card.get("spec", CC_SPEC),
-        "spec_version": card.get("spec_version", CC_SPEC_VERSION),
-        "data": data,
-    })
-    logger.info("真实感指标已写回: %s", role_id)
+    logger.info("真实感指标已写回: %s（%s）", role_id, fp)
     return True
 
 

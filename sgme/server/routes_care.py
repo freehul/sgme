@@ -236,7 +236,8 @@ def get_metrics(
     """真实感指标快照读取（D-74）：baseline / latest（含逐题 items）/ runs 历史
     + 越界只读聚合（total / 今日 / by_kind，与 D-77 同表看）。
 
-    快照落角色卡 extensions.sgme_metrics（不新增表）；角色不存在 → ERR_NOT_FOUND。
+    快照落 `data/role_metrics/<role>.json`（T-494；`/data/` 已 gitignore，不入库）；
+    角色不存在 → ERR_NOT_FOUND。
     """
     return run_operation(role_metrics_operation.metrics_get, role_id)
 

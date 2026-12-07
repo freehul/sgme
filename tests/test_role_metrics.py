@@ -33,6 +33,8 @@ def roles_dir(tmp_path, monkeypatch):
     rd = tmp_path / "roles"
     rd.mkdir(exist_ok=True)
     monkeypatch.setattr(sgme_config, "ROLES_DIR", rd)
+    # T-494：指标改落 data/role_metrics（不入库），测试同样隔离到 tmp
+    monkeypatch.setattr(sgme_config, "ROLE_METRICS_DIR", tmp_path / "data" / "role_metrics")
     return rd
 
 
@@ -116,7 +118,7 @@ def test_record_aggregates(roles_dir, card):
     assert d["like_human_avg"] == 60.0          # (80+40)/2，None 不计
     assert d["baseline_set"] is True
 
-    box = roles_mod.load_metrics(roles_mod.get_role(roles_dir, "butler"))
+    box = roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler")
     assert box["baseline"]["label"] == "t1"
     assert box["baseline"]["n"] == 3
     assert "items" not in box["baseline"]       # 基线/历史只存聚合
@@ -135,7 +137,7 @@ def test_baseline_set_once(roles_dir, card):
         set_as_baseline=True, now="2026-10-30T03:00:00Z")
 
     assert res.ok is True
-    box = roles_mod.load_metrics(roles_mod.get_role(roles_dir, "butler"))
+    box = roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler")
     assert box["baseline"]["label"] == "first"      # 不覆盖
     assert box["latest"]["label"] == "second"       # latest 覆盖
     assert box["baseline"]["n"] == 3
@@ -146,7 +148,7 @@ def test_no_baseline_without_flag(roles_dir, card):
     res = metrics_op.metrics_record("butler", _items(), label="plain", now=NOW)
     assert res.ok is True
     assert res.data["baseline_set"] is False
-    box = roles_mod.load_metrics(roles_mod.get_role(roles_dir, "butler"))
+    box = roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler")
     assert "baseline" not in box
 
 
@@ -157,7 +159,7 @@ def test_reply_truncated_300(roles_dir, card):
     res = metrics_op.metrics_record(
         "butler", [{"q": "q", "reply": long_reply}], now=NOW)
     assert res.ok is True
-    item = roles_mod.load_metrics(roles_mod.get_role(roles_dir, "butler"))["latest"]["items"][0]
+    item = roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler")["latest"]["items"][0]
     assert len(item["reply"]) == 300              # 原文截断
     assert item["chars"] == 400                   # 长度按原文计
     assert item["first_sentence_len"] == 400
@@ -169,7 +171,7 @@ def test_runs_cap_20(roles_dir, card):
             "butler", [{"q": "q", "reply": f"第{i}轮。"}],
             label=f"r{i}", now=f"2026-10-30T02:{i:02d}:00Z")
         assert res.ok is True
-    box = roles_mod.load_metrics(roles_mod.get_role(roles_dir, "butler"))
+    box = roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler")
     assert len(box["runs"]) == 20
     assert box["runs"][0]["label"] == "r1"        # 最旧的 r0 被挤掉
     assert all("items" not in r for r in box["runs"])
@@ -178,6 +180,7 @@ def test_runs_cap_20(roles_dir, card):
 # ---------- ⑤ 命名空间共存不丢 ----------
 
 def test_namespaces_coexist(roles_dir, card):
+    """命名空间共存：角色卡内 sgme_care / sgme_violations 不丢；**sgme_metrics 已迁出**（T-494）。"""
     roles_mod.append_violation(roles_dir, "butler", "service_tone", "很高兴为您服务。", now=NOW)
     metrics_op.metrics_record("butler", _items(), label="t1", now=NOW)
 
@@ -185,7 +188,10 @@ def test_namespaces_coexist(roles_dir, card):
     ext = data["extensions"]
     assert ext["sgme_care"]["greeting_templates"] == ["早。"]
     assert len(ext["sgme_violations"]["entries"]) == 1
-    assert ext["sgme_metrics"]["latest"]["label"] == "t1"
+    # T-494：测量快照改落 data/role_metrics，不再污染角色卡
+    assert "sgme_metrics" not in ext
+    box = roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler")
+    assert box["latest"]["label"] == "t1"
 
 
 # ---------- ⑥ memory.db 零写入（隔离铁律） ----------
@@ -228,7 +234,7 @@ def test_invalid_args(roles_dir, card):
     assert metrics_op.metrics_record(
         "butler", ["不是对象"]).error_code == ERR_INVALID_ARGS
     # 失败不落盘
-    assert roles_mod.load_metrics(roles_mod.get_role(roles_dir, "butler")) == {}
+    assert roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler") == {}
 
 
 # ---------- ⑧ 越界只读聚合 ----------
@@ -246,7 +252,7 @@ def test_violations_readonly_aggregation(roles_dir, card):
     assert v["today"] == 2                        # 以 now 的 UTC 日期为准
     assert v["by_kind"] == {"service_tone": 2, "identity_self_exposure": 1}
     # 只读聚合不落盘
-    assert roles_mod.load_metrics(roles_mod.get_role(roles_dir, "butler")) == {}
+    assert roles_mod.load_metrics(sgme_config.ROLE_METRICS_DIR, "butler") == {}
 
 
 # ---------- ⑨ HTTP 端点接线 ----------
@@ -257,6 +263,8 @@ def app(conns, tmp_path, monkeypatch):
     rd = tmp_path / "roles"
     rd.mkdir(exist_ok=True)
     monkeypatch.setattr(sgme_config, "ROLES_DIR", rd)
+    # T-494：指标改落 data/role_metrics（不入库），测试同样隔离到 tmp
+    monkeypatch.setattr(sgme_config, "ROLE_METRICS_DIR", tmp_path / "data" / "role_metrics")
     cfg = sgme_config.load_config()
     mem_conn, session_conn, wiki_conn = conns
     return create_app(
