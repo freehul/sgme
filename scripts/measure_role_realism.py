@@ -102,7 +102,7 @@ def _generate(system_prompt: str, cfg: dict, question: str) -> tuple[str, str]:
 
     prompt = f"{system_prompt}\n\n用户：{question}\n你的回复："
     out, provider, _usage = llm_chain.call_with_fallback(
-        cfg["llm"], prompt, chain_name="refinement", client=None,
+        cfg["_measure_llm"], prompt, chain_name="refinement", client=None,
     )
     return (out or "").strip(), str(provider or "")
 
@@ -112,6 +112,39 @@ def _chain_nodes(cfg: dict, chain_name: str = "refinement") -> list[dict]:
     chains = (cfg.get("llm") or {}).get("chains") or {}
     nodes = chains.get(chain_name) or []
     return [n for n in nodes if isinstance(n, dict)]
+
+
+def _measure_llm_cfg(cfg: dict) -> tuple[dict, str]:
+    """T-495：返回 (llm 配置, 实际使用的 provider/model 标签)。
+
+    优先级 ``role_metrics.measure_model``（专用参照模型，单节点、**无降级**：
+    连不上就失败，这是刻意的——混用不同模型采出来的基线没有可比性）；
+    配置为空则回退旧行为（``refinement`` 链，会有降级）。
+
+    为什么不再固定借 refinement：生产提炼已切本地档（local-extract/sgme-card-q8b），
+    而 refinement 云端链仍是 agnes→zhipu→siliconflow——借用它测出来的基线
+    代表的是云端模型，与生产不是一套（2026-12-07 实测）。
+    """
+    import copy as _copy
+
+    llm = _copy.deepcopy(cfg.get("llm") or {})
+    mm = ((cfg.get("role_metrics") or {}).get("measure_model") or {})
+    prov = str(mm.get("provider") or "").strip()
+    model = str(mm.get("model") or "").strip()
+    if not (prov and model):
+        return llm, "refinement(链)"
+    # 自定义 provider（如 local-extract）不在内置注册表里，必须把连接字段内联到节点
+    # ——否则 call_with_fallback → get_provider(name, provider_type=None) 会报「未知 provider」。
+    pc = ((llm.get("providers") or {}).get(prov) or {})
+    node: dict = {"provider": prov, "model": model}
+    for k in ("provider_type", "base_url", "api_key_env", "context_window", "timeout_s"):
+        if pc.get(k):
+            node[k] = pc[k]
+    mt = mm.get("max_tokens")
+    if isinstance(mt, int) and mt > 0:
+        node["max_tokens"] = mt
+    llm.setdefault("chains", {})["refinement"] = [node]   # 单节点 = 无降级
+    return llm, f"{prov}/{model}"
 
 
 def _provider_model_map(cfg: dict, chain_name: str = "refinement") -> dict[str, str]:
@@ -161,7 +194,11 @@ def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
               set_baseline: bool, reset_baseline: bool = False) -> dict:
     system_prompt = _system_prompt(role_id, cfg)          # 零 LLM，每卡一次
     sp_sha = _sha8(system_prompt)
-    p2m = _provider_model_map(cfg)
+    # T-495：测量专用模型（单节点无降级）；把实际用配置注入 cfg 供 _generate 使用
+    measure_llm, measure_label = _measure_llm_cfg(cfg)
+    cfg = dict(cfg)
+    cfg["_measure_llm"] = measure_llm
+    p2m = _provider_model_map({"llm": measure_llm})   # 按测量专用链反查 model
 
     items: list[dict] = []
     pm_counts: dict[str, int] = {}
@@ -232,9 +269,12 @@ def main() -> int:
                 print(f"  {rid:<10} system_prompt_sha={_sha8(sp)}（{len(sp)} 字）")
             except Exception as exc:  # noqa: BLE001
                 print(f"  {rid:<10} 装配失败：{exc}", file=sys.stderr)
-        print("\n候选降级链（顺序即尝试顺序，非实际使用）：")
-        for node in _chain_nodes(cfg):
-            pm = _provider_model_map(cfg)
+        # T-495：打印真正的测量模型（role_metrics.measure_model；单节点无降级）
+        _mllm, _mlabel = _measure_llm_cfg(cfg)
+        print(f"\n测量模型：{_mlabel}"
+              f"{'（单节点、无降级：连不上即失败）' if 'refinement(链)' not in _mlabel else '（回退 refinement 链，有降级）'}")
+        for node in _chain_nodes({"llm": _mllm}):
+            pm = _provider_model_map({"llm": _mllm})
             p = node.get("provider")
             print(f"  - {p} / {pm.get(str(p), node.get('rule') or '?')}")
         print("\n问题集：")

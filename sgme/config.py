@@ -615,6 +615,21 @@ _INVALID = object()
 # 角色「自己过日子」的产物注入多少：每天最多 daily_max 条、每次装配最多 1 条（硬编码）、
 # 只给 lookback_days 内的新鲜事。秘密（is_secret）**永远不进注入**，不给配置开关——
 # 那是硬边界，不是可调参数。
+# ---------- D-74 真实感测量（T-495）：测量用的参照模型 ----------
+# 为什么单独配置而不复用提炼链：基线测的是**角色卡**的稳定性，参照模型必须固定；
+# 借用 ``chain_name="refinement"`` 会随提炼链漂移（2026-12-07 实测：生产提炼已切本地
+# local-extract/sgme-card-q8b，而 refinement 云端链仍是 agnes→zhipu→siliconflow，
+# 结果测出来的基线代表的是云端模型，与生产不是一套）。
+# 默认指向本地档：零成本、无限流、与生产同源。设为空串则回退旧行为（refinement 链）。
+DEFAULT_ROLE_METRICS_CONFIG = {
+    "measure_model": {
+        "provider": "local-extract",
+        "model": "sgme-card-q8b",
+        "max_tokens": 512,
+    },
+}
+
+
 DEFAULT_INJECT_CONFIG = {
     # D-70 记忆回指：画像块末尾带 1-2 条「上次提到的事」。
     # **默认 off**——用户 2026-10-30 拍板「首月关闭」，先观察画像块长度与注入预算，
@@ -1833,6 +1848,7 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
             "server": dict(DEFAULT_SERVER_CONFIG),
             "dream": _merge_dream_config(None),
             "care": _merge_care_config(None),
+            "role_metrics": _merge_role_metrics_config(None),
             "role_life": _merge_role_life_config(None),
             "update_check": dict(DEFAULT_UPDATE_CHECK_CONFIG),
             "scene_gc": _merge_scene_gc_config(None),
@@ -1873,6 +1889,7 @@ def load_sgme_config(path: Path | str | None = None) -> dict:
     raw["dream"] = _merge_dream_config(raw.get("dream"))
     # care 段合并默认值（ST-25 角色层）
     raw["care"] = _merge_care_config(raw.get("care"))
+    raw["role_metrics"] = _merge_role_metrics_config(raw.get("role_metrics"))
     # role_life 段合并默认值（2026-11-02 任务 B 角色离线生活）
     raw["role_life"] = _merge_role_life_config(raw.get("role_life"))
     # update_check 段合并默认值（ST-34 自动更新检测）
@@ -1953,6 +1970,26 @@ def _care_subvalue(subkey: str, value, default):
         logger.error("care.%s 配置非法（%r）：该开关将不生效", subkey, value)
         return _INVALID
     return value
+
+
+def _merge_role_metrics_config(user_cfg: dict | None) -> dict:
+    """合并 role_metrics 段（T-495）。只认 measure_model 子段，未知键不落运行期。"""
+    base = {k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in DEFAULT_ROLE_METRICS_CONFIG.items()}
+    if not isinstance(user_cfg, dict):
+        return base
+    mm = user_cfg.get("measure_model")
+    if isinstance(mm, dict):
+        cur = dict(base.get("measure_model") or {})
+        for k in ("provider", "model"):
+            v = mm.get(k)
+            if isinstance(v, str):
+                cur[k] = v.strip()
+        v = mm.get("max_tokens")
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            cur["max_tokens"] = v
+        base["measure_model"] = cur
+    return base
 
 
 def _merge_care_config(user_cfg: dict | None) -> dict:
@@ -2756,6 +2793,7 @@ def load_config(
         # **漏掉整段**——care.schedule / scan_stale_hours / profile_inject 等配置
         # 全部到不了运行时（各调用点靠 .get 默认值兜底）。补齐后配置项才真正生效。
         "care": _merge_care_config(sgme_cfg.get("care")),
+        "role_metrics": _merge_role_metrics_config(sgme_cfg.get("role_metrics")),
         # D-52/D-50（2026-11-04）：TTL 五档与意义锚参数（梦境与注入两侧读）
         "ttl": _merge_ttl_config(sgme_cfg.get("ttl")),
         # T-491（2026-12-03）：D-31 手动档案对账开关与批量上限（默认关）
