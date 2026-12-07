@@ -573,16 +573,19 @@ DEFAULT_CARE_CONFIG = {
     # 开关语义（四处统一）：`enabled` 是总闸；`dry_run` 仅在 enabled=true 时有效
     # （只把观测值放进装配返回体，不拼 system_prompt）。首版**出厂全关**——
     # 任何卡不得把 enabled 默认改成 true，否则等于替用户打开未验收的行为。
+    # `roles`（T-493）：角色白名单，空列表 = 全部角色（向后兼容）；
+    # 指定后只对名单内角色生效。**配置写错时 fail-closed**（该开关不生效），
+    # 绝不能退化成「全部角色」——空列表本身语义就是「不限制」。
     #
     # D-81 关系位置注入：角色级「关系积累量」→ 四档 → 一段第三人称背景。
     # 只用 role_life_events / 角色流水 / 演化层；无 session↔role 绑定（结构事实）。
-    "relation_state": {"enabled": False, "dry_run": True, "max_chars": 200},
+    "relation_state": {"enabled": False, "dry_run": True, "max_chars": 200, "roles": []},
     # D-82 生成前规则块：既有 4 条禁令前移，紧跟主文、六槽位之前（≤600 字）。
-    "reply_contract": {"enabled": False, "max_chars": 600},
+    "reply_contract": {"enabled": False, "max_chars": 600, "roles": []},
     # D-84 补充规则 3 条：独立开关，位置紧随【回复规则】（≤300 字）。
-    "reply_rules_extra": {"enabled": False, "max_chars": 300},
+    "reply_rules_extra": {"enabled": False, "max_chars": 300, "roles": []},
     # D-83 用户反应分类：只分类不接闸、不产注入（首版范围，条件 C）。
-    "reaction_classify": {"enabled": False},
+    "reaction_classify": {"enabled": False, "roles": []},
 }
 
 # care 段的子字典键：深合并 + 类型兜底（T-374）。
@@ -598,6 +601,10 @@ _CARE_SUBDICT_KEYS = frozenset({
 })
 _CARE_BOOL_SUBKEYS = frozenset({"enabled", "dry_run"})
 _CARE_INT_SUBKEYS = frozenset({"max_chars", "items"})
+_CARE_LIST_SUBKEYS = frozenset({"roles"})
+
+# 非法配置哨兵：与任何合法值（含空列表）都可区分，深合并后据此置 roles_invalid
+_INVALID = object()
 
 # ---------- 2026-11-02 任务 B：角色离线生活（注入侧频率闸） ----------
 # 角色「自己过日子」的产物注入多少：每天最多 daily_max 条、每次装配最多 1 条（硬编码）、
@@ -1921,6 +1928,25 @@ def _care_subvalue(subkey: str, value, default):
         except (TypeError, ValueError):
             return default
         return iv if iv >= 0 else default
+    if subkey in _CARE_LIST_SUBKEYS:
+        # fail-closed（T-493）：类型/元素非法时返回哨兵，由 _merge_care_config
+        # 统一置 roles_invalid + enabled=False，绝不回退成「空列表=全部角色」。
+        if isinstance(value, (list, tuple)):
+            cleaned: list[str] = []
+            bad = False
+            for x in value:
+                if not isinstance(x, str):
+                    bad = True
+                    break
+                t = x.strip().lower()
+                if not t:
+                    bad = True
+                    break
+                cleaned.append(t)
+            if not bad:
+                return cleaned
+        logger.error("care.%s 配置非法（%r）：该开关将不生效", subkey, value)
+        return _INVALID
     return value
 
 
@@ -1943,6 +1969,10 @@ def _merge_care_config(user_cfg: dict | None) -> dict:
                 if sv is None:
                     continue
                 cur[sk] = _care_subvalue(sk, sv, cur.get(sk))
+            if cur.get("roles") is _INVALID:
+                cur["roles"] = []          # 哨兵不外泄到运行期
+                cur["roles_invalid"] = True
+                cur["enabled"] = False     # fail-closed：该开关不生效
             base[k] = cur
         else:
             base[k] = v

@@ -1098,6 +1098,22 @@ def _relation_inputs(
     return a, b, c
 
 
+def _care_enabled_for(rcfg: dict[str, Any], role_id: str) -> bool:
+    """D-81~D-84 开关的角色门控（T-493）：enabled 且（roles 为空=全部 或 命中名单）。
+
+    fail-closed：配置非法（``roles_invalid``）时一律不生效——空列表在业务语义里
+    等于「不限制」，若把非法值当空列表用，会把「只对伴侣开」放大成「全部角色开」。
+    """
+    if not rcfg.get("enabled", False):
+        return False
+    if rcfg.get("roles_invalid"):
+        return False
+    roles = rcfg.get("roles") or []
+    if not roles:
+        return True
+    return str(role_id or "").strip().lower() in roles
+
+
 def _relation_block(
     cfg: dict[str, Any], role_id: str, mem_conn: sqlite3.Connection | None
 ) -> tuple[str | None, dict[str, Any] | None]:
@@ -1107,7 +1123,7 @@ def _relation_block(
     空数据（a==0 且 b==0）→ 不注入（block_text 返回 None）。
     """
     rcfg = ((cfg.get("care") or {}).get("relation_state") or {})
-    if not rcfg.get("enabled", False):
+    if not _care_enabled_for(rcfg, role_id):
         return None, None
     a, b, c = _relation_inputs(role_id, mem_conn)
     score = relation_state_mod.accumulation(a, b, c)
@@ -1130,10 +1146,10 @@ def _relation_block(
     return None, info
 
 
-def _reply_block(cfg: dict[str, Any]) -> str | None:
-    """D-82 生成前规则块（4 条）；开关关 → None。"""
+def _reply_block(cfg: dict[str, Any], role_id: str) -> str | None:
+    """D-82 生成前规则块（4 条）；开关关或该角色不在白名单 → None。"""
     rcfg = ((cfg.get("care") or {}).get("reply_contract") or {})
-    if not rcfg.get("enabled", False):
+    if not _care_enabled_for(rcfg, role_id):
         return None
     return reply_rules_mod.render_block(
         reply_rules_mod.REPLY_RULES,
@@ -1142,10 +1158,10 @@ def _reply_block(cfg: dict[str, Any]) -> str | None:
     )
 
 
-def _reply_extra_block(cfg: dict[str, Any]) -> str | None:
-    """D-84 补充规则块（3 条，独立开关）；开关关 → None。"""
+def _reply_extra_block(cfg: dict[str, Any], role_id: str) -> str | None:
+    """D-84 补充规则块（3 条，独立开关）；开关关或该角色不在白名单 → None。"""
     rcfg = ((cfg.get("care") or {}).get("reply_rules_extra") or {})
-    if not rcfg.get("enabled", False):
+    if not _care_enabled_for(rcfg, role_id):
         return None
     return reply_rules_mod.render_block(
         reply_rules_mod.REPLY_RULES_EXTRA,
@@ -1154,10 +1170,11 @@ def _reply_extra_block(cfg: dict[str, Any]) -> str | None:
     )
 
 
-def _reaction_of(cfg: dict[str, Any], user_message: str | None) -> dict[str, Any] | None:
-    """D-83 分类结果；开关关或无用户消息 → None（首版不产注入）。"""
+def _reaction_of(cfg: dict[str, Any], role_id: str,
+                 user_message: str | None) -> dict[str, Any] | None:
+    """D-83 分类结果；开关关、该角色不在白名单或无用户消息 → None（首版不产注入）。"""
     rcfg = ((cfg.get("care") or {}).get("reaction_classify") or {})
-    if not rcfg.get("enabled", False):
+    if not _care_enabled_for(rcfg, role_id):
         return None
     text = (user_message or "").strip()
     if not text:
@@ -1232,10 +1249,10 @@ def assemble(
             )
         # D-82 / D-84（2026-12-02）：生成前规则块——紧跟主文，六槽位之前。
         # 两条独立开关：D-82 关、D-84 开时也能单独工作（可分别回滚）。
-        reply_block = _reply_block(cfg)
+        reply_block = _reply_block(cfg, role_id)
         if reply_block:
             sys_prompt = f"{sys_prompt.rstrip()}\n\n{reply_block}"
-        reply_extra_block = _reply_extra_block(cfg)
+        reply_extra_block = _reply_extra_block(cfg, role_id)
         if reply_extra_block:
             sys_prompt = f"{sys_prompt.rstrip()}\n\n{reply_extra_block}"
         persona = roles_mod.load_persona(role_id, _persona_dir())
@@ -1278,7 +1295,7 @@ def assemble(
         if relation_block:
             sys_prompt = f"{sys_prompt.rstrip()}\n\n{relation_block}"
         # D-83（2026-12-02）：用户反应分类只作为返回体观测，**不进 prompt**。
-        reaction = _reaction_of(cfg, user_message)
+        reaction = _reaction_of(cfg, role_id, user_message)
         # 2026-11-02 任务 B：角色离线生活（可选块）。
         # 拼在 system_prompt **末尾**——位置即权重，且这样八个适配器零改动就能拿到
         # （写进独立字段的话，没人消费等于没做）。失败静默降级，绝不阻塞装配。
