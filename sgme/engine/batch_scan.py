@@ -338,6 +338,14 @@ def _scheduler_loop(
                     return
             else:
                 time.sleep(wait)
+            # 2026-12-08 事故复盘：零产出告警。刻意放在 batch_scan.enabled 判断**之前**
+            # ——兜底扫描可以被关掉，但「产出归零」必须始终可见（那次 384 次零产出、
+            # 状态全 ok、health 全绿，靠人翻库才发现）。
+            try:
+                from sgme.engine import refine_zero_alert
+                refine_zero_alert.check_once(mem_conn)
+            except Exception as e:  # noqa: BLE001  告警检查不得影响定时器
+                logger.warning("零产出检查异常（不阻塞）：%s", e)
             if not bs.get("enabled", True):
                 continue
             try:
