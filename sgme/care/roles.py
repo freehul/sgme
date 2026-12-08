@@ -626,6 +626,46 @@ def save_metrics(metrics_dir: Path, role_id: str, metrics: dict[str, Any]) -> bo
     return True
 
 
+def archive_baseline(box: dict[str, Any], ts: str) -> dict[str, Any]:
+    """T-496：把当前 baseline 归档进 ``runs``，返回新盒子（纯函数，便于单测）。
+
+    为什么要这一步：``--reset-baseline`` 原先只把整盒复制成 ``.bak-<ts>`` 旁路文件，
+    盒子内读不到旧基线——D-74「旧快照可追溯」在代码可读路径上其实没落实。归档条目
+    统一打 ``archived-baseline-<ts>`` 标签，追加在 ``runs`` 末尾（截尾保留最新），
+    因此归档条目永远活过 ``METRICS_RUNS_KEEP`` 的滚动。
+
+    注意：``runs`` 仍有上限，所以「永不丢」由 :func:`append_baseline_history` 的
+    jsonl 追加承担；两者互补，不要只留一个。
+    """
+    out = dict(box or {})
+    old = out.get("baseline")
+    runs = [r for r in (out.get("runs") or []) if isinstance(r, dict)]
+    if isinstance(old, dict) and old:
+        archived = dict(old)
+        archived["label"] = f"archived-baseline-{ts}"
+        archived["archived_reason"] = "被新测量口径取代（T-496）"
+        runs.append(archived)
+    out["runs"] = runs[-METRICS_RUNS_KEEP:]
+    out.pop("baseline", None)
+    return out
+
+
+def append_baseline_history(metrics_dir: Path, role_id: str,
+                            baseline: dict[str, Any]) -> int:
+    """T-496：追加一行到 ``<role_id>.baselines.jsonl``，返回累计行数。
+
+    append-only：永不截断、永不删行——这是「旧基线可追溯」的硬保证（``runs`` 会滚动）。
+    写入失败直接抛 ``OSError``，由调用方中止（旧 baseline 键此时还没动）。
+    """
+    d = Path(metrics_dir)
+    fp = d / f"{role_id}.baselines.jsonl"
+    d.mkdir(parents=True, exist_ok=True)
+    with fp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(baseline, ensure_ascii=False) + "\n")
+    with fp.open("r", encoding="utf-8") as fh:
+        return sum(1 for _ in fh)
+
+
 # ---------- 演化层（设计 4.2：共同经历/心情/性格演化/三观演化，运行时数据） ----------
 
 # 单卡演化层条目保留上限：与越界记录同一防膨胀思路，超出只留最近 N 条

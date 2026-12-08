@@ -167,7 +167,14 @@ def _sha8(text: str) -> str:
 
 
 def _reset_baseline(role_id: str) -> str | None:
-    """T-494：清掉旧 baseline 前先备份整个盒子，返回备份路径（无则 None）。
+    """T-494/T-496：重采前归档旧基线（三重留痕），失败即中止且不动 baseline。
+
+    执行顺序（防「清键后归档失败」丢数据）：
+      ① 追加写 ``<id>.baselines.jsonl``（append-only，永不截断）并确认行数；
+      ② 复制整盒 ``.bak-<ts>``；
+      ③ 归档旧 baseline 进 ``runs``（label=archived-baseline-<ts>，D-74 可追溯）；
+      ④ **最后**才清 ``baseline`` 键并保存。
+    任一步抛错 → 抛 RuntimeError，磁盘上的 baseline 保持原样（旧基线仍可用）。
 
     调用时机在**采样成功之后**——采样失败时磁盘未动，旧基线仍然可用。
     """
@@ -180,18 +187,23 @@ def _reset_baseline(role_id: str) -> str | None:
         return None
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     bak = md / f"{role_id}.json.bak-{ts}"
+    old = box.get("baseline")
     try:
+        if isinstance(old, dict) and old:
+            n = _roles.append_baseline_history(md, role_id, old)
+            print(f"  已归档旧基线 → {role_id}.baselines.jsonl 第 {n} 行")
         shutil.copy2(md / f"{role_id}.json", bak)
-        box.pop("baseline", None)
-        _roles.save_metrics(md, role_id, box)
-    except OSError as exc:
-        raise RuntimeError(f"重置基线失败（{role_id}）：{exc}") from exc
-    print(f"  已备份旧盒子 → {bak.name}，并清掉 baseline 键")
+        archived_box = _roles.archive_baseline(box, ts)
+        if not _roles.save_metrics(md, role_id, archived_box):
+            raise OSError("save_metrics 返回失败")
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"重置基线失败（{role_id}），旧基线未动：{exc}") from exc
+    print(f"  已归档旧基线到 runs（label=archived-baseline-{ts}），整盒备份 {bak.name}")
     return str(bak)
 
 
 def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
-              set_baseline: bool, reset_baseline: bool = False) -> dict:
+              set_baseline: bool, reset_baseline: bool = False, label: str = "") -> dict:
     system_prompt = _system_prompt(role_id, cfg)          # 零 LLM，每卡一次
     sp_sha = _sha8(system_prompt)
     # T-495：测量专用模型（单节点无降级）；把实际用配置注入 cfg 供 _generate 使用
@@ -224,6 +236,7 @@ def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
     }
     res = role_metrics.metrics_record(
         role_id, items, set_as_baseline=set_baseline, meta=meta,
+        label=label,
     )
     return {"ok": res.ok, "data": res.data, "error": res.message, "meta": meta}
 
@@ -239,6 +252,8 @@ def main() -> int:
                     help="T-494：重采基线。先备份旧盒子、清掉 baseline 再写新基线；"
                          "必须与 --set-baseline 同用（采样成功后才动盘）")
     ap.add_argument("--replies", help="用已有回复 JSON 代替实时生成（省 token）")
+    ap.add_argument("--label", default="",
+                    help="写进 run/baseline 的标签（建议带模型口径与日期，如 d74-local-q6-20261208）")
     args = ap.parse_args()
 
     role_ids = [args.role] if args.role else _list_role_ids()
@@ -291,7 +306,7 @@ def main() -> int:
     for rid in role_ids:
         print(f"\n=== {rid} ===")
         try:
-            out = _run_role(rid, cfg, replies, args.set_baseline, args.reset_baseline)
+            out = _run_role(rid, cfg, replies, args.set_baseline, args.reset_baseline, args.label)
         except Exception as exc:  # noqa: BLE001
             print(f"  失败：{exc}", file=sys.stderr)
             failed += 1

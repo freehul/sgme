@@ -615,17 +615,26 @@ _INVALID = object()
 # 角色「自己过日子」的产物注入多少：每天最多 daily_max 条、每次装配最多 1 条（硬编码）、
 # 只给 lookback_days 内的新鲜事。秘密（is_secret）**永远不进注入**，不给配置开关——
 # 那是硬边界，不是可调参数。
-# ---------- D-74 真实感测量（T-495）：测量用的参照模型 ----------
+# ---------- D-74 真实感测量（T-495/T-496）：测量用的参照模型 ----------
 # 为什么单独配置而不复用提炼链：基线测的是**角色卡**的稳定性，参照模型必须固定；
 # 借用 ``chain_name="refinement"`` 会随提炼链漂移（2026-12-07 实测：生产提炼已切本地
 # local-extract/sgme-card-q8b，而 refinement 云端链仍是 agnes→zhipu→siliconflow，
 # 结果测出来的基线代表的是云端模型，与生产不是一套）。
-# 默认指向本地档：零成本、无限流、与生产同源。设为空串则回退旧行为（refinement 链）。
+# 默认指向本地档：零成本、无限流。
+#
+# T-496（2026-12-08 横评实测，样本量 10 题 × 4 卡 × 单轮）：
+#   1. 原默认 q8b 档在**四张卡上均出现崩坏样本**（自我复述、以「Assistant:」「AI:」续写、
+#      把 system prompt 指令念进回复），未通过角色扮演可用性门槛，不能作参照模型；
+#   2. 预算 512 时思考型模型会返回空串导致落卡失败（实测第 6 题），故取 1024；
+#   3. 换参照模型后新旧基线不可比：``run.meta.provider_models`` 记录实际模型，
+#      与旧基线不一致时由 T-492 标 ``baseline_meta_mismatch``（不覆盖旧基线）。
+# 改这个值等于改测量口径（数据契约）：旧快照会被归档到 ``<id>.baselines.jsonl``，
+# 但数值不可跨口径比较。设为空串则回退旧行为（refinement 链）。
 DEFAULT_ROLE_METRICS_CONFIG = {
     "measure_model": {
         "provider": "local-extract",
-        "model": "sgme-card-q8b",
-        "max_tokens": 512,
+        "model": "sgme-card-q6",
+        "max_tokens": 1024,
     },
 }
 
@@ -1983,7 +1992,9 @@ def _merge_role_metrics_config(user_cfg: dict | None) -> dict:
         cur = dict(base.get("measure_model") or {})
         for k in ("provider", "model"):
             v = mm.get(k)
-            if isinstance(v, str):
+            # 空串/纯空白不算有效覆盖：否则测量模型会被写成空串，_measure_llm_cfg
+            # 判定 (prov and model) 为假 → 静默回退 refinement 云端链（基线失真）
+            if isinstance(v, str) and v.strip():
                 cur[k] = v.strip()
         v = mm.get("max_tokens")
         if isinstance(v, int) and not isinstance(v, bool) and v > 0:
