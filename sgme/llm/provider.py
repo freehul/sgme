@@ -238,6 +238,11 @@ def call_openai_compatible(
         # (text, usage) 二元组签名：老调用方只按 token 键取值，零影响；字段缺失记
         # None（显式「未知」≠「正常结束」）。消费方见 engine/l2_extraction.py。
         usage["finish_reason"] = data["choices"][0].get("finish_reason")
+        # T-497（2026-12-08）：响应回显的**实际**模型名并入 usage。
+        # 为什么必须记：LM Studio 对未知短名会静默路由到「当前已加载模型」而不报错
+        # （实测请求 sgme-card-q6 回显 …/sgme-card-q8b/…），只看配置值等于自证；
+        # 测量脚本据此校验，指纹也能反映真实被调用的模型。同样是加一个字典键。
+        usage["response_model"] = data.get("model")
         return text, usage
     finally:
         if own_client:

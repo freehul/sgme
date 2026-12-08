@@ -99,6 +99,42 @@ def ai_taste_hits(text: str) -> list[int]:
     return [i for i, p in enumerate(AI_TASTE_PATTERNS) if p.search(t)]
 
 
+# ---------- 测量模型一致性校验（T-497） ----------
+
+def model_matches(target: str, actual: str) -> bool:
+    """目标模型名与响应回显模型是否指向同一模型。
+
+    为什么不能只比配置值：LM Studio 对未知短名（如 ``sgme-card-q6``）会**静默路由
+    到当前已加载的那个模型**——请求成功、响应照常，只有响应体里的 ``model`` 字段
+    会暴露真相（2026-12-08 实测：请求 q6/q3 全部回显 q8b）。多模型对照若不做这一步，
+    采出来的基线可能全来自同一个模型，而整条链路没有任何报错。
+
+    判定用子串包含（配置一般是短名，回显是完整 key，如
+    ``sgme/sgme-card-q6/sgme-card-q6-q4_k_m.gguf``），大小写与路径分隔符归一。
+    """
+    t = (target or "").strip().lower().replace("\\", "/")
+    a = (actual or "").strip().lower().replace("\\", "/")
+    if not t or not a:
+        return False
+    return t in a or a in t
+
+
+def check_response_models(target: str, actuals: dict[str, int]) -> str | None:
+    """校验一批响应的实际模型；返回错误消息（``None`` = 全部与目标一致）。
+
+    **fail-closed**：只要有一条响应来自别的模型，本次测量就不可用——用错模型采出来
+    的基线会让后续所有对比失真（2026-12-07 的「伴侣卡 802 字」正是这么来的）。
+    拿不到任何回显同样判失败（无法确认 ≠ 默认正确）。
+    """
+    if not actuals:
+        return (f"没有拿到响应模型回显（目标 {target}），无法确认实际测量的是哪个模型")
+    bad = {m: n for m, n in actuals.items() if not model_matches(target, m)}
+    if bad:
+        return (f"实际响应模型与目标不一致：目标 {target}，实际 {bad}——"
+                f"LM Studio 可能把请求路由到了当前已加载的其它模型")
+    return None
+
+
 # ---------- 聚合 ----------
 
 def _aggregate(items: list[dict[str, Any]]) -> dict[str, Any]:

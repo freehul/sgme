@@ -92,19 +92,22 @@ def _system_prompt(role_id: str, cfg: dict) -> str:
         mem_conn.close()
 
 
-def _generate(system_prompt: str, cfg: dict, question: str) -> tuple[str, str]:
-    """跑一次生成。返回 (回复原文, 实际 provider 名)。
+def _generate(system_prompt: str, cfg: dict, question: str) -> tuple[str, str, dict]:
+    """跑一次生成，返回 ``(回复原文, provider 名, usage)``。
 
     注意：``call_with_fallback`` 返回的是 **provider 名**（如 agnes），不是模型名——
     模型名须由调用方按配置链反查（见 ``_provider_model_map``）。
+
+    T-497：usage 里带 provider 层塞进来的 ``response_model``（响应回显的实际模型），
+    调用方据此校验「真的测到了目标模型」——LM Studio 会把未知短名静默路由到别的模型。
     """
     from sgme.llm import chain as llm_chain
 
     prompt = f"{system_prompt}\n\n用户：{question}\n你的回复："
-    out, provider, _usage = llm_chain.call_with_fallback(
+    out, provider, usage = llm_chain.call_with_fallback(
         cfg["_measure_llm"], prompt, chain_name="refinement", client=None,
     )
-    return (out or "").strip(), str(provider or "")
+    return (out or "").strip(), str(provider or ""), dict(usage or {})
 
 
 def _chain_nodes(cfg: dict, chain_name: str = "refinement") -> list[dict]:
@@ -114,7 +117,7 @@ def _chain_nodes(cfg: dict, chain_name: str = "refinement") -> list[dict]:
     return [n for n in nodes if isinstance(n, dict)]
 
 
-def _measure_llm_cfg(cfg: dict) -> tuple[dict, str]:
+def _measure_llm_cfg(cfg: dict) -> tuple[dict, str, str]:
     """T-495：返回 (llm 配置, 实际使用的 provider/model 标签)。
 
     优先级 ``role_metrics.measure_model``（专用参照模型，单节点、**无降级**：
@@ -132,7 +135,7 @@ def _measure_llm_cfg(cfg: dict) -> tuple[dict, str]:
     prov = str(mm.get("provider") or "").strip()
     model = str(mm.get("model") or "").strip()
     if not (prov and model):
-        return llm, "refinement(链)"
+        return llm, "refinement(链)", ""
     # 自定义 provider（如 local-extract）不在内置注册表里，必须把连接字段内联到节点
     # ——否则 call_with_fallback → get_provider(name, provider_type=None) 会报「未知 provider」。
     pc = ((llm.get("providers") or {}).get(prov) or {})
@@ -144,7 +147,7 @@ def _measure_llm_cfg(cfg: dict) -> tuple[dict, str]:
     if isinstance(mt, int) and mt > 0:
         node["max_tokens"] = mt
     llm.setdefault("chains", {})["refinement"] = [node]   # 单节点 = 无降级
-    return llm, f"{prov}/{model}"
+    return llm, f"{prov}/{model}", model
 
 
 def _provider_model_map(cfg: dict, chain_name: str = "refinement") -> dict[str, str]:
@@ -207,23 +210,36 @@ def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
     system_prompt = _system_prompt(role_id, cfg)          # 零 LLM，每卡一次
     sp_sha = _sha8(system_prompt)
     # T-495：测量专用模型（单节点无降级）；把实际用配置注入 cfg 供 _generate 使用
-    measure_llm, measure_label = _measure_llm_cfg(cfg)
+    measure_llm, measure_label, target_model = _measure_llm_cfg(cfg)
     cfg = dict(cfg)
     cfg["_measure_llm"] = measure_llm
     p2m = _provider_model_map({"llm": measure_llm})   # 按测量专用链反查 model
 
     items: list[dict] = []
     pm_counts: dict[str, int] = {}
+    resp_models: dict[str, int] = {}      # T-497：响应回显的实际模型 → 次数
     for idx, q in enumerate(QUESTIONS):
         if replies is not None and str(idx) in replies:
             reply = str(replies[str(idx)])
         else:
             print(f"  [{idx + 1}/{len(QUESTIONS)}] {q}")
-            reply, provider = _generate(system_prompt, cfg, q)
+            reply, provider, usage = _generate(system_prompt, cfg, q)
             if provider:
                 key = f"{provider}/{p2m.get(provider) or '?'}"
                 pm_counts[key] = pm_counts.get(key, 0) + 1
+            rmodel = str((usage or {}).get("response_model") or "").strip()
+            if rmodel:
+                resp_models[rmodel] = resp_models.get(rmodel, 0) + 1
         items.append({"question": q, "reply": reply})
+
+    # T-497：校验「真的测到了目标模型」。fail-closed 且**早于任何写盘**——
+    # LM Studio 会把未知短名静默路由到当前已加载的模型，一旦用错模型采出基线，
+    # 后续所有对比都会失真（2026-12-07 的「伴侣卡 802 字」就是这么来的）。
+    # ``--replies`` 模式不调 LLM，没有回显，不做此校验。
+    if target_model and replies is None:
+        err = role_metrics.check_response_models(target_model, resp_models)
+        if err:
+            raise RuntimeError(f"测量模型校验失败（未落盘）：{err}")
 
     # 采样已完成（上面的循环），此刻才允许动盘——失败点在采样时就退出，磁盘未动
     if reset_baseline and set_baseline:
@@ -232,6 +248,7 @@ def _run_role(role_id: str, cfg: dict, replies: dict[int, str] | None,
     meta = {
         "system_prompt_sha": sp_sha,
         "provider_models": pm_counts,
+        "response_models": resp_models,
         "questions": f"d74-{len(QUESTIONS)}",
     }
     res = role_metrics.metrics_record(
@@ -285,7 +302,7 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 print(f"  {rid:<10} 装配失败：{exc}", file=sys.stderr)
         # T-495：打印真正的测量模型（role_metrics.measure_model；单节点无降级）
-        _mllm, _mlabel = _measure_llm_cfg(cfg)
+        _mllm, _mlabel, _ = _measure_llm_cfg(cfg)
         print(f"\n测量模型：{_mlabel}"
               f"{'（单节点、无降级：连不上即失败）' if 'refinement(链)' not in _mlabel else '（回退 refinement 链，有降级）'}")
         for node in _chain_nodes({"llm": _mllm}):
