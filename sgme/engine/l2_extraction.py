@@ -131,6 +131,18 @@ _VIOLATION_COUNTER: dict[str, int] = {
 }
 
 
+# route 派生计数（T-511③，审查 2026-12-09）——与 _VIOLATION_COUNTER 的区别：
+# 那套是**进程内累计**（趋势观测），这套是**每次调用的快照**（per-chunk），
+# 因为下游 refine_zero_alert 要做守恒式对账：extracted_raw == discarded + pending + 落库数。
+# 一个 chunk 一次 _apply_route_derive → 一次 _finish_run，覆盖式写入正好对齐。
+_LAST_ROUTE_DERIVE: dict[str, int] = {"total": 0, "discarded": 0, "pending": 0, "changed": 0}
+
+
+def route_derive_counts() -> dict[str, int]:
+    """返回**最近一次** route 派生的计数快照（per-chunk，不是累计）。"""
+    return dict(_LAST_ROUTE_DERIVE)
+
+
 def violation_counts() -> dict[str, int]:
     """返回类型↔维度违规累计计数（只读副本）。"""
     return dict(_VIOLATION_COUNTER)
@@ -1990,6 +2002,9 @@ def _apply_route_derive(items: list[dict]) -> list[dict]:
     背景（2026-11-29）：模型输出 route 与 2.1 判据表冲突（state 一律该 discard），
     而链路上 route 一直是模型值/默认 memory，从不按两轴派生。
     """
+    # T-511③：每次调用重置快照（per-chunk 口径），异常路径也先重置——
+    # 否则上一 chunk 的计数会被下一个 chunk 的 _finish_run 误读。
+    _LAST_ROUTE_DERIVE.update({"total": len(items), "discarded": 0, "pending": 0, "changed": 0})
     try:
         from sgme.config import load_config
         from sgme.engine.route_rules import PENDING_ROUTE, decide_route
@@ -2001,6 +2016,7 @@ def _apply_route_derive(items: list[dict]) -> list[dict]:
             return items
         changed = 0
         pending = 0
+        discarded = 0
         for item in items:
             try:
                 route, reason, conf = decide_route(item)
@@ -2015,6 +2031,10 @@ def _apply_route_derive(items: list[dict]) -> list[dict]:
             want = PENDING_ROUTE if route == PENDING_ROUTE else route
             if route == PENDING_ROUTE:
                 pending += 1
+            if want == "discard":
+                # enforce 下真实丢弃靠 normalize_memories 的 discard 分支
+                # （审查 🔴-1）；这里只计数，供守恒式对账。
+                discarded += 1
             if want == cur:
                 continue
             changed += 1
@@ -2024,6 +2044,9 @@ def _apply_route_derive(items: list[dict]) -> list[dict]:
                 if route == PENDING_ROUTE:
                     # 供下游入队时带判定置信度（不落 route 列，只作入队参数）
                     item["_pending_confidence"] = conf
+        _LAST_ROUTE_DERIVE.update(
+            {"total": len(items), "discarded": discarded, "pending": pending, "changed": changed}
+        )
         if changed:
             logger.info("route_derive(%s) 与模型路线不同 %d/%d 条", mode, changed, len(items))
         if pending:
@@ -2466,8 +2489,17 @@ def _extract_memories_chunk(
             # （_VIOLATION_COUNTER 不写库的设计约束不变，这里只是计数快照），
             # 随时间增长的趋势即可定位 v007 规约的遵守情况。
             vc = violation_counts()
+            rdc = route_derive_counts()  # T-511③：本 chunk 的 route 派生快照
             _finish_run("ok", len(memories), {
                 "extracted": len(memories),
+                # 2.1 目标收缩后 `extracted` 是 derive **之后**的口径（判空条目已剔除），
+                # 单看它会以为「模型啥也没解析出来」。`extracted_raw` 保留 derive 前的
+                # 条目数，与 route_discard / route_pending 一起构成守恒式：
+                #   extracted_raw == route_discard + route_pending + extracted（落库数）
+                # refine_zero_alert 靠这三键区分「有意判空」与「静默丢数据」。
+                "extracted_raw": rdc.get("total", len(memories)),
+                "route_discard": rdc.get("discarded", 0),
+                "route_pending": rdc.get("pending", 0),
                 "empty": 1 if not memories else 0,
                 # T-447②：本块实际请求的思考预算（0 = 未注入/云端档），供回算
                 "thinking_budget": thinking_budget or 0,

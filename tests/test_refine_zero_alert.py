@@ -205,3 +205,68 @@ def test_sources_table_missing_falls_back_to_old_judgement(conn, published):
 
     assert stats["suspicious"] == 6, "对账不可用时必须按原判据（宁可误报不可漏报）"
     assert stats["alerted"] is True
+
+
+# ---------- T-511③ 守恒式（审查 2026-12-09）----------
+
+def test_all_discarded_does_not_alert(conn, published):
+    """④ 2.1 收缩常态：解析出 10 条、规则层全判空（discard=10）→ **不算事故**。
+
+    改造前这里会被判成「静默丢数据」每天误报——这是收缩生效后的常态形态。
+    """
+    for i in range(6):
+        _add(conn, mem=0, ac={"extracted_raw": 10, "route_discard": 10,
+                              "extracted": 0, "empty": 1},
+             at=f"2026-12-08T05:0{i}:00Z")
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+
+    assert stats["suspicious"] == 0
+    assert stats["alerted"] is False
+
+
+def test_all_pending_does_not_alert(conn, published):
+    """⑤ 判不了的进人工队列（pending=5）→ 也不是事故（条目没丢，在 inbox 里）。"""
+    for i in range(6):
+        _add(conn, mem=0, ac={"extracted_raw": 5, "route_pending": 5,
+                              "extracted": 0, "empty": 1},
+             at=f"2026-12-08T05:0{i}:00Z")
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+    assert stats["suspicious"] == 0
+
+
+def test_partial_unexplained_alerts(conn, published):
+    """⑥ 核心：10 条里只解释掉 3 条 → 7 条无法解释，必须告警。"""
+    for i in range(6):
+        _add(conn, mem=0, ac={"extracted_raw": 10, "route_discard": 3, "extracted": 0},
+             at=f"2026-12-08T05:0{i}:00Z")
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+    assert stats["suspicious"] == 6
+    assert stats["alerted"] is True
+
+
+def test_missing_route_counts_fail_closed(conn, published):
+    """⑦ fail-closed：老 run 没有 route_* 计数 → 按 0 处理，仍按原判据告警。"""
+    for i in range(6):
+        _add(conn, mem=0, ac={"extracted": 5}, at=f"2026-12-08T05:0{i}:00Z")
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+    assert stats["suspicious"] == 6
+
+
+def test_conservation_invariant_in_derive_counts():
+    """⑧ 不变量：discard + pending <= total（派生计数自洽）。"""
+    from sgme.engine import l2_extraction as L
+
+    items = [
+        {"content": "SQLite 的 WAL 是一种日志机制", "memory_type": "fact",
+         "dimensions": ["identity"], "route": "memory"},
+        {"content": "偏好先看结论", "memory_type": "fact",
+         "dimensions": ["preferences"], "route": "memory"},
+    ]
+    L._apply_route_derive(items)
+    c = L.route_derive_counts()
+    assert c["discarded"] + c["pending"] <= c["total"]
+    assert c["total"] == len(items)

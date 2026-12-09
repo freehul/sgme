@@ -57,10 +57,30 @@ def _loads(raw: object) -> dict:
 
 
 def _is_suspicious(run: sqlite3.Row | dict) -> bool:
-    """有内容解析痕迹、却一条没落库 → 可疑（事故形态）。"""
+    """有内容解析痕迹、却一条没落库且**无法解释** → 可疑（事故形态）。
+
+    T-511③（审查 2026-12-09）：2.1 目标收缩后，「解析出 N 条、落库 0 条」是**常态**
+    而非事故——规则层会把技术内容判空（``route_discard``）、把判不了的送人工队列
+    （``route_pending``，入 ``routing_inbox`` 不进池）。原判据只看
+    ``memories_count == 0 且 extracted > 0``，会在收缩后持续误报。
+
+    改守恒式：只追究**无法解释的差额**
+
+        suspicious = extracted_raw > 0 且 (extracted_raw - discard - pending) > 0
+
+    - 全判空（``discard + pending == raw``）→ 不告警（有意的）
+    - 部分无法解释 → 告警（真丢数据）
+    - **计数缺失按 0 处理**（``.get(...) or 0``）→ 回退原判据，**宁可误报不可漏报**（fail-closed）
+    - 老 run（无 ``extracted_raw``）→ 用 ``extracted`` 兜底，行为与改造前一致
+    """
     if int(run["memories_count"] or 0) > 0:
         return False
     ac = _loads(run["action_counts"])
+    raw = int(ac.get("extracted_raw") or ac.get("extracted") or 0)
+    explained = int(ac.get("route_discard") or 0) + int(ac.get("route_pending") or 0)
+    if raw > 0:
+        return (raw - explained) > 0
+    # raw == 0：没有 extracted 类计数，仍按原「有内容键却零落库」判据
     return any(int(ac.get(k) or 0) > 0 for k in _CONTENT_KEYS)
 
 
