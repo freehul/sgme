@@ -640,6 +640,8 @@ def _persist_card_contract(
         "fallback": False,
         "l15_error": None,
         "scope_rejected": 0,
+        # 2.1 目标收缩规则闸（T-513 第 0 步）：被拦条数必须计量，不静默丢弃
+        "blocked_no_person": 0,
     }
     # T-491：本批 stream 新落库的 memory_id（提炼晋升对账的输入）
     new_memory_ids: list[str] = []
@@ -693,6 +695,46 @@ def _persist_card_contract(
                 item["content"] = masked
             guarded.append(item)
         kept_stream = guarded
+
+    # ---- 2.1 目标收缩规则闸（T-513 第 0 步，2026-12-09；随 card_contract 开关一起生效）----
+    # 设计要求（用户 2026-12-09 拍板，六条）：**复用 decide_route 同一判据，禁止另写技术关键词
+    # 拦截**——两条通道判据不同源，将来必然漂移。只取 discard 结果拦截：不分流、不写 route 列。
+    # 拦什么：procedural+none（技术方法）、semantic+none（技术事实）、state 等；
+    #         user/agent/project 三 scope 照常落库（procedural+user 这类非法组合 decide_route
+    #         给的是 PENDING_ROUTE 而非 discard，故不拦）。
+    # 被拦条数进 stats["blocked_no_person"]（→ action_counts），不静默丢弃。
+    blocked_no_person = 0
+    if kept_stream:
+        from sgme.engine.route_rules import decide_route
+
+        gated: list[dict] = []
+        for item in kept_stream:
+            try:
+                route, reason, _conf = decide_route({
+                    "type": item.get("type"),
+                    "scope": item.get("scope"),
+                    "content": item.get("content"),
+                    "tags": item.get("tags"),
+                })
+            except Exception as e:  # noqa: BLE001——闸是旁路，异常一律放行
+                logger.debug("卡片契约规则闸判定失败（放行该条）: %s", e)
+                gated.append(item)
+                continue
+            if route == "discard":
+                blocked_no_person += 1
+                logger.debug(
+                    "卡片契约规则闸拦截（%s）: %s",
+                    reason, str(item.get("content"))[:40],
+                )
+                continue
+            gated.append(item)
+        kept_stream = gated
+    stats["blocked_no_person"] = blocked_no_person
+    if blocked_no_person:
+        logger.info(
+            "卡片契约规则闸拦截 %d 条（无「关于这个人」的主体；file=%s）",
+            blocked_no_person, file_id,
+        )
 
     # ---- stream → memories 直接 store（复用降级直存同款 memory_dao.insert_memory）----
     # 波次 2（§30.12）：type 由契约条目给出（semantic/episodic/procedural/state/

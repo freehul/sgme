@@ -645,3 +645,79 @@ def test_pipeline_nomination_failure_does_not_block_stream(mem_conn, monkeypatch
     assert stats["nominations_skipped"] == 1
     assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 1
     assert mem_conn.execute("SELECT COUNT(*) AS n FROM skill_nominations").fetchone()["n"] == 0
+
+
+# ---------- 8. 2.1 目标收缩规则闸（T-513 第 0 步，2026-12-09 用户拍板六条） ----------
+#
+# 设计要求：复用 decide_route 同一判据、只取 discard 结果拦截（不分流、不写 route 列），
+# 禁止另写技术关键词拦截——两条通道判据必须同源，否则将来必然漂移。
+# 三条验收：① 纯技术全拦 ② 人相关全落 ③ 混合只拦技术条。
+
+
+def _stream_contract(*items: dict) -> cc_mod.CardContract:
+    """只带 stream 的契约（直接构造归一后形状，绕过 parse 的字数/枚举校验）。"""
+    stream = [
+        {
+            "scope": it["scope"],
+            "owner": it.get("owner"),
+            "content": it["content"],
+            "tags": list(it.get("tags") or []),
+            "type": it["type"],
+        }
+        for it in items
+    ]
+    return cc_mod.CardContract(stream=stream)
+
+
+def test_pipeline_rule_gate_blocks_pure_tech_stream(mem_conn, monkeypatch):
+    """① 纯技术 stream（方法 / 端口 / 技术事实）→ 全部被闸拦下，库里零新增。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "none", "type": "procedural", "content": "先备份再迁移，最后重启服务验证"},
+        {"scope": "none", "type": "semantic", "content": "uvicorn 默认监听 8000 端口"},
+        {"scope": "none", "type": "semantic", "content": "sqlite-vec 是一种向量检索扩展"},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["blocked_no_person"] == 3
+    assert stats["stored"] == 0
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 0
+
+
+def test_pipeline_rule_gate_keeps_person_stream(mem_conn, monkeypatch):
+    """② 人相关 stream → 全部落库（user/project 照常；episodic+none 例外也放行）。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "user", "type": "semantic", "content": "坚持原件不删", "tags": ["preferences"]},
+        {"scope": "project", "type": "episodic", "content": "那次锁超时让服务停了两小时"},
+        {"scope": "user", "type": "convention", "content": "要求必须先报方案再动手"},
+        {"scope": "none", "type": "episodic", "content": "那次事故只能整夜回滚"},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["blocked_no_person"] == 0
+    assert stats["stored"] == 4
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 4
+
+
+def test_pipeline_rule_gate_blocks_mixed_only_tech(mem_conn, monkeypatch):
+    """③ 混合 stream → 只拦技术条，人相关照常落库（覆盖数 ≤ 输入数）。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "user", "type": "semantic", "content": "喜欢无卡模式下载", "tags": ["preferences"]},
+        {"scope": "none", "type": "procedural", "content": "docker compose config 之后再切版本"},
+        {"scope": "user", "type": "episodic", "content": "上次部署踩了缓存那个坑"},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["blocked_no_person"] == 1
+    assert stats["stored"] == 2
+    contents = {
+        r["content"] for r in mem_conn.execute("SELECT content FROM memories").fetchall()
+    }
+    assert "docker compose config 之后再切版本" not in contents
+    assert "喜欢无卡模式下载" in contents
+    assert "上次部署踩了缓存那个坑" in contents
