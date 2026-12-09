@@ -41,6 +41,10 @@ class NormalizeStats:
     drops: int = 0           # 未知丢弃
     fuzzy_audit: list[dict] = field(default_factory=list)  # fuzzy 命中明细
     dropped_names: list[str] = field(default_factory=list)  # 丢弃的原始名
+    # T-511②（2026-12-09）：判不了（PENDING_ROUTE）的条目——入人工分类队列，不进记忆池。
+    # failed 单列：入队失败必须可见，不静默吞掉（「不静默丢弃」纪律）。
+    pending_route: int = 0
+    pending_route_failed: int = 0
 
     @property
     def normalize_hits(self) -> int:

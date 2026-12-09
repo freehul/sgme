@@ -426,6 +426,50 @@ def _throttle_refine_cost_alert(now: float | None = None) -> bool:
     return True
 
 
+def _enqueue_pending_route(
+    mem_conn: sqlite3.Connection | None,
+    file_id: str,
+    rm: dict,
+    stats,
+) -> None:
+    """T-511②（2026-12-09）：把判不了的条目（PENDING_ROUTE）写入人工分类队列。
+
+    纪律：
+    - **旁路**：任何异常只 WARNING，绝不打断提炼主链；
+    - **不静默**：入队成功进 ``stats.pending_route``，失败进 ``stats.pending_route_failed``；
+    - **幂等**：同 ``source_ref`` + 正文前缀相同只留一条（DAO 口径），重试提炼不重复入队。
+
+    source_ref 用 ``{file_id}:pending``（同文件共用前缀，靠正文前缀区分不同条目）；
+    不能用下标——重试时条目顺序可能变化，会导致重复入队。
+    """
+    try:
+        if mem_conn is None:
+            stats.pending_route_failed += 1
+            return
+        from sgme.operations.routing_inbox import create_pending_route
+
+        inbox_id = create_pending_route(
+            mem_conn,
+            source_ref=f"{file_id}:pending",
+            source_type="l1_extraction",
+            content=str(rm.get("content") or ""),
+            route_reason=str(rm.get("route_reason") or "unclassified"),
+            confidence=float(rm.get("_pending_confidence") or 0.0),
+        )
+        if inbox_id is None:
+            stats.pending_route_failed += 1
+            logger.warning("PENDING_ROUTE 入队被拒（内容或 source_ref 为空，file=%s）", file_id)
+            return
+        stats.pending_route += 1
+        logger.info(
+            "PENDING_ROUTE 入队 inbox_id=%s（file=%s，reason=%s）",
+            inbox_id, file_id, rm.get("route_reason"),
+        )
+    except Exception as e:  # noqa: BLE001——入队是旁路，绝不阻塞提炼
+        stats.pending_route_failed += 1
+        logger.warning("PENDING_ROUTE 入队失败（跳过该条，不阻塞提炼）: %s", e)
+
+
 def normalize_memories(
     raw_memories: list[dict],
     dimensions: list[dict],
@@ -449,6 +493,12 @@ def normalize_memories(
     normalized_memories: list[dict] = []
     batch_stats = normalize.NormalizeStats()
     for rm in raw_memories:
+        # T-511②：判不了（PENDING_ROUTE）→ 落人工分类队列，**不进记忆池**。
+        # 原实现下这类条目会被 _apply_route_derive 默认改写成 memory 静默入池，
+        # 硬规则 1「判不了不许猜」在生产上不成立（§10.15 #26）。
+        if str(rm.get("route") or "").strip().upper() == "PENDING_ROUTE":
+            _enqueue_pending_route(mem_conn, file_id, rm, batch_stats)
+            continue
         dim_ids, stats = normalize.normalize_batch(
             rm["dimensions"], alias_map, registry_names,
         )

@@ -2000,22 +2000,37 @@ def _apply_route_derive(items: list[dict]) -> list[dict]:
         if mode == "off":
             return items
         changed = 0
+        pending = 0
         for item in items:
             try:
-                route, reason, _conf = decide_route(item)
+                route, reason, conf = decide_route(item)
             except Exception as e:  # noqa: BLE001——单条异常不影响其余
                 logger.debug("route 派生失败（跳过该条）: %s", e)
                 continue
+            # T-511②（2026-12-09）：判不了**不再默认当 memory 入池**——
+            # 原实现 `want = "memory" if route == PENDING_ROUTE else route` 让
+            # 硬规则 1「判不了不许猜」在生产上不成立。现改为写哨兵值，
+            # 由 normalize_memories 落 routing_inbox 后跳过。
             cur = str(item.get("route") or "memory").strip().lower()
-            want = "memory" if route == PENDING_ROUTE else route
+            want = PENDING_ROUTE if route == PENDING_ROUTE else route
+            if route == PENDING_ROUTE:
+                pending += 1
             if want == cur:
                 continue
             changed += 1
             if mode == "enforce":
                 item["route"] = want
                 item["route_reason"] = item.get("route_reason") or reason
+                if route == PENDING_ROUTE:
+                    # 供下游入队时带判定置信度（不落 route 列，只作入队参数）
+                    item["_pending_confidence"] = conf
         if changed:
             logger.info("route_derive(%s) 与模型路线不同 %d/%d 条", mode, changed, len(items))
+        if pending:
+            logger.info(
+                "route_derive(%s) 判不了 %d/%d 条（PENDING_ROUTE，enforce 下入 routing_inbox）",
+                mode, pending, len(items),
+            )
         return items
     except Exception as e:  # noqa: BLE001
         logger.debug("route_derive 应用失败（不派生）: %s", e)

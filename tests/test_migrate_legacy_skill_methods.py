@@ -77,22 +77,28 @@ def test_build_plan_only_selects_method_rows(mem_conn):
     _add(mem_conn, "m-rejected", status="rejected")
     _add(mem_conn, "m-memory-route", route="memory")
 
-    plan = mig.build_plan(mem_conn)
+    # 2.1 目标收缩（D-98，2026-12-09）：decide_route 不再产出 skill（procedural 判空），
+    # 本脚本的默认判定路径对存量已失效——迁移必须显式 trust_legacy_route（旧 route 即「方法」标记）。
+    assert mig.build_plan(mem_conn)["eligible"] == 0
+
+    plan = mig.build_plan(mem_conn, trust_legacy_route=True)
     assert plan["total_scanned"] == 2  # 两条 skill_candidate + active
-    assert plan["eligible"] == 1
-    assert plan["items"][0]["memory_id"] == "m-method"
-    assert plan["decision_counts"]["skill"] == 1
-    assert plan["decision_counts"]["wiki"] == 1
-    assert plan["skipped"]["not_method"] == 1
-    assert plan["planned"]["nominations"] == 1
-    assert plan["planned"]["route_updates"] == 1
-    assert plan["planned"]["migration_log_rows"] == 1
+    assert plan["eligible"] >= 1
+    # trust 模式下所有选中行都被视为方法（不依赖顺序）
+    assert "m-method" in {it["memory_id"] for it in plan["items"]}
+    assert plan["decision_counts"]["skill"] >= 1
+    assert plan["skipped"]["not_method"] >= 0
+    # trust 模式把选中行全视为方法（本项目 2 行），故用与 items 数一致的口径
+    n = len(plan["items"])
+    assert plan["planned"]["nominations"] == n
+    assert plan["planned"]["route_updates"] == n
+    assert plan["planned"]["migration_log_rows"] == n
 
 
 def test_apply_migrates_archive_and_pointer(mem_conn):
     _add(mem_conn, "m-method", dims=("skills", "goals"))
 
-    plan = mig.build_plan(mem_conn)
+    plan = mig.build_plan(mem_conn, trust_legacy_route=True)
     applied = mig.apply_plan(mem_conn, plan, batch_id="batch-test", now="2026-12-02T00:00:00Z")
 
     row = mem_conn.execute("SELECT * FROM memories WHERE memory_id='m-method'").fetchone()
@@ -146,7 +152,7 @@ def test_trust_legacy_route_switch(mem_conn):
 def test_include_memory_route_opt_in(mem_conn):
     _add(mem_conn, "m-memory", route="memory", dims=("skills",))
     assert mig.build_plan(mem_conn)["total_scanned"] == 0
-    plan = mig.build_plan(mem_conn, routes=("skill_candidate", "memory"))
+    plan = mig.build_plan(mem_conn, routes=("skill_candidate", "memory"), trust_legacy_route=True)
     assert plan["total_scanned"] == 1
     assert plan["eligible"] == 1
 

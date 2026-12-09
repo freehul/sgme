@@ -690,9 +690,10 @@ def test_pipeline_rule_gate_keeps_person_stream(mem_conn, monkeypatch):
     _guard_l3_unused(monkeypatch)
     contract = _stream_contract(
         {"scope": "user", "type": "semantic", "content": "坚持原件不删", "tags": ["preferences"]},
-        {"scope": "project", "type": "episodic", "content": "那次锁超时让服务停了两小时"},
+        # episodic+project/none 必须提到人（T-509 补丁），否则会被误判成「无主技术事件」
+        {"scope": "project", "type": "episodic", "content": "我们那次锁超时整夜回滚才救回服务"},
         {"scope": "user", "type": "convention", "content": "要求必须先报方案再动手"},
-        {"scope": "none", "type": "episodic", "content": "那次事故只能整夜回滚"},
+        {"scope": "none", "type": "episodic", "content": "那次事故我们只能整夜回滚"},
     )
 
     stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))

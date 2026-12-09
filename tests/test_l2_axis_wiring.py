@@ -84,9 +84,11 @@ def test_route_derive_shadow_keeps_model_route(dims, monkeypatch):
 
 @pytest.mark.parametrize("type_,scope,content,want", [
     ("state", "project", "今天巡检进程已停，PID 6432 退出", "discard"),
-    ("semantic", "none", "SQLite 的 WAL 模式指的是一种日志机制", "wiki"),
-    ("procedural", "none", "先备份数据库，再迁移配置，最后重启服务验证", "skill"),
-    ("convention", "project", "对外接口必须走 admin key，禁止 agent key 写入", "constraint"),
+    # 2.1 目标收缩（D-98，2026-12-09）：三条旧去向改判——
+    # semantic+none（原 wiki）与 procedural+none（原 skill）→ 空；convention（原 constraint）→ memory
+    ("semantic", "none", "SQLite 的 WAL 模式指的是一种日志机制", "discard"),
+    ("procedural", "none", "先备份数据库，再迁移配置，最后重启服务验证", "discard"),
+    ("convention", "project", "对外接口必须走 admin key，禁止 agent key 写入", "memory"),
 ])
 def test_route_derived_from_axis(monkeypatch, type_, scope, content, want, dims):
     import sgme.config as C
