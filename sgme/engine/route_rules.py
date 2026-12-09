@@ -42,12 +42,15 @@
         ⑤ Q1 绑情境（scope ∈ user/agent/project 或「我的…」self 归属）：
               type=convention / 约束·习惯       → memory（2.1 收缩：原 constraint，不写 agent 配置）
               type=procedural                   → PENDING_ROUTE illegal_combination（非法组合不猜）
-              type=semantic / episodic          → memory
+              type=semantic                     → memory
+              type=episodic                     → memory；**project 且正文无人标识
+                                                  → discard no_person_subject（T-509 补丁）**
               type 缺失（2.0 存量）：约束措辞 → memory；时间锚 → memory；其余 → memory
           # 绑情境的事实/属性/要求一律 memory（10 格表：semantic/episodic/convention × 三 scope）
         ⑥ Q2 不绑情境 → 有 type_axis 时先按联合查表直判：
               semantic  + none                  → discard no_person_subject（2.1 收缩：原 wiki）
-              episodic  + none                  → memory episodic（episodic_none，G-B1 例外）
+              episodic  + none                  → memory episodic（episodic_none，G-B1 例外）；
+                                                  **无人物标识 → discard no_person_subject**
               procedural+ none                  → discard no_person_subject（2.1 收缩：原 skill）
               convention+ none                  → PENDING_ROUTE illegal_combination（10 格表无此格）
           # 类型轴缺失（2.0 存量）才走形态启发式（优先级：经历 > 方法/科普 > 事实）
@@ -321,6 +324,30 @@ def _is_information_free(content: str) -> bool:
     return True
 
 
+#: 人物标识（**T-509 补丁，2026-12-09 用户拍板**）：`episodic + project/none` 只有在
+#: 正文提到人时才放行。理由（实测）：模型把「今天把 pg 到 16」判成 `episodic/project`，
+#: 而 10 格表对该格**放行 memory** → 技术内容只要包装成「经历」就能绕过收缩，这是
+#: 交接文件标明、本轮探针实测确认的唯一后门。人称代词之外还要认亲属/身边人称谓，
+#: 否则「父亲下周三要去医院复查」会被误判成无人（它没有「他/她」）。
+_PERSON_MARKERS: tuple[str, ...] = (
+    "父亲", "母亲", "爸爸", "妈妈", "爸", "妈", "媳妇", "老婆", "丈夫", "老公",
+    "儿子", "女儿", "孩子", "家人", "家里", "爷爷", "奶奶", "姥爷", "姥姥",
+    "哥哥", "姐姐", "弟弟", "妹妹", "叔叔", "阿姨", "舅舅", "姑姑", "岳父", "岳母",
+    "同事", "老板", "领导", "朋友", "医生", "护士", "老师", "客户", "室友",
+)
+
+
+def _has_person_subject(content: str) -> bool:
+    """正文里有没有「人」的标识（人称代词 / 亲属·身边人称谓）。
+
+    T-509 补丁：只用于 `episodic + project/none` 的后门拦截——这两格是「无主经历例外」
+    和「项目经历」的落点，表本身放行 memory，必须由本函数补一道「到底有没有人」。
+    """
+    if _FIRST_PERSON_RE.search(content):
+        return True
+    return any(m in content for m in _PERSON_MARKERS)
+
+
 def _discard(reason: str, confidence: float) -> tuple[str, str, float]:
     """唯一的 discard 出口（D21-29 机器锁）：来源不在冻结四类 → 自动降为 PENDING_ROUTE。
 
@@ -453,6 +480,9 @@ def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, f
         if type_axis == "semantic":
             return ("memory", "semantic_bound", 0.95)
         if type_axis == "episodic":
+            # T-509 补丁：episodic + project 无人标识 → 空（技术事件包装成「项目经历」的后门）
+            if bound_scope == "project" and not _has_person_subject(content):
+                return _discard("no_person_subject", 0.8)
             return ("memory", "episodic_bound", 0.95)
         # 类型轴缺失（2.0 存量）：按内容判据兜底；绑情境的事实/属性一律 memory
         if any(m in content for m in _CONSTRAINT_MARKS):
@@ -468,7 +498,11 @@ def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, f
         # 2.1 收缩（D-98）：不绑情境的事实 = 无人主体的技术内容 → 空（原 wiki）
         return _discard("no_person_subject", 0.9)
     if type_axis == "episodic":
-        # G-B1：无主经历例外，episodic 允许 scope=none 落 memory（记 source_ref）
+        # G-B1 例外保留：episodic+none 允许落 memory（记 source_ref）——
+        # 但正文必须提到人（T-509 补丁）；否则「今天把 pg 升到 16」这类无主技术事件
+        # 会被当成「经历」直接进池，10 格表拦不住。
+        if not _has_person_subject(content):
+            return _discard("no_person_subject", 0.85)
         return ("memory", "episodic_none", 0.9)
     if type_axis == "procedural":
         # 2.1 收缩（D-98）：可复用方法 = 技术方法，无人主体 → 空（原 skill；技能靠用户显式沉淀）

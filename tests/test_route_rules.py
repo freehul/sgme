@@ -118,11 +118,60 @@ def test_semantic_none_discards_by_table():
 
 
 def test_episodic_none_memory_by_table():
-    """episodic+none → memory（G-B1 无主经历例外，查表直判）。"""
+    """episodic+none → memory（G-B1 无主经历例外）；但正文必须提到人（T-509 补丁）。"""
     route, reason, _ = decide_route({
-        "type": "episodic", "scope": "none", "content": "那次事故只能整夜回滚",
+        "type": "episodic", "scope": "none",
+        "content": "那次事故当时我们只能整夜回滚",
     })
     assert route == "memory" and reason == "episodic_none"
+
+
+# ---------- T-509 补丁：episodic 后门拦截（2026-12-09 用户拍板） ----------
+
+def test_episodic_project_without_person_discards():
+    """实测后门：技术事件被包装成 episodic+project → 必须判空，不能进池。
+
+    探针实证：「今天把 pg 升到 16」被本地模型判成 episodic/project，而 10 格表
+    对该格放行 memory——不补这道判定，技术内容只要写成「经历」就能绕过收缩。
+    """
+    for content in (
+        "今天把 pg 升到 16 了",
+        "今天修好了构建脚本，文档也更新了",
+        "上周三服务因锁超时宕机两小时",
+    ):
+        route, reason, _ = decide_route(
+            {"type": "episodic", "scope": "project", "content": content}
+        )
+        assert route == "discard" and reason == "no_person_subject", content
+
+
+def test_episodic_none_without_person_discards():
+    """episodic+none 同样要求有人的标识（G-B1 例外不是「万事皆可」）。"""
+    route, reason, _ = decide_route({
+        "type": "episodic", "scope": "none", "content": "今天把 pg 升到 16 了",
+    })
+    assert route == "discard" and reason == "no_person_subject"
+
+
+def test_episodic_project_with_kinship_still_memory():
+    """无「他/她」但有亲属称谓 → 仍进 memory（不许误伤家人信息）。"""
+    route, reason, _ = decide_route({
+        "type": "episodic", "scope": "project",
+        "content": "父亲下周三要去医院复查，得早点起",
+    })
+    assert route == "memory" and reason == "episodic_bound"
+
+
+def test_episodic_project_with_pronoun_still_memory():
+    """有人称代词 → 仍进 memory（他的经历，技术语境不改变）。"""
+    for content in (
+        "他上次踩了 pyc 缓存那个坑，折腾到半夜",
+        "我们那次整夜回滚才把服务救回来",
+    ):
+        route, reason, _ = decide_route(
+            {"type": "episodic", "scope": "project", "content": content}
+        )
+        assert route == "memory" and reason == "episodic_bound", content
 
 
 # ---------- ideas → PENDING_ROUTE（不许 discard） ----------
