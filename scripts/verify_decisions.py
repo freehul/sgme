@@ -68,9 +68,10 @@ S = ROOT / "sgme"
 # 余 D-85/87/91/93 仍为人工验——见台账 §二 三档分类；
 # D-94～D-96 = 本地提炼档三项机制补编（T-452，2026-11-29），均已补断言；
 # D-97 = 技能真源切库（2026-12-02 用户定案），已补断言；
-# D-98 = 2.1 目标收缩（提炼只记人相关，10 格）、D-99 = 会话触发沉淀
-#   （wiki/skill 由用户显式触发，提名停用）——2026-12-09 用户定稿，均人工验；
-#   待 T-509 / T-508 施工后在此补 decide_route / nominations 断言）
+# D-98 = 2.1 目标收缩（提炼只记人相关，10 格）——2026-12-09 用户定稿，
+#   **已补断言**（10 格判空 / episodic 后门 / PENDING 哨兵 / discard 真实丢弃落点 /
+#   阴影计数落盘）；D-99 = 会话触发沉淀（wiki/skill 由用户显式触发，提名停用）
+#   ——仍人工验，待 T-508 提示词升 active 后再补 nominations 断言
 TOTAL_DECISIONS = 94
 
 # 常用文件（断言按需取用；文件不存在 → 该断言判失败，并给出预期路径）
@@ -136,6 +137,8 @@ FILES = {
     "capture_filter": S / "raw" / "capture_filter.py",  # D-19：捕获过滤纯规则（2026-12-02）
     "backup_manager": S / "backup" / "manager.py",
     "skills_ops": S / "operations" / "skills.py",   # D-97：技能真源切库断言用
+    "route_shadow_dao": S / "data" / "route_shadow_dao.py",  # D-98/T-511：影子门槛断言用
+    "normalize": S / "engine" / "normalize.py",      # D-98：discard 丢弃计数断言用
     "search": S / "data" / "search" / "__init__.py",  # T-423：检索回填读取路径断言用
     "mcp_server": S / "mcp_server.py",
     "config": S / "config.py",
@@ -1493,6 +1496,26 @@ def _(self):
          *has("backup_manager", 'skills_src = sqlite3.connect(str(skills_path))')),
         ("同步真源保护（空引导源拒绝删除）",
          *has("skills_ops", "source_empty")),
+    ]
+
+
+@check("D-98", "2.1 目标收缩：只记人相关（10 格）+ 判空有真实丢弃落点", "done")
+def _(self):
+    return [
+        ("semantic+none / procedural+none 判空（no_person_subject）",
+         *has("route_rules", "no_person_subject")),
+        ("episodic 无人物标识判空（后门拦截，T-509 补丁）",
+         *has("route_rules", "_has_person_subject")),
+        ("判不了写哨兵 PENDING_ROUTE（不再默认当 memory）",
+         *has("route_rules", "PENDING_ROUTE")),
+        ("PENDING 入 routing_inbox 且不进记忆池",
+         *has("refine", "_enqueue_pending_route")),
+        ("**discard 有真实丢弃落点**（审查 🔴-1：判空不能只贴标签）",
+         *has("refine", 'strip().lower() == "discard"')),
+        ("discard 丢弃计数 discarded_route（不静默丢弃）",
+         *has("normalize", "discarded_route")),
+        ("阴影计数落盘（审查 🔴-2：enforce 门槛可计量）",
+         *has("route_shadow_dao", "def consecutive_ok")),
     ]
 
 
