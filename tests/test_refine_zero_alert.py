@@ -25,7 +25,7 @@ def conn():
     c.row_factory = sqlite3.Row
     c.execute("""
         CREATE TABLE refine_runs (
-            stage TEXT, status TEXT, memories_count INTEGER,
+            file_id TEXT, stage TEXT, status TEXT, memories_count INTEGER,
             action_counts TEXT, version TEXT, finished_at TEXT
         )
     """)
@@ -54,10 +54,10 @@ def published(monkeypatch):
     return calls
 
 
-def _add(conn, *, mem=0, ac=None, version="v030", at="2026-12-08T05:00:00Z"):
+def _add(conn, *, mem=0, ac=None, version="v030", at="2026-12-08T05:00:00Z", file_id="f-test-1"):
     conn.execute(
-        "INSERT INTO refine_runs VALUES ('l1_extraction','ok',?,?,?,?)",
-        (mem, json.dumps(ac or {}, ensure_ascii=False), version, at),
+        "INSERT INTO refine_runs VALUES (?, 'l1_extraction','ok',?,?,?,?)",
+        (file_id, mem, json.dumps(ac or {}, ensure_ascii=False), version, at),
     )
     conn.commit()
 
@@ -128,7 +128,80 @@ def test_same_day_dedup(conn, published):
 
 
 def test_empty_table_is_safe(conn, published):
-    """⑥ 空库不炸（定时器里调用，任何统计失败都不能影响其它任务）。"""
+    """⑥ 空库不炸（定时器里调用，任何统计失败都不能影响其余任务）。"""
     stats = zalert.check_once(conn, now="2026-12-08")
     assert stats["window"] == 0
     assert published == []
+
+
+# ── T-499（2026-12-09）：卡片契约通道的误报 ───────────────────────────
+# 契约通道（v030 stream / card_patches）在 l1_extraction 里 `_finish_run("ok", 0, ...)`
+# 硬编码 memories_count=0 —— 它本就不产 memories，落库发生在下游。
+# 故「memories_count=0 但 action_counts.stream>0」是**正常形态**，不是静默丢弃。
+# 判据补一条对账：该 file 在 memory_sources 里已有来源 → 不算可疑。
+
+
+def _with_sources(conn):
+    conn.execute(
+        "CREATE TABLE memory_sources (memory_id TEXT, source_ref TEXT, source_type TEXT)"
+    )
+    conn.commit()
+
+
+def test_contract_channel_with_sources_not_alert(conn, published):
+    """契约通道零计数 + 已有来源（下游真落库）→ 不得告警。"""
+    _with_sources(conn)
+    for i in range(6):
+        fid = f"f-contract-{i}"
+        _add(conn, mem=0, ac={"stream": 3}, at=f"2026-12-08T05:0{i}:00Z", file_id=fid)
+        conn.execute(
+            "INSERT INTO memory_sources VALUES (?, ?, 'session')", (f"m{i}", f"{fid}:12")
+        )
+    conn.commit()
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+
+    assert stats["suspicious"] == 0, "有来源的零计数不应算可疑"
+    assert stats["alerted"] is False
+    assert published == []
+
+
+def test_contract_channel_without_sources_still_alerts(conn, published):
+    """契约通道零计数且确实无来源 → 仍要告警（真静默丢弃不能漏）。"""
+    _with_sources(conn)
+    for i in range(6):
+        _add(conn, mem=0, ac={"stream": 3}, at=f"2026-12-08T05:0{i}:00Z", file_id=f"f-bad-{i}")
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+
+    assert stats["suspicious"] == 6
+    assert stats["alerted"] is True
+
+
+def test_partial_sources_only_counts_missing(conn, published):
+    """一部分有来源、一部分没有 → 只把没来源的计入阈值。"""
+    _with_sources(conn)
+    # 4 个有来源 + 2 个没有 → 可疑数 2 < MIN_SUSPICIOUS(5) → 不告警
+    for i in range(4):
+        fid = f"f-ok-{i}"
+        _add(conn, mem=0, ac={"stream": 1}, at=f"2026-12-08T05:0{i}:00Z", file_id=fid)
+        conn.execute("INSERT INTO memory_sources VALUES (?, ?, 'session')", (f"m{i}", f"{fid}:1"))
+    for i in range(2):
+        _add(conn, mem=0, ac={"stream": 1}, at=f"2026-12-08T06:0{i}:00Z", file_id=f"f-bad-{i}")
+    conn.commit()
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+
+    assert stats["suspicious"] == 2
+    assert stats["alerted"] is False
+
+
+def test_sources_table_missing_falls_back_to_old_judgement(conn, published):
+    """memory_sources 表缺失/查询异常 → 回退原判据，不许因此漏报。"""
+    for i in range(6):
+        _add(conn, mem=0, ac={"stream": 3}, at=f"2026-12-08T05:0{i}:00Z", file_id=f"f-no-table-{i}")
+
+    stats = zalert.check_once(conn, now="2026-12-08")
+
+    assert stats["suspicious"] == 6, "对账不可用时必须按原判据（宁可误报不可漏报）"
+    assert stats["alerted"] is True

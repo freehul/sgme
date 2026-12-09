@@ -64,6 +64,32 @@ def _is_suspicious(run: sqlite3.Row | dict) -> bool:
     return any(int(ac.get(k) or 0) > 0 for k in _CONTENT_KEYS)
 
 
+def _has_sources(mem_conn: sqlite3.Connection, file_id: str | None) -> bool | None:
+    """该 file 在 ``memory_sources`` 里是否已有来源（T-499 对账闸门）。
+
+    背景（2026-12-09）：卡片契约通道（v030 ``stream`` / ``card_patches``）在
+    ``l1_extraction`` 里以 ``_finish_run("ok", 0, ...)`` 收尾——**它本就不产
+    memories**，落库发生在其下游。于是「memories_count=0 但 stream/card_patches>0」
+    是该通道的正常形态，按原判据会被判成「静默丢弃」→ 误报（12-07 实证：runs 记 0
+    而 memories 实写 176）。
+
+    Returns:
+        True 已有来源 / False 确认无来源 / **None 对账不可用**
+        （表缺失、查询异常、file_id 为空）。None 时调用方必须回退原判据：
+        宁可误报，不可漏报。
+    """
+    if not file_id:
+        return None
+    try:
+        row = mem_conn.execute(
+            "SELECT 1 FROM memory_sources WHERE source_ref LIKE ? LIMIT 1",
+            (f"{file_id}%",),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return row is not None
+
+
 def check_once(mem_conn: sqlite3.Connection, now: str | None = None) -> dict:
     """检查一次；命中阈值则写 signal_events 并返回统计。
 
@@ -74,7 +100,7 @@ def check_once(mem_conn: sqlite3.Connection, now: str | None = None) -> dict:
     stats: dict = {"window": 0, "suspicious": 0, "zero": 0, "alerted": False}
     try:
         rows = mem_conn.execute(
-            """SELECT memories_count, action_counts, version, finished_at
+            """SELECT file_id, memories_count, action_counts, version, finished_at
                  FROM refine_runs
                 WHERE stage='l1_extraction' AND status='ok'
                 ORDER BY finished_at DESC LIMIT ?""",
@@ -87,7 +113,19 @@ def check_once(mem_conn: sqlite3.Connection, now: str | None = None) -> dict:
     stats["window"] = len(rows)
     if not rows:
         return stats
-    suspicious = [r for r in rows if _is_suspicious(r)]
+    suspicious = []
+    for r in rows:
+        if not _is_suspicious(r):
+            continue
+        # T-499：零计数但下游已落库（契约通道正常形态）→ 不算可疑。
+        # 对账不可用（None）时不豁免，保持原判据。
+        try:
+            fid = r["file_id"]
+        except (IndexError, KeyError):
+            fid = None
+        if _has_sources(mem_conn, fid) is True:
+            continue
+        suspicious.append(r)
     stats["suspicious"] = len(suspicious)
     stats["zero"] = sum(1 for r in rows if int(r["memories_count"] or 0) == 0)
     if len(suspicious) < MIN_SUSPICIOUS:
