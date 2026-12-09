@@ -133,6 +133,45 @@ def test_enqueue_without_conn_is_counted(mem_conn):
     assert stats.pending_route_failed == 1
 
 
+# ---------- 3.5 discard 真实丢弃落点（审查 2026-12-09 🔴-1） ----------
+
+def test_discard_route_really_dropped(mem_conn):
+    """`route=discard` 必须真的丢弃，而不是只换标签照常入池。
+
+    审查实证：`_apply_route_derive` 只把 route 改成 'discard'，下游无任何过滤，
+    唯一 drop 点在 derive 之前的 `_flatten_unit`——切 enforce 后技术内容仍会落库，
+    且 search 只滤 status 不滤 route → 能被检出、占 active_total、稀释 person_ratio。
+    """
+    items = [
+        {"content": "SQLite 的 WAL 模式指的是一种日志机制", "dimensions": ["identity"],
+         "memory_type": "fact", "priority": 50, "time_velocity": "static",
+         "route": "discard", "route_reason": "no_person_subject"},
+        {"content": "偏好先看结论", "dimensions": ["preferences"],
+         "memory_type": "fact", "priority": 50, "time_velocity": "static",
+         "route": "memory"},
+    ]
+    normalized, stats = _normalize(mem_conn, items)
+
+    assert stats.discarded_route == 1
+    assert len(normalized) == 1
+    assert normalized[0]["content"] == "偏好先看结论"
+
+
+def test_discard_all_returns_empty(mem_conn):
+    """全部判空 → 归一化为空列表，统计计数等于输入数。"""
+    items = [
+        {"content": "uvicorn 跑在 9119 端口", "dimensions": ["identity"],
+         "memory_type": "fact", "priority": 50, "time_velocity": "static",
+         "route": "discard", "route_reason": "no_person_subject"},
+        {"content": "先备份再迁移", "dimensions": ["identity"],
+         "memory_type": "fact", "priority": 50, "time_velocity": "static",
+         "route": "discard", "route_reason": "no_person_subject"},
+    ]
+    normalized, stats = _normalize(mem_conn, items)
+    assert normalized == []
+    assert stats.discarded_route == 2
+
+
 # ---------- 4. enforce 下保留哨兵值 ----------
 
 def test_apply_route_derive_enforce_keeps_pending_sentinel(monkeypatch):

@@ -499,6 +499,18 @@ def normalize_memories(
         if str(rm.get("route") or "").strip().upper() == "PENDING_ROUTE":
             _enqueue_pending_route(mem_conn, file_id, rm, batch_stats)
             continue
+        # 审查 2026-12-09 🔴-1：`route=discard` 必须有**真实丢弃落点**。
+        # 此前 _apply_route_derive 只把 route 改成 'discard'，下游（normalize / L3 /
+        # persist）均无过滤，唯一 drop 点在 derive 之前的 _flatten_unit——于是切 enforce
+        # 后技术内容仍会落库（可被 search 检出、占 active_total、稀释 person_ratio）。
+        # 这里补落点：计数后丢弃，不进记忆池。
+        if str(rm.get("route") or "").strip().lower() == "discard":
+            batch_stats.discarded_route += 1
+            logger.debug(
+                "route=discard 丢弃（reason=%s，file=%s）: %s",
+                rm.get("route_reason"), file_id, str(rm.get("content"))[:40],
+            )
+            continue
         dim_ids, stats = normalize.normalize_batch(
             rm["dimensions"], alias_map, registry_names,
         )

@@ -45,6 +45,10 @@ class NormalizeStats:
     # failed 单列：入队失败必须可见，不静默吞掉（「不静默丢弃」纪律）。
     pending_route: int = 0
     pending_route_failed: int = 0
+    # 审查 2026-12-09 🔴-1：route=discard 的**真实丢弃**计数。
+    # 此前 `_apply_route_derive` 只把 route 改成 'discard'，没有任何消费方丢弃条目，
+    # 于是「判空」实为「贴标签后照常入池」（可检索、占池、污染统计）。
+    discarded_route: int = 0
 
     @property
     def normalize_hits(self) -> int:
