@@ -39,13 +39,13 @@ def mem_conn(tmp_path):
     conn.close()
 
 
-def _add(conn, mid, dims=(), route=None, content="内容"):
+def _add(conn, mid, dims=(), route=None, content="内容", status="active"):
     now = "2026-11-14T00:00:00Z"
     conn.execute(
         "INSERT INTO memories (memory_id, content, memory_type, priority, time_velocity,"
         " created_at, updated_at, status, route)"
         " VALUES (?,?,?,?,?,?,?,?,?)",
-        (mid, content, "fact", 50, "slow", now, now, "active", route),
+        (mid, content, "fact", 50, "slow", now, now, status, route),
     )
     for d in dims:
         conn.execute(
@@ -120,6 +120,31 @@ def test_health_block_reports_and_warns(mem_conn):
     assert block["person_ratio"] == 0.0
     assert block["person_ratio_low"] is True
     assert block["person_ratio_warn_threshold"] == 0.5
+
+
+def test_active_fields_exclude_rejected(mem_conn):
+    """T-515：`active_*` 只算 active；旧字段保持含 rejected 的历史口径。
+
+    背景（2026-12-09 实测）：技术记忆清理 1,893 条后 active 池 tech 覆盖已为 0，
+    但旧字段 `tech_ratio` 仍报 14.33%（rejected 照样计入）——清理效果在旧口径下不可见。
+    """
+    _add(mem_conn, "a1", ["preferences"], status="active")
+    _add(mem_conn, "a2", ["tech_stack"], status="active")
+    _add(mem_conn, "r1", ["tech_stack"], status="rejected")
+    _add(mem_conn, "r2", ["tech_stack"], status="rejected")
+    comp = stats_dao.memory_composition(mem_conn)
+
+    # 旧口径：全量（含 rejected），数值与历史可比
+    assert comp["total"] == 4
+    assert comp["tech_covered"] == 3
+    assert comp["tech_ratio"] == 0.75
+    # 新口径：池内（只 active）
+    assert comp["active_total"] == 2
+    assert comp["active_tech_covered"] == 1
+    assert comp["active_tech_ratio"] == 0.5
+    assert comp["active_person_covered"] == 1
+    assert comp["active_person_ratio"] == 0.5
+    assert set(comp["active_route_dist"]) <= {"memory", "(null)"}
 
 
 def test_health_block_never_raises(mem_conn, monkeypatch):

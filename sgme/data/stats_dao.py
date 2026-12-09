@@ -305,14 +305,34 @@ def _covered(conn: sqlite3.Connection, dims: frozenset[str]) -> int:
     return int(row["c"]) if row else 0
 
 
+def _covered_active(conn: sqlite3.Connection, dims: frozenset[str]) -> int:
+    """去重后的 **active** 记忆覆盖数（T-515：池内构成口径，rejected 不计）。"""
+    if not dims:
+        return 0
+    ph = ",".join("?" * len(dims))
+    row = conn.execute(
+        f"SELECT COUNT(DISTINCT t.memory_id) AS c FROM memory_tags t "
+        f"JOIN memories m ON m.memory_id = t.memory_id "
+        f"WHERE t.dimension_id IN ({ph}) AND m.status = 'active'",
+        tuple(sorted(dims)),
+    ).fetchone()
+    return int(row["c"]) if row else 0
+
+
 def memory_composition(conn: sqlite3.Connection) -> dict:
     """记忆组成快照：人/技术占比 + 路由分布 + 长度 + 待归类积压。
 
     口径说明（写死在这里，避免各调用方各算各的）：
-    - total：memories 全量（含 needs_review 待审，它们也是记忆）；
+    - total：memories 全量（含 needs_review 待审，它们也是记忆；**也含 rejected** —— 历史口径，
+      2026-12-09 前所有指标都按它算，改分母会让历史不可比）；
     - person_ratio = 覆盖 person 维度的记忆数 / total（**不互斥**，一条记忆可同时算人又算技术）；
     - route_dist：按 memories.route 分组，NULL 归"(null)"；
     - inbox_pending：routing_inbox 待处理条数（分流兜底积压，恶化信号）。
+
+    **active_ 前缀字段（T-515，2026-12-09 新增）**：池内构成口径，只统计 ``status='active'``。
+    ``rejected`` 的记忆不参与注入与检索，不属于「记忆池」，用旧字段看清理效果会失真
+    （实测：技术记忆清理 1,893 条后 active 池 tech 覆盖已为 0，而 ``tech_ratio`` 仍报 14.33%）。
+    **验收清理/治理效果一律看 active_\*；旧字段保留只为历史可比。**
 
     Returns:
         {total, person_covered, person_ratio, person_covered_extended,
@@ -325,6 +345,9 @@ def memory_composition(conn: sqlite3.Connection) -> dict:
             "total": 0, "person_covered": 0, "person_ratio": 0.0,
             "person_covered_extended": 0, "person_ratio_extended": 0.0,
             "tech_covered": 0, "tech_ratio": 0.0, "route_dist": {},
+            "active_total": 0, "active_person_covered": 0, "active_person_ratio": 0.0,
+            "active_person_covered_extended": 0, "active_person_ratio_extended": 0.0,
+            "active_tech_covered": 0, "active_tech_ratio": 0.0, "active_route_dist": {},
             "avg_len": 0.0, "max_len": 0, "inbox_pending": 0,
         }
     person_n = _covered(conn, PERSON_DIMENSIONS)
@@ -334,6 +357,20 @@ def memory_composition(conn: sqlite3.Connection) -> dict:
         str(r[0]): int(r[1])
         for r in conn.execute(
             "SELECT COALESCE(route, '(null)') AS k, COUNT(*) AS c FROM memories GROUP BY k"
+        )
+    }
+    # T-515：池内构成（只算 active）——rejected 不参与注入/检索，不属于记忆池
+    active_total = int(conn.execute(
+        "SELECT COUNT(*) AS c FROM memories WHERE status = 'active'"
+    ).fetchone()["c"] or 0)
+    active_person_n = _covered_active(conn, PERSON_DIMENSIONS)
+    active_person_ext_n = _covered_active(conn, PERSON_DIMENSIONS_EXTENDED)
+    active_tech_n = _covered_active(conn, TECH_DIMENSIONS)
+    active_route_dist = {
+        str(r[0]): int(r[1])
+        for r in conn.execute(
+            "SELECT COALESCE(route, '(null)') AS k, COUNT(*) AS c FROM memories "
+            "WHERE status = 'active' GROUP BY k"
         )
     }
     lens = conn.execute(
@@ -354,6 +391,17 @@ def memory_composition(conn: sqlite3.Connection) -> dict:
         "tech_covered": tech_n,
         "tech_ratio": round(tech_n / total, 4),
         "route_dist": route_dist,
+        # T-515：池内口径（验收用），旧字段不动
+        "active_total": active_total,
+        "active_person_covered": active_person_n,
+        "active_person_ratio": round(active_person_n / active_total, 4) if active_total else 0.0,
+        "active_person_covered_extended": active_person_ext_n,
+        "active_person_ratio_extended": (
+            round(active_person_ext_n / active_total, 4) if active_total else 0.0
+        ),
+        "active_tech_covered": active_tech_n,
+        "active_tech_ratio": round(active_tech_n / active_total, 4) if active_total else 0.0,
+        "active_route_dist": active_route_dist,
         "avg_len": round(float((lens["a"] if lens else 0) or 0), 1),
         "max_len": int((lens["m"] if lens else 0) or 0),
         "inbox_pending": inbox_pending,
