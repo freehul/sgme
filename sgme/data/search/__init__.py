@@ -598,7 +598,9 @@ def search_memories(
         since=since,
         until=until,
     )
-    # 向量/图候选不经 BM25 SQL，统一在融合前按 occurred_at 过滤（T6）
+    # 向量/图候选不经 BM25 SQL，统一在融合前按 occurred_at 过滤（T6）。
+    # 图候选须在 _graph_candidates 之后过滤：邻居是独立记忆，不随种子继承
+    # 时间窗——种子在窗内不代表邻居在窗内（T-469② 补齐此前遗漏）。
     vec_results = _filter_by_time_range(vec_results, since, until)
 
     # RRF 融合：vec 或 graph 任一非空 ⇔ 进入融合分支（ST-38 T-134 图路并入）
@@ -608,6 +610,9 @@ def search_memories(
         mem_conn, bm25_results, vec_results, cfg or {},
         dimensions=dimensions, match=match,  # T-466：邻居同受请求维度过滤
     )
+    # T-469②：与 vec 路同口径按 occurred_at 过滤；过滤后全空 → graph_active
+    # False → 走纯 BM25 分支（rrf_merge 不带 graph_results，routes 不含 graph）
+    graph_results = _filter_by_time_range(graph_results, since, until)
     graph_active = bool(graph_results)
     results = bm25_results
     if vec_results or graph_results:

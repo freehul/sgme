@@ -51,13 +51,16 @@ def evaluate_bind_security(
     certfile: str | None,
     keyfile: str | None,
     allow_plaintext: bool,
+    env_name: str = "SGME_HOST",
 ) -> BindDecision:
     """启动前判定网络边界（纯函数，不读环境变量、不起服务）。
 
     Args:
-        host: uvicorn 绑定地址（SGME_HOST）。
+        host: uvicorn 绑定地址（HTTP 侧读 SGME_HOST；MCP 侧读 SGME_MCP_HOST）。
         certfile / keyfile: TLS 证书/私钥路径（SGME_TLS_CERT / SGME_TLS_KEY）。
         allow_plaintext: 是否显式放行明文（SGME_ALLOW_PLAINTEXT=1）。
+        env_name: 绑定地址的环境变量名——仅用于 message 指路（默认 HTTP 侧
+            SGME_HOST；MCP 侧传 SGME_MCP_HOST，避免让运维去改错变量）。
 
     Returns:
         BindDecision：ok 正常启动；warn 打印强告警后启动；refuse 拒绝启动（退出码 2）。
@@ -92,14 +95,14 @@ def evaluate_bind_security(
             f"[安全告警] SGME 以明文 HTTP 绑定非回环地址 {bind_desc}："
             "同网段/公网可抓包读取 X-API-Key 与全部请求响应。"
             "已由 SGME_ALLOW_PLAINTEXT=1 显式放行——仅限反向代理/容器网络已终止 TLS 的部署；"
-            "裸暴露请改用 SGME_TLS_CERT / SGME_TLS_KEY 启动 HTTPS，或改绑 SGME_HOST=127.0.0.1。",
+            f"裸暴露请改用 SGME_TLS_CERT / SGME_TLS_KEY 启动 HTTPS，或改绑 {env_name}=127.0.0.1。",
         )
 
     return BindDecision(
         "refuse",
-        f"[启动失败] SGME_HOST={bind_desc} 是非回环地址，但未配置 TLS——"
+        f"[启动失败] {env_name}={bind_desc} 是非回环地址，但未配置 TLS——"
         "明文对外会泄露 X-API-Key 与记忆数据。\n"
         "  处置：① 配置 SGME_TLS_CERT / SGME_TLS_KEY 以 HTTPS 启动\n"
-        "        ② 改绑 SGME_HOST=127.0.0.1（仅本机访问）\n"
+        f"        ② 改绑 {env_name}=127.0.0.1（仅本机访问）\n"
         "        ③ 确由反向代理/容器网络终止 TLS 时，显式设置 SGME_ALLOW_PLAINTEXT=1 跳过本检查",
     )

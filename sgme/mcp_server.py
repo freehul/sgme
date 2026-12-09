@@ -33,6 +33,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 from typing import Any, Callable, Dict
 
 import anyio
@@ -41,6 +42,7 @@ from mcp.server.fastmcp import Context
 from sgme import config as sgme_config
 from sgme.net_guard import const_eq, is_default_key_from_remote
 from sgme.security_log import mask_key
+from sgme.startup_guard import evaluate_bind_security
 
 logger = logging.getLogger("sgme.mcp")
 
@@ -502,7 +504,48 @@ class ApiKeyMiddleware:
             pass  # 统计是旁路：任何失败不得影响请求
 
 
-def run_mcp_server(mcp, key_store, host: str = "127.0.0.1", port: int = 9913, conn=None) -> None:
+def _env_flag(name: str) -> bool:
+    """布尔环境变量：1 / true / yes（大小写不敏感）= 真；其余（含未设置）= 假。
+
+    与 sgme/__main__.py 的 _env_flag 同口径（判定逻辑本身不在此复制——
+    bind 安全判定一律委托 evaluate_bind_security）。
+    """
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes"}
+
+
+def _enforce_mcp_bind_guard(host: str | None, certfile: str | None,
+                            keyfile: str | None) -> None:
+    """T-469①：MCP 9913 启动前网络边界判定（不起端口、不复制判定逻辑）。
+
+    复用 HTTP 侧 ``evaluate_bind_security``，口径完全一致：
+    - 回环 bind → 放行（本机开发零回归）；
+    - 非回环 bind + cert/key 齐备 → 放行（uvicorn 以 HTTPS 启动 MCP）；
+    - 非回环 bind + 无 TLS + SGME_ALLOW_PLAINTEXT=1 → 放行但 stderr 强告警；
+    - 其余 → 拒绝启动（SystemExit(2)，与 HTTP 侧退出码一致）。
+
+    TLS env 沿用 HTTP 侧 SGME_TLS_CERT / SGME_TLS_KEY / SGME_ALLOW_PLAINTEXT：
+    MCP 与 HTTP 同进程同部署，一份 TLS 配置覆盖两个端口；拆成独立的
+    SGME_MCP_TLS_* 只会制造「HTTP 加密、MCP 明文」的半配置状态，且要求运维
+    两处同步。向后兼容：HTTP 侧已设 TLS 的既有部署对 MCP 自动生效。
+    """
+    decision = evaluate_bind_security(
+        host,
+        certfile=certfile,
+        keyfile=keyfile,
+        allow_plaintext=_env_flag("SGME_ALLOW_PLAINTEXT"),
+        env_name="SGME_MCP_HOST",
+    )
+    if decision.action == "refuse":
+        print(decision.message, file=sys.stderr)
+        raise SystemExit(2)
+    if decision.action == "warn":
+        print(decision.message, file=sys.stderr)
+        logger.warning("MCP 启动边界告警: %s", decision.message)
+
+
+def run_mcp_server(mcp, key_store, host: str = "127.0.0.1", port: int = 9913,
+                   conn=None, certfile: str | None = None,
+                   keyfile: str | None = None) -> None:
     """手动启动 MCP streamable-http server（带鉴权中间件，PR#1）。
 
     替代 mcp.run(transport="streamable-http")——自托管会忽略中间件，
@@ -510,6 +553,9 @@ def run_mcp_server(mcp, key_store, host: str = "127.0.0.1", port: int = 9913, co
     uvicorn 独立线程跑（与 mount_mcp 原行为一致：daemon 线程、同进程）。
 
     conn（T-163）：memory.db 连接，传入后启用 tools/call 调用统计；None=禁用。
+    certfile/keyfile（T-469①）：成对设置时 uvicorn 以 HTTPS 启动 MCP——
+    与 HTTP 侧 __main__.py 的 ssl_certfile/ssl_keyfile 透传同口径，
+    使启动守卫的「有 TLS → 放行」判定在 9913 上真实成立。
     """
     import threading
     import uvicorn
@@ -563,11 +609,15 @@ def run_mcp_server(mcp, key_store, host: str = "127.0.0.1", port: int = 9913, co
         host=host,
         port=port,
         log_level="warning",
+        ssl_certfile=certfile or None,
+        ssl_keyfile=keyfile or None,
     )
     server = uvicorn.Server(config)
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
-    logger.info("MCP Server 已启动（鉴权启用）: http://%s:%s/mcp（streamable HTTP，独立线程）", host, port)
+    scheme = "https" if (certfile and keyfile) else "http"
+    logger.info("MCP Server 已启动（鉴权启用）: %s://%s:%s/mcp（streamable HTTP，独立线程）",
+                scheme, host, port)
 
 
 def _patch_lenient_notifications() -> None:
@@ -2845,11 +2895,22 @@ def mount_mcp(app, start_server: bool = True):
     # 手动 uvicorn 跑 streamable_http_app + 鉴权中间件（PR#1，替代 mcp.run()）
     from sgme.mcp_server import run_mcp_server
 
+    # T-469①（2026-12-09）：MCP 启动前网络边界判定——非回环 bind 无 TLS 且未
+    # 显式 SGME_ALLOW_PLAINTEXT=1 → SystemExit(2) 拒绝启动（与 HTTP 侧 __main__
+    # 同一口径，复用 evaluate_bind_security，不复制判定逻辑）。refuse/warn 的
+    # message 已含缺什么、怎么放行，可直接照做。
+    mcp_host = os.environ.get("SGME_MCP_HOST", "127.0.0.1")
+    mcp_cert = (os.environ.get("SGME_TLS_CERT") or "").strip() or None
+    mcp_key = (os.environ.get("SGME_TLS_KEY") or "").strip() or None
+    _enforce_mcp_bind_guard(mcp_host, mcp_cert, mcp_key)
+
     run_mcp_server(
         mcp,
         key_store=app.state.key_store,
-        host=os.environ.get("SGME_MCP_HOST", "127.0.0.1"),
+        host=mcp_host,
         port=int(os.environ.get("SGME_MCP_PORT", "9913")),
         conn=app.state.mem_conn,  # T-163：tools/call 调用统计
+        certfile=mcp_cert,
+        keyfile=mcp_key,
     )
     return mcp

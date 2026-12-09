@@ -53,7 +53,8 @@ def _build_graph_db(tmp_path) -> sqlite3.Connection:
 
 
 def _search(conn, query: str, *, graph_enabled: bool, weight: float = 0.5,
-            limit: int = 10) -> list[dict]:
+            limit: int = 10, since: str | None = None,
+            until: str | None = None) -> list[dict]:
     cfg = {
         "search": {
             "vector": {"enabled": False},
@@ -62,6 +63,7 @@ def _search(conn, query: str, *, graph_enabled: bool, weight: float = 0.5,
     }
     return search_mod.search_memories(
         conn, None, query=query, limit=limit, include_sources=False, cfg=cfg,
+        since=since, until=until,
     )
 
 
@@ -293,6 +295,89 @@ def test_graph_candidates_v2_relation_weights_affect_rank(tmp_path):
     cands3 = search_mod._graph_candidates(
         conn, [{"memory_id": "m1"}], [], {"search": {"graph": {"enabled": True, "relation_weights": {"belongs_to": 0.2}}}})
     assert cands3[0]["memory_id"] == "m2"
+    db_mod.close(conn)
+
+
+# ---------- T-469②：图候选 since/until 时间过滤 ----------
+
+def _set_occurred(conn, mid: str, ts: str) -> None:
+    conn.execute("UPDATE memories SET occurred_at=? WHERE memory_id=?", (ts, mid))
+    conn.commit()
+
+
+def test_search_graph_filtered_out_by_since_falls_back_to_bm25(tmp_path):
+    """since 把图邻居全部滤掉 → 走纯 BM25 分支（graph_active=False，routes 不含 graph）。"""
+    conn = _build_graph_db(tmp_path)
+    _set_occurred(conn, "m1", "2026-06-01T00:00:00Z")   # 直接命中在时间窗内
+    _set_occurred(conn, "m2", "2026-01-01T00:00:00Z")   # 图邻居在窗口外
+    _set_occurred(conn, "m3", "2026-01-01T00:00:00Z")
+    res = _search(conn, "alpha", graph_enabled=True,
+                  since="2026-03-01T00:00:00Z")
+    assert [r["memory_id"] for r in res] == ["m1"]
+    assert all("graph" not in r["routes"] for r in res)
+    db_mod.close(conn)
+
+
+def test_search_graph_filtered_out_by_until_falls_back_to_bm25(tmp_path):
+    """until 把图邻居全部滤掉 → 同样回落纯 BM25（双向边界口径一致）。"""
+    conn = _build_graph_db(tmp_path)
+    _set_occurred(conn, "m1", "2026-01-01T00:00:00Z")   # 直接命中在窗口内
+    _set_occurred(conn, "m2", "2026-06-01T00:00:00Z")   # 图邻居晚于 until
+    _set_occurred(conn, "m3", "2026-06-01T00:00:00Z")
+    res = _search(conn, "alpha", graph_enabled=True,
+                  until="2026-03-01T00:00:00Z")
+    assert [r["memory_id"] for r in res] == ["m1"]
+    assert all("graph" not in r["routes"] for r in res)
+    db_mod.close(conn)
+
+
+def test_search_graph_partial_time_filter_keeps_in_window_neighbor(tmp_path):
+    """部分邻居在窗口内 → 只保留在窗内的邻居（m2 保留、m3 滤掉）。"""
+    conn = _build_graph_db(tmp_path)
+    _set_occurred(conn, "m1", "2026-06-01T00:00:00Z")
+    _set_occurred(conn, "m2", "2026-06-01T00:00:00Z")   # 在窗内
+    _set_occurred(conn, "m3", "2026-01-01T00:00:00Z")   # 滤掉
+    res = _search(conn, "alpha", graph_enabled=True,
+                  since="2026-03-01T00:00:00Z")
+    ids = [r["memory_id"] for r in res]
+    assert "m1" in ids and "m2" in ids and "m3" not in ids
+    assert all("graph" in r["routes"] for r in res)
+    db_mod.close(conn)
+
+
+def test_search_vec_and_graph_both_time_filtered(tmp_path, monkeypatch):
+    """T-469②：since 同时作用于 vec 与 graph——向量候选与图邻居各自按 occurred_at 过滤。
+
+    vec 行形状与 vector_search 生产输出一致（含 occurred_at，T-469② 补齐）。
+    """
+    conn = _build_graph_db(tmp_path)
+    _set_occurred(conn, "m1", "2026-06-01T00:00:00Z")   # BM25 命中，在窗内
+    _set_occurred(conn, "m2", "2026-06-01T00:00:00Z")   # vec 候选 + 图邻居，在窗内
+    _set_occurred(conn, "m3", "2026-01-01T00:00:00Z")   # vec 候选 + 图邻居，窗口外
+
+    monkeypatch.setattr(search_mod.vector_mod, "embed",
+                        lambda query, cfg, client=None: [0.1] * 8)
+    monkeypatch.setattr(
+        search_mod.vector_mod, "vector_search",
+        lambda mem_conn, query_vec, limit=10: [
+            {"memory_id": "m2", "content": "beta", "priority": 50,
+             "updated_at": "2026-01-01T00:00:00Z",
+             "occurred_at": "2026-06-01T00:00:00Z", "score": 0.9},
+            {"memory_id": "m3", "content": "gamma", "priority": 50,
+             "updated_at": "2026-01-01T00:00:00Z",
+             "occurred_at": "2026-01-01T00:00:00Z", "score": 0.8},
+        ],
+    )
+    cfg = {"search": {"vector": {"enabled": True},
+                      "graph": {"enabled": True, "weight": 0.5}}}
+    res = search_mod.search_memories(
+        conn, None, query="alpha", limit=10, include_sources=False, cfg=cfg,
+        since="2026-03-01T00:00:00Z",
+    )
+    ids = [r["memory_id"] for r in res]
+    assert set(ids) == {"m1", "m2"}          # m3：vec 候选与图邻居双重过滤后均不出现
+    assert all("graph" not in r["routes"] for r in res)   # 图候选只剩 m3 → 已被滤空
+    assert all("vector" in r["routes"] for r in res)     # vec 路仍参与（m2 保留）
     db_mod.close(conn)
 
 

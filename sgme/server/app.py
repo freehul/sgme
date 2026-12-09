@@ -1400,6 +1400,10 @@ def create_app(
         try:
             from sgme.mcp_server import mount_mcp
             mount_mcp(app)
+        except SystemExit:
+            # T-469①：MCP 启动守卫的拒绝属安全决策（fail-closed），必须上浮
+            # 终止进程，不能吞成 warning 让服务带伤继续跑。
+            raise
         except Exception as e:
             logger.warning("MCP Server 启动失败（不影响 HTTP API）: %s", e)
 

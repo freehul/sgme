@@ -306,8 +306,10 @@ def vector_search(
 ) -> list[dict]:
     """向量检索：sqlite-vec 余弦相似 OR numpy 内存余弦降级。
 
-    返回 [{memory_id, content, priority, updated_at, score}]
-    （score=相似度 0-1，越高越相似；按 score DESC 排序）
+    返回 [{memory_id, content, priority, updated_at, occurred_at, score}]
+    （score=相似度 0-1，越高越相似；按 score DESC 排序）。
+    occurred_at（T-469②）：结果级时间过滤（search_memories 的
+    _filter_by_time_range）依赖该键——缺它则设 since/until 时 vec 候选全灭。
     """
     # ST-58/T-290：连接级判定（读返回值，不再读全局 flag——全局只表示包是否可用）
     vec_ok = try_load_vec_extension(mem_conn)
@@ -334,7 +336,7 @@ def _sqlite_vec_search(
     """
     query_blob = _serialize_vector(query_vec)
     sql = """
-        SELECT m.memory_id, m.content, m.priority, m.updated_at,
+        SELECT m.memory_id, m.content, m.priority, m.updated_at, m.occurred_at,
                vec_distance_cosine(v.embedding, ?) AS distance
         FROM memory_vectors v
         JOIN memories m ON m.memory_id = v.memory_id
@@ -353,6 +355,7 @@ def _sqlite_vec_search(
             "content": r["content"],
             "priority": r["priority"],
             "updated_at": r["updated_at"],
+            "occurred_at": r["occurred_at"],
             "score": similarity,
         })
     return results
@@ -371,7 +374,7 @@ def _numpy_cosine_search(
     cur = mem_conn.execute(
         """
         SELECT v.memory_id, v.embedding, v.dims,
-               m.content, m.priority, m.updated_at
+               m.content, m.priority, m.updated_at, m.occurred_at
         FROM memory_vectors v
         JOIN memories m ON m.memory_id = v.memory_id
         WHERE m.status != 'rejected'
@@ -407,6 +410,7 @@ def _numpy_cosine_search(
             "content": r["content"],
             "priority": r["priority"],
             "updated_at": r["updated_at"],
+            "occurred_at": r["occurred_at"],
             "score": cos_sim,
         })
     scored.sort(key=lambda x: x["score"], reverse=True)
