@@ -195,6 +195,18 @@ versions:
     created_at: '2026-12-02T14:29:03Z'
     note: 2.1 与人相关优先 + 三硬伤修正（2026-12-02 起草，candidate 不切 active）：基座 v029（原件不动），① 优先提炼用户本人/偏好/关系/目标/情绪，技术内容分流 wiki/skills；② 任务指令不等于已完成事实（无明确结果 type 取 state，即使内容是操作步骤也不判 procedural）；③ 软遗忘收紧；④ 多事实拆多单元。冒烟 v029 8/15 vs v031 11/15。T-484 压缩 7923→5456 字符，NAS 同款复跑 raw 11/15、解析后 13/15。active 仍 v029。
     status: candidate
+  - version: v032
+    file: versions/l1_extraction/v032.txt
+    sha256: 39863117df6b85c09f98440d9d4c513c51de93f996d1078a7df148c39a5d9130
+    created_at: '2026-12-09T00:00:00Z'
+    note: 2.1 目标收缩（2026-12-09 用户定稿）：基座 v031（原件不动）。① 删第 3 行「纯技术事实与可复用做法照常提炼，系统会按 type/scope 分流到 wiki/skills，不算记忆池主体」整句——技术记忆入库的直接原因；② 新增最高优先级硬约束：只提炼关于这个人的内容，判据是主体是不是人（技术事实/命令/端口/路径/版本号/部署步骤/报错排查无人做主体一律空，宁可空不许凑）+ 主体判据正反例 6 条；wiki/skill 不再由提炼模型分流提名。active 仍 v029，灰度由主控。
+    status: candidate
+  - version: v033
+    file: versions/l1_extraction/v033.txt
+    sha256: 1088511243854d055120d916d92b3d7c088af485b221031296569d5140325536
+    created_at: '2026-12-09T00:00:00Z'
+    note: 2.1 目标收缩（2026-12-09 用户定稿）：基座 v030（原件不动）。① 新增最高优先级硬约束：只提炼关于这个人的内容，判据是主体是不是人（技术事实/命令/端口/路径/版本号/部署步骤/报错排查无人做主体一律空，宁可空不许凑）+ 主体判据正反例 6 条；② 删 nominations 提名指令、非空结构示例中的 nominations 条目与示例中的提名输出（提名改由用户在该会话显式触发，nominations 恒为空；三数组契约结构保留）；③「四、禁止项」顺延为「三」；④ {{sunk_refs}} 注释去掉「避免重复提名」。active 仍 v029，灰度由主控。
+    status: candidate
   l1_research:
   - version: v001
     file: versions/l1_research/v001.txt
