@@ -111,6 +111,23 @@ CREATE INDEX IF NOT EXISTS idx_skill_nom_status ON skill_nominations(status);
 # 追加式审计表（append-only），只增不改不删；清理策略随 raw 冷归档，本模块不负责删除。
 # 独立常量 + 拼进 MEMORY_DDL + 独立迁移函数：与 MEMORY_2_1_TABLES_DDL 同款
 # 「单一 SQL 真源、两处调用」模式（新库由 MEMORY_DDL 建，老库由迁移函数补齐）。
+#
+# route_shadow_daily —— `decide_route` 影子观察的**按日聚合**（T-511🔴-2，审查 2026-12-09）。
+#   背景：`routing.dispatch_after_persist` 算出 shadow_total/agree/mismatch 后被调用方
+#   `_dispatch_after_persist_safe` 丢弃返回值，全仓零落点 → 设计文档写死的前置门槛
+#   「shadow 不一致率 <10% 连续 3 天」（`engine/routing.py:141-142`）**无法计算**。
+#   本表按 UTC 自然日累加，供「切 enforce 前置门槛」做可复跑的达标判定。
+#   口径：total=参与对比条数；agree=模型 route 与规则判定一致；mismatch=不一致。
+#   append-by-day（upsert 累加），保留全部历史（体量：每天 1 行）。
+ROUTE_SHADOW_DDL = """
+CREATE TABLE IF NOT EXISTS route_shadow_daily (
+  day TEXT PRIMARY KEY,          -- UTC 自然日 YYYY-MM-DD（观察期按日聚合）
+  total INTEGER NOT NULL DEFAULT 0,
+  agree INTEGER NOT NULL DEFAULT 0,
+  mismatch INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL);
+""";
+
 MEMORY_LOCAL_TIER_EVENTS_DDL = """
 CREATE TABLE IF NOT EXISTS local_tier_events (
   event_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -382,7 +399,7 @@ CREATE TABLE IF NOT EXISTS near_dup_quarantine (
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_matched ON near_dup_quarantine(matched_memory_id);
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON near_dup_quarantine(status);
-""" + MEMORY_2_1_TABLES_DDL + MEMORY_LOCAL_TIER_EVENTS_DDL + MEMORY_GOVERNANCE_DDL
+""" + MEMORY_2_1_TABLES_DDL + ROUTE_SHADOW_DDL + MEMORY_LOCAL_TIER_EVENTS_DDL + MEMORY_GOVERNANCE_DDL
 
 # ============ SGME 2.0 迁移阶段 1：正式表与审计表 DDL（2026-11-04）============
 # 独立常量（照 DEMANDS_DDL 先例）：由 connect_memory 的 _migrate_2_0_tables 显式
@@ -1041,6 +1058,7 @@ def connect_memory(data_dir: str | Path | None = None) -> sqlite3.Connection:
     # 记忆九列与索引由上面的 _migrate_memory_2_0_columns 承载（架构 v1.1 修订：
     # 不另建 _migrate_memory_2_1_columns，避免同一份列清单两处漂移）。
     _migrate_2_1_tables(conn)
+    _migrate_route_shadow_table(conn)
     # 2026-11-30：本地档护栏事件台账（老库补表；新库同一条 DDL 真源）。
     _migrate_local_tier_events_table(conn)
     # T-473 / T-476（2026-12-02）：治理层三表（L1 沉淀指针 / 统一审计 / 迁移台账）。
@@ -2122,6 +2140,16 @@ def _migrate_governance_tables(conn: sqlite3.Connection) -> None:
     重复启动无副作用。表为 append-only 审计面，不做存量回填。
     """
     conn.executescript(MEMORY_GOVERNANCE_DDL)
+    conn.commit()
+
+
+def _migrate_route_shadow_table(conn: sqlite3.Connection) -> None:
+    """老库迁移（T-511🔴-2，2026-12-09）：建 route_shadow_daily + 无副作用。
+
+    与 `_migrate_2_1_tables` 同模式：单一 DDL 真源（``ROUTE_SHADOW_DDL``），
+    新库由 MEMORY_DDL 建、老库由本函数补；幂等（CREATE ... IF NOT EXISTS）。
+    """
+    conn.executescript(ROUTE_SHADOW_DDL)
     conn.commit()
 
 

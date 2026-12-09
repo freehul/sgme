@@ -288,12 +288,28 @@ def _dispatch_after_persist_safe(
     try:
         from sgme.engine import routing as routing_mod
 
-        routing_mod.dispatch_after_persist(
+        stats = routing_mod.dispatch_after_persist(
             getattr(refine_result, "memories", None) or [],
             mem_conn,
             cfg,
             file_id=getattr(refine_result, "file_id", None),
         )
+        # T-511🔴-2（审查 2026-12-09）：影子计数必须落盘。
+        # 此前这里丢弃了返回值，全仓无任何落点 → 设计文档写死的前置门槛
+        # 「shadow 不一致率 <10% 连续 3 天」（routing.py:141-142）无法计算。
+        # 只写有样本的批次（total>0）；落盘失败只 WARNING，不影响提炼主链。
+        try:
+            from sgme.data import route_shadow_dao
+
+            if isinstance(stats, dict) and int(stats.get("shadow_total") or 0) > 0:
+                route_shadow_dao.bump(
+                    mem_conn,
+                    total=int(stats.get("shadow_total") or 0),
+                    agree=int(stats.get("shadow_agree") or 0),
+                    mismatch=int(stats.get("shadow_mismatch") or 0),
+                )
+        except Exception as e2:  # noqa: BLE001——审计落盘失败不阻断
+            logger.warning("影子计数落盘失败（不影响提炼）: %s", e2)
     except Exception as e:  # noqa: BLE001
         logger.warning("三平面分流调用失败（不影响已落库记忆）: %s", e)
 
