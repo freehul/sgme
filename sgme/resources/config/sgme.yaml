@@ -31,6 +31,14 @@ refine:
   # 不依赖 agent 自觉调 refine/trigger，append 即提炼），两者差异是刻意取舍而非漂移；
   # 改这里或改生产值前请两边一起看。代码默认见 sgme/config.py::DEFAULT_REFINE_CONFIG。
   refine_on_append: false
+  # T-503（2026-12-09）：L1 单条消息硬切（修复类开关，默认开）。
+  # 旧实现对「单条 > chunk_size」的消息不切（cur 为空时判断短路），叠加「重叠无条件
+  # 保留上一条」→ 单块可达 10,300 字符 ≈ 9,360 token > 8,192 窗口 → HTTP 400 熔断。
+  # ⚠️ fail-closed 方向反转：非法值保持默认 true（修复生效）+ ERROR 日志，
+  # 绝不退回 false —— 那等于回到 400 事故行为。代码默认见 DEFAULT_REFINE_CONFIG。
+  hard_split:
+    enabled: true
+    overhead_chars: 200
   # 用户指定专用提炼 LLM（2026-08-18，T-53 免费托底）：
   # 显式 override 优先于 agent 声明（resolve.py 策略规则 1）——dsh agent 曾注册
   # agent_model=deepseek/deepseek-v4-flash 劫持提炼链（5279 次 deepseek 消耗），

@@ -1030,6 +1030,15 @@ DEFAULT_REFINE_CONFIG = {
     "chunk_replay_enabled": True,       # 失败块入队补跑；成功块照常提交、游标照常推进
     "chunk_replay_max_failures": 20,    # 单次入队上限；超过回退「整份阻断」保守路径
     "chunk_replay_max_attempts": 3,     # 单块补跑上限；达上限保留记录停止重试
+    # T-503（2026-12-09）：单条消息硬切（修复类开关，默认开）。
+    # 背景：旧实现对「单条 > chunk_size」的消息不切（cur 为空时判断短路），
+    # 连上「重叠无条件保留上一条」→ 单块可达 10,300 字符 ≈ 9,360 token > 8192 窗口 → 400 熔断。
+    # ⚠️ fail-closed 方向**反转**：非法配置值保持默认 True（修复生效）+ ERROR 日志，
+    # 绝不退回 False——那等于回到 400 事故行为（这是修复开关，不是灰度实验）。
+    "hard_split": {
+        "enabled": True,
+        "overhead_chars": 200,   # 每段给 [msg#] 头 / 格式化前缀留的余量（字符）
+    },
     "append_debounce_s": 300,           # append 联动去抖窗口（秒）：窗口内同文件只触发一次
     "append_min_new_messages": 20,      # 单次追加少于该条数不触发（交给 batch_scan）
     # E3 失败熔断（2026-11-05，B312 待办 1）：同一文件连续提炼失败达该次数 →
@@ -2396,6 +2405,25 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
     q_thr = user_cfg.get("queue_alert_threshold")
     if isinstance(q_thr, int) and not isinstance(q_thr, bool) and q_thr >= 1:
         base["queue_alert_threshold"] = q_thr
+    # T-503（2026-12-09）：单条硬切段。修复类开关 → fail-closed 方向反转：
+    # 非法值**保持默认 True**（修复继续生效）并打 ERROR，绝不退回 False（= 回到 400 事故行为）。
+    # base 是浅拷贝，嵌套 dict 先 deepcopy 再改（同 research_pass 先例）。
+    hs = user_cfg.get("hard_split")
+    if isinstance(hs, dict):
+        dst_hs = copy.deepcopy(base["hard_split"])
+        en = hs.get("enabled")
+        if isinstance(en, bool):
+            dst_hs["enabled"] = en
+        elif en is not None:
+            logger.error("refine.hard_split.enabled 非法（%r）→ 保持默认 True", en)
+        ov = hs.get("overhead_chars")
+        if isinstance(ov, int) and not isinstance(ov, bool) and ov >= 0:
+            dst_hs["overhead_chars"] = ov
+        elif ov is not None:
+            logger.error("refine.hard_split.overhead_chars 非法（%r）→ 保持默认 200", ov)
+        base["hard_split"] = dst_hs
+    elif hs is not None:
+        logger.error("refine.hard_split 应为 dict（得到 %s）→ 保持默认 True", type(hs).__name__)
     # T-439（2026-12-02）：调研类会话二次提取灰度段。新嵌套段不在合并白名单 →
     # sgme.yaml 里写了也会被静默丢弃（B121 系列同款缺陷）。逐键透传 + 范围校验；
     # base 是浅拷贝，嵌套 dict 先 deepcopy 再改，避免污染模块级默认值。

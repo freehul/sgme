@@ -840,7 +840,14 @@ def refine_file(
         bucket_ctx,
         l1_cfg.get("context_fit") or {},
     )
-    msg_chunks = l2_extraction.chunk_messages_by_turn(incremental, chunk_size=chunk_size)
+    msg_chunks = l2_extraction.chunk_messages_by_turn(
+        incremental,
+        chunk_size=chunk_size,
+        # T-503（2026-12-09）：单条硬切。修复类开关，默认开；非法配置在 config 层已
+        # 保底为 True（不在这里再判一次，避免两处口径漂移）。
+        hard_split=bool((refine_cfg.get("hard_split") or {}).get("enabled", True)),
+        overhead=int((refine_cfg.get("hard_split") or {}).get("overhead_chars", 200) or 200),
+    )
     conversations = [
         _format_conversation(chunk_msgs, file_id) for chunk_msgs in msg_chunks
     ]

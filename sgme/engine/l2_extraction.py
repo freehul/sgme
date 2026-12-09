@@ -1023,6 +1023,9 @@ def chunk_messages_by_turn(
     messages: list,
     chunk_size: int = 6000,
     min_chunk: int | None = None,
+    *,
+    hard_split: bool = True,
+    overhead: int = 200,
 ) -> list[list]:
     """按回合语义分块（2026-08-06 新增，替代纯长度切块）。
 
@@ -1070,38 +1073,155 @@ def chunk_messages_by_turn(
     # 纯 assistant/tool 会话（无 user 头）：按条数兜底
     has_user = any(getattr(m, "role", "") == "user" for m in messages)
     if not has_user:
-        return [messages[i:i + 20] for i in range(0, len(messages), 20)]
-
-    # 2. 区间自适应填充（不拆回合）
-    chunks: list[list] = []
-    cur_chunk: list = []
-    cur_size = 0
-    for turn in turns:
-        turn_size = _size(turn)
-        # 已到下界 且 当前块加不下这个回合（会超上界）→ 落块
-        if cur_chunk and cur_size >= min_chunk and cur_size + turn_size > chunk_size:
+        # T-503：兜底后**仍要过超限拆分**——旧实现这里直接 return，
+        # 无 user 的长会话（工具流水 / 子代理回执）整块绕过硬切、照样撑爆窗口。
+        chunks: list[list] = [messages[i:i + 20] for i in range(0, len(messages), 20)]
+    else:
+        # 2. 区间自适应填充（不拆回合）
+        chunks = []
+        cur_chunk: list = []
+        cur_size = 0
+        for turn in turns:
+            turn_size = _size(turn)
+            # 已到下界 且 当前块加不下这个回合（会超上界）→ 落块
+            if cur_chunk and cur_size >= min_chunk and cur_size + turn_size > chunk_size:
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_size = 0
+            cur_chunk.extend(turn)
+            cur_size += turn_size
+        if cur_chunk:
             chunks.append(cur_chunk)
-            cur_chunk = []
-            cur_size = 0
-        cur_chunk.extend(turn)
-        cur_size += turn_size
-    if cur_chunk:
-        chunks.append(cur_chunk)
 
-    # 3. 超限单回合独立成块（宁大勿碎）
+    # 3. 超限单块拆分（T-503：硬切 + 重叠修复；hard_split=False 逐字节回退旧实现）
     final: list[list] = []
     for c in chunks:
         size = _size(c)
         if size > chunk_size * 1.5:
-            # 超 1.5 倍：按消息边界切（带重叠），保底
-            final.extend(_split_oversized(c, chunk_size))
+            final.extend(
+                _split_oversized(c, chunk_size, hard_split=hard_split, overhead=overhead)
+            )
         else:
             final.append(c)
     return final
 
 
-def _split_oversized(messages: list, chunk_size: int) -> list[list]:
-    """超长块保底拆分：按消息边界切，块间重叠 1 条消息。"""
+#: T-503：单条消息硬切的分段标记（落在消息边界，不进记忆正文）
+_HARD_SPLIT_HEAD = "（接上块）…"
+_HARD_SPLIT_TAIL = "…（续下块）"
+
+#: 硬切时向前找标点的最大回溯窗口（字符）
+_HARD_SPLIT_BACKTRACK = 200
+
+#: 硬切段长下限（防病态 chunk_size 切成碎片）
+_HARD_SPLIT_MIN_SEG = 200
+
+
+def _fmt_size_one(m) -> int:
+    """单条消息格式化后字符数（与 ``chunk_messages_by_turn._size`` 同口径）。"""
+    header = (
+        f"[msg#{getattr(m, 'seq', '')}] {getattr(m, 'timestamp', '')} "
+        f"{getattr(m, 'role', '')}:"
+    )
+    return len(header) + 4 + len(getattr(m, "content", "") or "")
+
+
+def _hard_split_text(text: str, limit: int) -> list[str]:
+    """按字符切分单条超长消息（T-503 缺陷 A 的修法）。
+
+    - 优先在换行/句末标点处切（最多回溯 ``_HARD_SPLIT_BACKTRACK`` 字符）
+    - 首/末段各预留标记位，保证每段（含标记）≤ ``limit``
+    - **不丢字符**：去掉标记后拼接与原文逐字相等
+    """
+    text = text or ""
+    floor = _HARD_SPLIT_MIN_SEG * 2
+    limit = max(floor, int(limit or 0))  # 病态配置兜底，避免切成碎片
+    budget = max(_HARD_SPLIT_MIN_SEG, limit - len(_HARD_SPLIT_HEAD) - len(_HARD_SPLIT_TAIL))
+    out: list[str] = []
+    start, n = 0, len(text)
+    while start < n:
+        end = min(n, start + budget)
+        if end < n:
+            window_start = max(start, end - _HARD_SPLIT_BACKTRACK)
+            window = text[window_start:end]
+            cut = -1
+            for token in ("\n", "。", "！", "？", "；", ". ", "; "):
+                pos = window.rfind(token)
+                if pos >= 0:
+                    cut = max(cut, pos + len(token))
+            if cut > 0:
+                end = window_start + cut
+        seg = text[start:end]
+        if start > 0:
+            seg = _HARD_SPLIT_HEAD + seg
+        if end < n:
+            seg = seg + _HARD_SPLIT_TAIL
+        out.append(seg)
+        start = end
+    return out or [""]
+
+
+def _split_oversized(
+    messages: list,
+    chunk_size: int,
+    *,
+    hard_split: bool = True,
+    overhead: int = 200,
+) -> list[list]:
+    """超长块保底拆分（T-503 重写）。
+
+    ``hard_split=False`` → **逐字节回退**到旧实现（事故应急闸）。
+
+    开启时修两处：
+      - **缺陷 A**：单条消息格式化后 > ``chunk_size - overhead`` → 按字符硬切成多段，
+        每段独立成块（旧实现 ``cur`` 为空时判断短路，单条整条进块 → 撑爆窗口）
+      - **缺陷 B**：重叠只在「上一条 + 本条仍放得下」时保留
+        （旧实现无条件保留上一条，大条叠加使块体积再翻倍）
+
+    计量口径统一为**格式化后字符**（与 ``chunk_messages_by_turn._size`` 一致），
+    避免 raw/格式化两套口径差出来的「边界超限」。
+    """
+    if not hard_split:
+        return _split_oversized_legacy(messages, chunk_size)
+
+    overhead = max(0, int(overhead or 0))
+    limit = max(_HARD_SPLIT_MIN_SEG, chunk_size - overhead)
+    chunks: list[list] = []
+    cur: list = []
+    cur_size = 0
+    for m in messages:
+        text = getattr(m, "content", "") or ""
+        if len(text) > limit:
+            # 缺陷 A：单条超限 → 硬切。先落掉已累积的块（否则丢消息）
+            if cur:
+                chunks.append(cur)
+                cur, cur_size = [], 0
+            for seg in _hard_split_text(text, limit):
+                clone = copy.copy(m)
+                clone.content = seg
+                chunks.append([clone])
+            continue
+        one = _fmt_size_one(m)
+        if cur and cur_size + one > chunk_size:
+            chunks.append(cur)
+            last = cur[-1]
+            last_one = _fmt_size_one(last)
+            if last_one + one <= chunk_size:
+                cur, cur_size = [last], last_one  # 放得下才重叠
+            else:
+                cur, cur_size = [], 0
+        cur.append(m)
+        cur_size += one
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _split_oversized_legacy(messages: list, chunk_size: int) -> list[list]:
+    """旧实现（2026-12-09 之前）：raw 计量 + 无条件重叠。
+
+    仅作 ``hard_split=False`` 的逐字节回退闸保留（T-503 应急开关），**勿新增调用**。
+    """
     chunks: list[list] = []
     cur: list = []
     cur_size = 0
