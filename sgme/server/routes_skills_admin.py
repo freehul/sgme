@@ -235,6 +235,8 @@ def _legacy_hub(request: Request):
 def _legacy_hub_fallback(request: Request, action: str):
     """命中旧 hub 回退：记 WARNING + 计数（T-467），再返回 hub 实例。
 
+    覆盖写/删（routes_skills_admin）与 admin GET 单技能（routes_admin，
+    T-468：skills_conn=None 的老部署）三类入口，共用同一计数与告警口径。
     迁移截止：``skills.source_dirs`` 配置到位后本分支删除（D-97 已冻结 skills-hub）。
     """
     global _LEGACY_HUB_FALLBACK_COUNT

@@ -1686,6 +1686,12 @@ def skills_list(
     }
 
 
+# ---------- GET /v1/admin/skills/{name}（T-468：库优先，与 MCP skill_get 同源） ----------
+
+# 技能域日志口径与 routes_skills / routes_skills_admin 同 logger（sgme.server.skills）
+_skills_logger = logging.getLogger("sgme.server.skills")
+
+
 @router.get("/v1/admin/skills/{name}")
 def skills_get(
     name: str,
@@ -1696,8 +1702,41 @@ def skills_get(
 
     - 成功 → 200 + ``{"name": "...", "content": "..."}``
     - 技能名非法 → 400；技能不存在 → 404
+
+    T-468（D-97 读全走库残留）：正文改走 ``operations.skills.skill_get``
+    **库优先**——与 MCP ``skill_get``、``GET /v1/skills/{name}`` 同一数据源，
+    结束「admin 读 hub 扫盘 / MCP 读库」分裂。库未命中回退扫盘并留 WARNING；
+    raw 指纹漂移原样透出 ``ERR_SKILL_RAW_DRIFT``（拒绝服务，不吞成 404）。
     """
-    hub = _get_skills_hub(request)
+    skills_conn = getattr(request.app.state, "skills_conn", None)
+    if skills_conn is not None:
+        from sgme.operations.skills import skill_get as get_skill_operation
+
+        cfg = request.app.state.cfg or {}
+        wiki_conn = getattr(request.app.state, "wiki_conn", None)
+        # 库优先可观测性：库内未命中（将回退扫盘）留 WARNING——库与磁盘不同步
+        # 是需要人工介入的状态，不能静默（与写侧 T-467 回退告警同口径）
+        try:
+            from sgme.data import skills_dao
+
+            if skills_dao.get_skill(skills_conn, name) is None:
+                _skills_logger.warning(
+                    "技能 %s 库内未命中，GET /v1/admin/skills 回退扫盘"
+                    "（skills.db 与磁盘可能不同步，请核查 sync_index）",
+                    name,
+                )
+        except Exception:  # 库读取异常不拦读侧：操作层兜底回退扫盘（见下，不 500）
+            pass
+        data = run_operation(
+            get_skill_operation, cfg, wiki_conn, name=name, skills_conn=skills_conn
+        )
+        # 响应契约保持 {"name", "content"}（UI getSkill / 存量脚本只消费这两键）
+        return {"name": data["name"], "content": data["content"]}
+    # 技能模块未启用（老部署：skills_hub map 模式，source_dirs 未迁移到位）→
+    # 旧 hub 回退（T-467 同款 WARNING + 进程内计数）；迁移收口后随 _legacy_hub 删除
+    from sgme.server.routes_skills_admin import _legacy_hub_fallback
+
+    hub = _legacy_hub_fallback(request, f"GET {name}")
     try:
         content = hub.get_skill(name)
     except ValueError as e:
