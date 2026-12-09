@@ -226,9 +226,10 @@ def dispatch_after_persist(
 
     # targets 保持 2.0 口径（skill_candidate / wiki_candidate）——``candidates``
     # 统计含义不变（存量排空后随 _HANDLED_ROUTES 一并删除）；
-    # 2.1 D-36：route=skill 的提名指针单独收集（见 nomination_targets），
-    # route=constraint 不做特殊派发：铁律由调用端写入自己的 rules/agent 配置
-    # （§2.5 约束层独立，SGME 只存记忆）。
+    # 2.1 D-36：route=skill 的提名指针单独收集（见 nomination_targets）。
+    # 2.1 目标收缩（D-98，2026-12-09）：convention 已改落 memory、procedural 改判空，
+    # route=constraint / route=skill 新产出不会再有——此处对它们不做特殊派发，
+    # 仅为存量行兼容（存量排空后随 _HANDLED_ROUTES 一并删）。
     targets = [
         m for m in memories
         if isinstance(m, dict) and m.get("route") in _HANDLED_ROUTES and m.get("memory_id")

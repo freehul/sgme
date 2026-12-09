@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""tests/test_route_rules.py：零 LLM 六值路由判定（2.1 WP3，方案 §2.1/§2.4/§3.4）。
+"""tests/test_route_rules.py：零 LLM 路由判定（2.1 WP3 + 2026-12-09 目标收缩 D-98）。
 
 验收：
-1. §2.4 联合查表 9 种合法组合逐条断言（semantic/episodic × 4 scope + procedural+none）
-   + convention×user/agent → constraint
-2. ideas 标签 / 想法类型 → PENDING_ROUTE（G-B3：不许 discard）
-3. 非法组合（procedural+user）→ PENDING_ROUTE（不猜）
-4. Q2 形态判据：方法=步骤连接词/可执行动作；经历=第一人称+时间锚；事实=事实句式 → wiki
-5. D21-29：discard 只认冻结四类；助手科普 / raw 产物超出四类 → PENDING_ROUTE
-6. 第四类 discard：四条判据全不命中才 discard；任一命中（URL/路径）→ PENDING_ROUTE
-7. D21-28 联合查表：convention 只允许 user/agent/project；convention/procedural+none 不落 Skill
+1. **10 格联合查表逐条断言**（semantic/episodic/convention × 4 scope；state 不落长期）
+2. **2.1 目标收缩**：`semantic+none` / `procedural+none` → 空（`no_person_subject`，
+   原 wiki / skill）；`convention + user/agent/project` → memory（原 constraint）；
+   形态启发式的方法 / 事实句式 / 助手科普同样判空
+3. ideas 标签 / 想法类型 → PENDING_ROUTE（G-B3：不许 discard）
+4. 非法组合（procedural+user）→ PENDING_ROUTE（不猜）
+5. 经历判据：第一人称 + 时间锚 → memory（G-B1 无主经历例外）
+6. D21-29：discard 只认登记来源（现五类）；raw 产物超出登记范围 → PENDING_ROUTE
+7. 第四类 discard：四条判据全不命中才 discard；任一命中（URL/路径）→ PENDING_ROUTE
 8. 非法输入不抛（None / 非字典 / 空正文 → PENDING_ROUTE）
+9. **收缩总闸**：技术内容（命令 / 端口 / 部署步骤 / 报错 / 技术事实）不得产出
+   wiki / skill / constraint 三者中的任何一个
 """
 
 from __future__ import annotations
@@ -33,13 +36,13 @@ def test_semantic_user_agent_project_all_memory():
         assert reason == "semantic_bound" and 0.0 < conf <= 1.0
 
 
-def test_semantic_none_wiki():
-    """semantic 不绑情境 → wiki（脱离情境的事实归知识库）。"""
+def test_semantic_none_discards_no_person_subject():
+    """2.1 收缩（D-98）：semantic 不绑情境 = 技术事实，无人主体 → 空（原 wiki）。"""
     route, reason, _ = decide_route({
         "type": "semantic", "scope": "none",
         "content": "SQLite 的 WAL 模式指的是一种并发日志机制",
     })
-    assert route == "wiki" and reason == "semantic_none"
+    assert route == "discard" and reason == "no_person_subject"
 
 
 def test_episodic_all_scopes_memory():
@@ -52,23 +55,23 @@ def test_episodic_all_scopes_memory():
         assert route == "memory", (scope, reason)
 
 
-def test_procedural_none_skill():
-    """procedural+none → skill（D-36：方法归属 → 提名指针的判定入口）。"""
+def test_procedural_none_discards_no_person_subject():
+    """2.1 收缩（D-98）：procedural+none = 技术方法 → 空（原 skill）。"""
     route, reason, _ = decide_route({
         "type": "procedural", "scope": "none",
         "content": "先备份再迁移，最后重启服务并确认状态正常",
     })
-    assert route == "skill" and reason == "procedural_none"
+    assert route == "discard" and reason == "no_person_subject"
 
 
-def test_convention_user_agent_constraint():
-    """convention 绑情境 → constraint（Q1a：铁律独立层，§2.5）。"""
-    for scope in ("user", "agent"):
+def test_convention_user_agent_memory():
+    """2.1 收缩（D-98）：convention 绑情境 → memory（原 constraint；不写 agent 配置）。"""
+    for scope in ("user", "agent", "project"):
         route, reason, _ = decide_route({
             "type": "convention", "scope": scope,
             "content": "所有回复必须用中文",
         })
-        assert route == "constraint" and reason == "convention_bound"
+        assert route == "memory" and reason == "convention_bound", scope
 
 
 def test_procedural_bound_is_illegal_combo_pending():
@@ -82,36 +85,36 @@ def test_procedural_bound_is_illegal_combo_pending():
 
 # ---------- D21-28：类型轴 + scope 联合查表（有 type 时以表为准，不被启发式插队） ----------
 
-def test_convention_bound_never_skill():
-    """约束层独立：convention 绑情境时即便带步骤词也只进 Constraint，不进 Skill。"""
+def test_convention_bound_never_skill_or_constraint():
+    """convention 绑情境时即便带步骤词也只进 memory——既不进 Skill，也不再生 constraint。"""
     route, reason, _ = decide_route({
         "type": "convention", "scope": "user",
         "content": "改代码前先给我列文件清单，然后再动手",
     })
-    assert route == "constraint" and reason == "convention_bound"
+    assert route == "memory" and reason == "convention_bound"
 
 
 def test_convention_none_is_illegal_combination():
-    """convention 只允许 user/agent/project；scope=none → 非法组合，不猜（§2.4 12 格表）。"""
+    """convention 只允许 user/agent/project；scope=none → 非法组合，不猜（10 格表）。"""
     for content in ("所有回复必须用中文", "改代码前先给我列文件清单"):
         route, reason, _ = decide_route({"type": "convention", "content": content})
         assert route == PENDING_ROUTE and reason == "illegal_combination", content
 
 
-def test_procedural_none_skill_by_table():
-    """procedural+none → Skill（查表直判，不依赖步骤词命中）。"""
+def test_procedural_none_discards_by_table():
+    """2.1 收缩：procedural+none 查表直判为空（不依赖步骤词命中，原 skill）。"""
     route, reason, _ = decide_route({
         "type": "procedural", "scope": "none", "content": "git rebase 冲突处理",
     })
-    assert route == "skill" and reason == "procedural_none"
+    assert route == "discard" and reason == "no_person_subject"
 
 
-def test_semantic_none_wiki_by_table():
-    """semantic+none → wiki（查表直判，不依赖事实句式命中）。"""
+def test_semantic_none_discards_by_table():
+    """2.1 收缩：semantic+none 查表直判为空（不依赖事实句式命中，原 wiki）。"""
     route, reason, _ = decide_route({
         "type": "semantic", "scope": "none", "content": "深色模式对眼睛更友好",
     })
-    assert route == "wiki" and reason == "semantic_none"
+    assert route == "discard" and reason == "no_person_subject"
 
 
 def test_episodic_none_memory_by_table():
@@ -141,11 +144,11 @@ def test_idea_type_2_0_alias_goes_pending():
 # ---------- 2.0 七值兼容 / state / 旧标签 ----------
 
 def test_2_0_types_compat():
-    """2.0 七值别名归一：约束→constraint（绑情境）、事实→wiki（不绑情境）。"""
+    """2.0 七值别名归一：约束→memory（绑情境）、事实→空（不绑情境，原 wiki）。"""
     route, _, _ = decide_route({"type": "约束", "scope": "user", "content": "提交前必须跑测试"})
-    assert route == "constraint"
-    route, _, _ = decide_route({"type": "事实", "content": "Redis 属于内存数据库"})
-    assert route == "wiki"
+    assert route == "memory"
+    route, reason, _ = decide_route({"type": "事实", "content": "Redis 属于内存数据库"})
+    assert route == "discard" and reason == "no_person_subject"
 
 
 def test_state_discard():
@@ -162,10 +165,10 @@ def test_legacy_project_tags_route_project():
 
 # ---------- Q2 形态判据（类型轴缺失的兜底） ----------
 
-def test_method_form_by_step_words():
-    """方法判据=步骤连接词（无类型轴 → skill）。"""
+def test_method_form_discards_no_person_subject():
+    """方法判据（步骤连接词）+ 无类型轴 → 空（2.1 收缩，原 skill）。"""
     route, reason, _ = decide_route({"content": "先停服务，然后改配置，再启动，最后验证日志"})
-    assert route == "skill" and reason == "procedural_form"
+    assert route == "discard" and reason == "no_person_subject"
 
 
 def test_episodic_form_first_person_plus_time_anchor():
@@ -174,21 +177,21 @@ def test_episodic_form_first_person_plus_time_anchor():
     assert route == "memory" and reason == "episodic_form"
 
 
-def test_fact_form_wiki():
-    """事实句式（表示/是/属于）→ wiki。"""
+def test_fact_form_discards_no_person_subject():
+    """事实句式（表示/是/属于）+ 无第一人称 → 空（2.1 收缩，原 wiki）。"""
     route, reason, _ = decide_route({"content": "HTTP 404 表示资源不存在"})
-    assert route == "wiki" and reason == "fact_form"
+    assert route == "discard" and reason == "no_person_subject"
 
 
 # ---------- D21-29：discard 只认冻结四类，超出一律 PENDING_ROUTE ----------
 
-def test_assistant_lecture_goes_pending_not_discard():
-    """助手主动科普超出冻结四类 → PENDING_ROUTE（D21-29，不许自造 discard 来源）。"""
+def test_assistant_lecture_discards_no_person_subject():
+    """2.1 收缩（D-98）：助手主动科普 = 无人主体的技术内容 → 空（原 PENDING）。"""
     route, reason, _ = decide_route({
         "speaker": "assistant",
         "content": "Redis 是一种内存键值数据库，通常用作缓存层",
     })
-    assert route == PENDING_ROUTE and reason == "assistant_lecture_pending_route"
+    assert route == "discard" and reason == "no_person_subject"
 
 
 def test_assistant_first_person_not_lecture():
@@ -210,12 +213,13 @@ def test_raw_artifact_goes_pending_not_discard():
         assert route == PENDING_ROUTE and reason == "raw_artifact_pending_route", content
 
 
-def test_discard_reasons_are_within_frozen_four():
-    """机器锁：任何 discard 的 route_reason 必须落在冻结四类内（D21-29）。"""
+def test_discard_reasons_registry():
+    """机器锁：discard 来源登记表 = 五类（D21-29 四类 + 2.1 收缩新增 no_person_subject）。"""
     from sgme.engine.route_rules import DISCARD_REASONS
 
     assert DISCARD_REASONS == frozenset({
         "state_not_longterm", "forget_request", "near_duplicate", "no_information",
+        "no_person_subject",
     })
     samples = [
         {"type": "state", "content": "这次临时用了 curl 而不是 python"},
@@ -333,3 +337,37 @@ def test_route_values_are_within_frozen_six():
     for item in samples:
         route, _, _ = decide_route(item)
         assert route in ROUTE_VALUES or route == PENDING_ROUTE
+
+
+# ---------- 2.1 目标收缩总闸（D-98 验收） ----------
+
+def test_tech_content_never_produces_wiki_skill_or_constraint():
+    """收缩总闸：技术内容（命令/端口/部署/报错/技术事实）不得产出 wiki / skill / constraint。
+
+    这是 T-509 的核心验收——三条旧去向在 2.1 目标收缩后必须一次都不出现。
+    """
+    tech_samples = [
+        {"content": "uvicorn 跑在 9119 端口"},
+        {"content": "先跑 compose config 再切版本，最后重启容器"},
+        {"content": "docker compose up -d 之后健康检查返回 200"},
+        {"content": "Traceback (most recent call last):\n  File \"app.py\", line 3"},
+        {"type": "semantic", "scope": "none", "content": "sqlite-vec 是一种向量检索扩展"},
+        {"type": "procedural", "scope": "none", "content": "pip install -r requirements.txt"},
+        {"speaker": "assistant", "content": "LM Studio 是一种本地推理服务"},
+    ]
+    for item in tech_samples:
+        route, reason, _ = decide_route(item)
+        assert route not in ("wiki", "skill", "constraint"), (item, route, reason)
+
+
+def test_person_content_still_produces_memory():
+    """收缩不误伤：技术语境里关于这个人的价值观 / 经历 / 要求，仍落 memory（10 格表）。"""
+    person_samples = [
+        {"type": "semantic", "scope": "user", "content": "他在 SGME 里坚持原件不删"},
+        {"type": "episodic", "scope": "user", "content": "他上次部署踩了 pyc 缓存那个坑，折腾到半夜"},
+        {"type": "convention", "scope": "user", "content": "他要求必须先报方案再动手"},
+        {"content": "我今天把数据库搞挂了"},
+    ]
+    for item in person_samples:
+        route, reason, _ = decide_route(item)
+        assert route == "memory", (item, route, reason)

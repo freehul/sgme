@@ -7,40 +7,54 @@
 
 - 零 LLM：全部判据都是字符级/正则级可执行规则（S-1 修复——第四类 discard 必须规则可判，
   不许模型「感觉没价值」）；
-- 六值 route：``memory / wiki / skill / project / discard / constraint``（附录 E-2），
+- 六值 route 枚举：``memory / wiki / skill / project / discard / constraint``（附录 E-2）；
+  **2.1 目标收缩后新产出只用 ``memory`` / ``discard`` / ``project`` / ``PENDING_ROUTE``**，
+  其余三值保留枚举只为历史数据可读；
   外加哨兵 ``PENDING_ROUTE``——判不了的一律进人工分类队列（routing_inbox，
   pending_kind='route'），**绝不静默丢，也绝不猜**（G-B3：ideas 创意类已定案「不猜交人工」）；
-- 判定顺序固定为 Q1（绑情境？）→ Q1a（约束类？）→ Q2（形态：事实/方法/经历）→
-  Q3（谁保证：助手科普 / raw 产物 → discard），与方案 §2.1 唯一流程一一对应。
+- 判定顺序：S0 遗忘 → 非法输入 → state → raw 产物 → 项目 → 绑情境（Q1）→ 不绑情境（Q2）→ 兜底。
 
-判定树（伪代码）
-----------------
+2.1 目标收缩（2026-12-09 用户定稿）
+-----------------------------------
+判定只回答一个问题：**这段内容里有没有「关于这个人」的事实**。有 → ``memory``；没有 → 空
+（``discard`` / ``no_person_subject``）。判据是「主体是不是人」，不是「内容是不是技术」——
+技术语境里的价值观 / 经历 / 对 agent 的要求（convention）照样提炼，纯技术事实与方法一律判空。
+
+``wiki`` / ``skill`` / ``constraint`` 三个去向**新产出不再产生**（枚举保留，仅为历史数据可读）；
+技术沉淀改由用户在该会话显式触发（agent 调 ``wiki_page_add`` / ``skill_put``），
+不再由提炼模型分流与提名（D-99）。
+
+⚠️ 本层只拿得到 ``(type, scope)``，拿不到「主体是不是人」的信号——真正的拦截主力是提示词
+（v032 / v033）；规则层是兜底，按「技术内容的典型 (type, scope) 组合」判空。
+
+判定树（伪代码，2.1 目标收缩后）
+-------------------------------
 ::
 
     decide_route(item):
         content 为空 / item 非法                → PENDING_ROUTE
         ① ideas 标签 或 type=想法/idea          → PENDING_ROUTE idea_requires_user   # 不许 discard
-        ② type=state（一次性中间态）            → discard state_not_longterm（§3.4 冻结四类之一；
-                                                   T-488 卡模式开时改判 memory state_stream，TTL 7d）
+        ② type=state（一次性中间态）            → discard state_not_longterm
+                                                   （T-488 卡模式开时改判 memory state_stream，TTL 7d）
         ③ Q3 raw 产物：命令行 / 报错栈 / 代码原文 → PENDING_ROUTE raw_artifact_pending_route
                                                   （D21-29：超出冻结四类，不得自造 discard）
         ④ 旧标签 projects/tasks / 项目类型      → project project_status（§10.2 矩阵）
         ⑤ Q1 绑情境（scope ∈ user/agent/project 或「我的…」self 归属）：
-              type=convention / 约束·习惯       → constraint（Q1a，§2.5 铁律独立层）
-              type=procedural                   → PENDING_ROUTE illegal_combination（§2.4 非法组合不猜）
+              type=convention / 约束·习惯       → memory（2.1 收缩：原 constraint，不写 agent 配置）
+              type=procedural                   → PENDING_ROUTE illegal_combination（非法组合不猜）
               type=semantic / episodic          → memory
-              type 缺失（2.0 存量）：约束措辞 → constraint；时间锚 → memory；其余 → memory
-          # 绑情境的事实/属性一律 memory（§2.4 查表：semantic+user/agent/project → Memory）
-        ⑥ Q2 不绑情境 → 有 type_axis 时先按 §2.4 联合查表直判：
-              semantic  + none                  → wiki（semantic_none）
+              type 缺失（2.0 存量）：约束措辞 → memory；时间锚 → memory；其余 → memory
+          # 绑情境的事实/属性/要求一律 memory（10 格表：semantic/episodic/convention × 三 scope）
+        ⑥ Q2 不绑情境 → 有 type_axis 时先按联合查表直判：
+              semantic  + none                  → discard no_person_subject（2.1 收缩：原 wiki）
               episodic  + none                  → memory episodic（episodic_none，G-B1 例外）
-              procedural+ none                  → skill（procedural_none）
-              convention+ none                  → PENDING_ROUTE illegal_combination（12 格表无此格）
-          # 类型轴缺失（2.0 存量）才走形态启发式（N-4 优先级：经历 > 方法 > 事实）：
+              procedural+ none                  → discard no_person_subject（2.1 收缩：原 skill）
+              convention+ none                  → PENDING_ROUTE illegal_combination（10 格表无此格）
+          # 类型轴缺失（2.0 存量）才走形态启发式（优先级：经历 > 方法/科普 > 事实）
               第一人称 + 时间锚                  → memory episodic（G-B1 无主经历例外）
-              步骤连接词 / 可执行动作 / 可验证产出 → skill（§5.4 方法判据）
-              助手主动科普（未回答用户提问）      → PENDING_ROUTE assistant_lecture_pending_route
-              事实句式（是/属于/指的是…）        → wiki（fact_form）
+              步骤连接词 / 可执行动作 / 可验证产出 → discard no_person_subject（2.1 收缩：原 skill）
+              助手主动科普（未回答用户提问）      → discard no_person_subject（2.1 收缩：原 PENDING）
+              事实句式（是/属于/指的是…）        → discard no_person_subject（2.1 收缩：原 wiki）
         ⑦ 第四类 discard（无信息量块，§3.4 用户裁定②）：
               四条判据【全不命中】才 discard：①第一人称代词 ②系动词（是/有/在/会/能）
               ③步骤连接词（先/再/然后/最后）④URL 或文件路径；
@@ -53,8 +67,8 @@
 两轴并存期 ``type_axis`` 优先。scope 只认 2.1 四值（user/agent/project/none），
 2.0 存量无 scope → 按「不绑情境」走 Q2 形态判定。
 
-§2.4 联合查表示例（9 种合法组合 + PENDING + 兜底）
---------------------------------------------------
+10 格联合查表示例（+ PENDING + 兜底；2.1 目标收缩后）
+------------------------------------------------------
     >>> decide_route({"type": "semantic",   "scope": "user",    "content": "用户喜欢深色主题"})[0]
     'memory'
     >>> decide_route({"type": "semantic",   "scope": "agent",   "content": "我倾向用简洁的回复风格"})[0]
@@ -62,7 +76,7 @@
     >>> decide_route({"type": "semantic",   "scope": "project", "content": "SGME 的 /data 目录挂载在独立磁盘上"})[0]
     'memory'
     >>> decide_route({"type": "semantic",   "scope": "none",    "content": "SQLite 的 WAL 模式指的是一种日志机制"})[0]
-    'wiki'
+    'discard'          # 2.1 收缩：原 wiki → 空（技术事实，无人主体）
     >>> decide_route({"type": "episodic",   "scope": "user",    "content": "用户上次因为空库踩过坑"})[0]
     'memory'
     >>> decide_route({"type": "episodic",   "scope": "agent",   "content": "我今天被骂了一次"})[0]
@@ -72,11 +86,11 @@
     >>> decide_route({"type": "episodic",   "scope": "none",    "content": "那次事故当时我们只能整夜回滚"})[0]
     'memory'
     >>> decide_route({"type": "procedural", "scope": "none",    "content": "先备份再迁移，最后重启服务验证"})[0]
-    'skill'
+    'discard'          # 2.1 收缩：原 skill → 空（技术方法，无人主体）
     >>> decide_route({"type": "convention", "scope": "user",    "content": "所有回复必须用中文"})[0]
-    'constraint'
+    'memory'           # 2.1 收缩：原 constraint → memory（不写 agent 配置）
     >>> decide_route({"type": "convention", "scope": "agent",   "content": "所有 agent 一律不得跳过测试提交"})[0]
-    'constraint'
+    'memory'
     >>> decide_route({"tags": ["ideas"], "content": "做一个自动浇花的机器人"})[0]
     'PENDING_ROUTE'
     >>> decide_route({"type": "procedural", "scope": "user",    "content": "先备份再迁移"})[0]
@@ -103,6 +117,10 @@ DISCARD_REASONS: frozenset[str] = frozenset({
     "forget_request",       # 来源 2：用户明确要求忘记（S0，T-472 已接线）
     "near_duplicate",       # 来源 3：近重复且被隔离（相似度 ≥0.92 且主条存在）
     "no_information",       # 来源 4：无信息量块（四条字符级判据全不命中）
+    # 来源 5（2.1 目标收缩，2026-12-09 / D-98）：没有「关于这个人」的主体——
+    # 技术事实与方法一律判空。主力拦截在提示词（v032/v033），本层按 (type, scope)
+    # 典型组合兜底：semantic+none / procedural+none，以及形态启发式的事实/方法/科普形态。
+    "no_person_subject",
 })
 
 # ---------- 类型轴归一（双轴并存期：2.1 type_axis 优先，2.0 七值兼容） ----------
@@ -426,7 +444,9 @@ def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, f
     if bound_scope is not None:
         # Q1a：约束 / 规则类 → constraint（§2.5：铁律独立层，不进记忆池不进技能库）
         if type_axis == "convention":
-            return ("constraint", "convention_bound", 0.95)
+            # 2.1 收缩（D-98）：对 agent 的要求落 Memory，不写 agent 配置
+            # （决策 4：由模型判定，不让用户手工配）
+            return ("memory", "convention_bound", 0.95)
         if type_axis == "procedural":
             # §2.4：非法组合（procedural+user/agent/project）直接拒绝，不猜
             return (PENDING_ROUTE, "illegal_combination", 0.5)
@@ -436,7 +456,8 @@ def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, f
             return ("memory", "episodic_bound", 0.95)
         # 类型轴缺失（2.0 存量）：按内容判据兜底；绑情境的事实/属性一律 memory
         if any(m in content for m in _CONSTRAINT_MARKS):
-            return ("constraint", "convention_markers_bound", 0.8)
+            # 2.1 收缩（D-98）：约束措辞同样是「关于这个人」的要求 → memory
+            return ("memory", "convention_markers_bound", 0.8)
         if _TIME_ANCHOR_RE.search(content):
             return ("memory", "episodic_bound_form", 0.8)
         return ("memory", "semantic_bound_form", 0.8)
@@ -444,13 +465,14 @@ def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, f
     # ⑥ 不绑情境：有 2.1 type 时先按 §2.4 联合查表直判（类型轴优先于形态启发式）。
     #    D21-28：convention 只允许 user/agent/project，与 none 组合是非法格，不猜。
     if type_axis == "semantic":
-        return ("wiki", "semantic_none", 0.9)
+        # 2.1 收缩（D-98）：不绑情境的事实 = 无人主体的技术内容 → 空（原 wiki）
+        return _discard("no_person_subject", 0.9)
     if type_axis == "episodic":
         # G-B1：无主经历例外，episodic 允许 scope=none 落 memory（记 source_ref）
         return ("memory", "episodic_none", 0.9)
     if type_axis == "procedural":
-        # §2.4：procedural+none → Skill（方法归属 → 提名指针），不依赖步骤词命中
-        return ("skill", "procedural_none", 0.9)
+        # 2.1 收缩（D-98）：可复用方法 = 技术方法，无人主体 → 空（原 skill；技能靠用户显式沉淀）
+        return _discard("no_person_subject", 0.9)
     if type_axis == "convention":
         return (PENDING_ROUTE, "illegal_combination", 0.5)
 
@@ -459,12 +481,14 @@ def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, f
         # G-B1：无主经历例外，episodic 允许 scope=none 落 memory（记 source_ref）
         return ("memory", "episodic_form", 0.8)
     if _is_procedural_form(content):
-        return ("skill", "procedural_form", 0.8)
+        # 2.1 收缩（D-98）：形态判据命中的方法同属技术内容 → 空（原 skill）
+        return _discard("no_person_subject", 0.8)
     if _is_assistant_lecture(item, content):
-        # D21-29：助手科普不属于冻结四类 → PENDING_ROUTE，不许自造 discard 来源
-        return (PENDING_ROUTE, "assistant_lecture_pending_route", 0.6)
+        # 2.1 收缩（D-98）：助手主动科普 = 无人主体的技术内容 → 空（原 PENDING，不再灌 inbox）
+        return _discard("no_person_subject", 0.8)
     if _is_fact_form(content):
-        return ("wiki", "fact_form", 0.8)
+        # 2.1 收缩（D-98）：事实句式且无第一人称主体 → 空（原 wiki）
+        return _discard("no_person_subject", 0.8)
 
     # ⑧ 第四类 discard（无信息量块）：四条全不命中才 discard，任一命中 → PENDING_ROUTE
     #    （§3.4 用户裁定②：判不了的一律 PENDING_ROUTE，不许 discard）
