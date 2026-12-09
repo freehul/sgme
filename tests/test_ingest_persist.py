@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import time
 
@@ -221,7 +222,13 @@ def test_ingest_route_persists_task(client, monkeypatch):
     row = ingest_dao.get_task(conn, task_id)
     assert row is not None
     assert row["source_type"] == "text"
-    assert row["source_ref"] == "持久化测试材料"
+    # T-470①：text 类型 source_ref 落内容指纹（sha256 前 16 位 + 字节数），不再整段正文
+    content = "持久化测试材料"
+    assert row["source_ref"] == (
+        f"text:{hashlib.sha256(content.encode('utf-8')).hexdigest()[:16]}"
+        f":{len(content.encode('utf-8'))}"
+    )
+    assert "持久化测试材料" not in row["source_ref"]
     assert row["title"] == "持久化标题"
     assert row["status"] in ("queued", "done")  # 线程可能已推进，但行必须已存在
 

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 from ipaddress import (
     IPv4Address,
     IPv4Network,
@@ -20,6 +21,7 @@ from ipaddress import (
     ip_network,
 )
 from typing import Any
+from urllib.parse import urlsplit
 
 # 本机回环来源集合：真实回环地址 + Starlette TestClient 的固定 client host
 # （"testclient" 是测试基座的主机名，非网络来源——放行它保证「默认 key + 本机开发」
@@ -207,4 +209,85 @@ def parse_trusted_proxies(raw: list[str] | None) -> list[IPv4Network | IPv6Netwo
             out.append(ip_network(t, strict=False))
         except ValueError:
             continue
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 出处（provenance）校验（T-470②：wiki 页写入 source_url / source_file 收窄）
+#
+# 落点理由：operations/wiki.create_page 是 HTTP（POST /v1/wiki/pages）与 MCP
+# （wiki_page_add）共用的统一操作层，校验落这里两入口同时生效；net_guard 是
+# 零内部依赖的纯叶子，operations 引它不破坏模块边界（扩展模块 refinery
+# 不可作核心依赖，故不复用其私有 _is_blocked_ip，在此立公共真源）。
+#
+# 已知缺口（有意不做）：主机名（非 IP 字面量）解析到内网 IP 的检测需要 DNS，
+# 写路径不做网络 I/O——该 URL 若被实拉，refinery.validate_url_target 在拉取
+# 前会再做一次带 DNS 的完整校验（纵深防御）。
+# ---------------------------------------------------------------------------
+
+
+def is_intranet_ip(host: str) -> bool:
+    """IP 字面量是否落在非公网段（私网 / 回环 / link-local / 保留 / 组播 / 未指定 / 云元数据）。
+
+    IPv4-mapped IPv6（``::ffff:127.0.0.1``）先归一化为纯 IPv4，防绕过。
+    解析失败（主机名等）→ False：主机名的内网判定需 DNS，写路径不做（见本节缺口）。
+    """
+    try:
+        ip = ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+
+
+def check_source_url(url: str) -> str:
+    """出处 URL 校验：仅 http/https；禁内网 IP 字面量段；禁 localhost 系主机名。
+
+    返回归一化 URL（scheme/host 小写、path 与显式端口保留；无 path 时补 ``/``）。
+    非法 → ValueError（operations 层映射为 InvalidArgs → 入口 422）。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("source_url 不能为空")
+    try:
+        parts = urlsplit(raw)
+        scheme = (parts.scheme or "").lower()
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError as e:
+        raise ValueError(f"source_url 格式非法: {e}") from e
+    if scheme not in ("http", "https"):
+        raise ValueError(f"source_url 仅允许 http/https 协议，收到: {scheme or '(无)'}")
+    if not host:
+        raise ValueError("source_url 缺少主机名")
+    h = host.lower().rstrip(".")
+    if h == "localhost" or h.endswith(".localhost"):
+        raise ValueError(f"source_url 禁止 localhost 主机名: {host}")
+    if is_intranet_ip(host):
+        raise ValueError(f"source_url 禁止内网地址: {host}")
+    if ":" in host:  # IPv6 字面量补方括号
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port else host
+    return f"{scheme}://{netloc}{parts.path or '/'}"
+
+
+def normalize_source_file(path: str) -> str:
+    """出处本地路径归一化：拒绝绝对路径 / 盘符 / UNC / ``..`` 段。
+
+    归一化口径：反斜杠→正斜杠、折叠 ``.`` 段与空段（``a/./b.md`` → ``a/b.md``）。
+    保留相对目录层级（比 ingest 路径的 basename-only 口径保留更多溯源信息）。
+    非法 → ValueError（operations 层映射为 InvalidArgs → 入口 422）。
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        raise ValueError("source_file 不能为空")
+    if raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError(f"source_file 拒绝绝对路径/盘符: {raw}")
+    segs = [s for s in raw.replace("\\", "/").split("/") if s not in ("", ".")]
+    if any(s == ".." for s in segs):
+        raise ValueError("source_file 不得包含 .. 段（防穿越）")
+    out = "/".join(segs)
+    if not out:
+        raise ValueError("source_file 归一化后为空")
     return out

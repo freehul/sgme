@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sgme.data import wiki_dao
+from sgme import net_guard
 from sgme.operations.errors import ERR_INTERNAL, ERR_INVALID_ARGS, ERR_NOT_FOUND, InvalidArgs, OperationResult
 from sgme.wiki import fts as wiki_fts
 
@@ -303,6 +304,20 @@ def create_page(
         raise InvalidArgs("title 不能为空")
     if not content or not content.strip():
         raise InvalidArgs("content 不能为空")
+
+    # T-470②：出处收窄——source_url 域名校验（仅 http/https + 禁内网段/localhost）、
+    # source_file 路径归一化（拒绝对径/盘符/UNC/..）。HTTP（POST /v1/wiki/pages）
+    # 与 MCP（wiki_page_add）共用本操作层，两入口同时生效；拒绝 → InvalidArgs（422）。
+    if source_url:
+        try:
+            source_url = net_guard.check_source_url(source_url)
+        except ValueError as e:
+            raise InvalidArgs(str(e))
+    if source_file:
+        try:
+            source_file = net_guard.normalize_source_file(source_file)
+        except ValueError as e:
+            raise InvalidArgs(str(e))
 
     # 铁律：没有出处不许建页（§5.3.1）
     if not _has_origin(origin, source_url, source_file):

@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any
 from urllib.parse import urlsplit
@@ -193,14 +194,21 @@ def sanitize_source_path(path: str) -> str:
 def sanitize_source_ref(source_type: str, source: str) -> str:
     """按来源类型分发落库口径（ingest_tasks.source_ref）：
     url → :func:`sanitize_source_url`；file → :func:`sanitize_source_path`；
-    text → 仅做密钥擦除（整段文本入库是历史行为，不在 T-464 收窄范围）。
+    text → 内容指纹 ``text:<sha256 前 16 位>:<UTF-8 字节数>``（T-470：不再整段正文入库）。
+
+    指纹按脱敏**前**原文计算——锚定原始内容，重放同文可对上；text 类型原文不落任何
+    持久层（提炼产物在 wiki_pages），哈希 + 字节数是「能定位到原文」的最强回指。
     """
     kind = (source_type or "").strip().lower()
     if kind == "url":
         return sanitize_source_url(source)
     if kind == "file":
         return sanitize_source_path(source)
-    return redact_secrets(str(source or ""))
+    raw = str(source or "")
+    if not raw.strip():
+        return ""
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return f"text:{digest}:{len(raw.encode('utf-8'))}"
 
 
 # ---------- 技能检索统计 note ----------

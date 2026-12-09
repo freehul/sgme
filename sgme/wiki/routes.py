@@ -658,8 +658,8 @@ def ingest_wiki_source(
             conn,
             task_id,
             source_type=payload.source_type,
-            # T-464：来源标识落盘前去敏感——URL 去 userinfo/query/fragment，
-            # 本地路径只留 basename，text 仅擦密钥。
+            # T-464/T-470：来源标识落盘前去敏感——URL 去 userinfo/query/fragment，
+            # 本地路径只留 basename，text 落内容指纹（sha256 前 16 位 + 字节数，不存正文）。
             source_ref=sanitize_source_ref(payload.source_type, source),
             title=payload.title,
         )
