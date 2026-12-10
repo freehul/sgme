@@ -2784,7 +2784,7 @@ def build_mcp_server():
                 "register": "无独立注册步骤：调用 append 写入第一条会话即完成接入（每次会话用同一 session_key 延续）",
                 "append": "append(session_key, started_at, content, source_type='session')；content 首行须为 # {ISO时间戳} {role}",
                 "refine": "refine_trigger(async_mode=true) 或 refine_batch() 触发提炼；refine_status() 查进度与水位",
-                "recall": "search(query) 混合检索带溯源；inject(mode='daily') 注入当日画像",
+                "recall": "search(query) 混合检索带溯源；inject(profile='i1i2i3') 注入画像（缺省即三层；单层 i1/i2/i3 或组合）",
                 "credentials": "凭据库（第四模块，宿主启用时）：credential_list() 看键名（不含值，按 scope 过滤）；程序取用走 sgme-cred run -- <命令> 注入（值不落盘不进对话）；写/删/恢复仅 admin（WebUI「凭证管理」或 POST /v1/credentials）",
                 "manage": "memory_reject 纠错；stats/health 看引擎状态；config_get/config_update 读写配置",
                 "nomination": "调用端显式提名（D21-34/D21-39）：skill_nomination_list() 看 pending 指针 → 凭 nomination_id 提交 SKILL.md 全文 skill_nomination_adopt(nomination_id, content)；等价 HTTP GET /v1/skills/nominations + POST /v1/skills/nominations/adopt（Agent Key）。content 必填/过 gates/禁 scripts 声明/与摘录有 ≥10 字句子重合；采纳只建候选 pending，人审 promote 才进检索主面",
