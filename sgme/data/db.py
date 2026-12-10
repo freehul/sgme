@@ -951,6 +951,58 @@ CARD_MAX_CHARS = 400
 SLOT_MAX_CHARS = 120
 
 
+# ---------- D-100 项目卡（T-516 C0，2026-12-10）----------
+# 2.1 收缩后 project scope 的内容不再进记忆池，改由「一项目一卡」收束（D-100）。
+# 与 memory_cards（用户卡，固定 7 张枚举）**刻意不同表**：项目数量动态，混用会污染
+# 「用户卡」语义与注入；一项目一卡（project_id 主键），卡数 = 项目数。
+# 口径：不默认注入、不进 /v1/search、不计 active_total（注入接线在 C3）。
+# 迁移：走 `_migrate_project_cards_table`——老库 schema_versions 已登记 memory_v4，
+# 光靠 MEMORY_DDL 不会补出这两张新表（与 _migrate_memory_cards_table 同模式）。
+PROJECT_CARDS_DDL = """
+CREATE TABLE IF NOT EXISTS project_cards (
+  project_id  TEXT PRIMARY KEY,         -- 关联 project_meta.project_id（一律大写口径）
+  slots       TEXT NOT NULL,            -- JSON {slot_key: value | [values]}
+  updated_at  TEXT NOT NULL,
+  updated_by  TEXT,                     -- agent（自动写入）/ user / webui（手改）
+  version     INTEGER NOT NULL DEFAULT 1);
+
+-- 修改留痕（沿用 memory_card_history 的做法：旧值不删、可溯源）
+-- reason：自动写入记来源 file_id；人工记理由；溢出淘汰记 'evicted'
+CREATE TABLE IF NOT EXISTS project_card_history (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id  TEXT NOT NULL,
+  slot_key    TEXT NOT NULL,
+  old_value   TEXT,
+  new_value   TEXT,
+  changed_at  TEXT NOT NULL,
+  changed_by  TEXT,
+  reason      TEXT);
+CREATE INDEX IF NOT EXISTS idx_pcard_hist ON project_card_history(project_id, changed_at);
+"""
+
+# 项目卡槽位 schema（唯一真源；数据库只存值，不存结构）
+# 与用户卡 CARD_SCHEMA 同款形状（slots / multi / slot_max），多一个 max_items：
+# 6 槽位定死（D-100 ④）；多值条数上限 stage 3 / decisions 5 / blockers 3 / stack 6；
+# stack 单条 60 字（slot_max 覆盖），其余槽位走 PROJECT_SLOT_MAX_CHARS。
+PROJECT_CARD_SCHEMA: dict = {
+    "slots": ["goal", "stage", "decisions", "blockers", "stack", "next"],
+    "labels": {
+        "goal": "目标",
+        "stage": "当前阶段",
+        "decisions": "关键决策",
+        "blockers": "阻塞与风险",
+        "stack": "技术栈",
+        "next": "下一步",
+    },
+    "multi": ["stage", "decisions", "blockers", "stack"],
+    "max_items": {"stage": 3, "decisions": 5, "blockers": 3, "stack": 6},
+    "slot_max": {"stack": 60},          # 缺省用 PROJECT_SLOT_MAX_CHARS
+}
+
+PROJECT_CARD_MAX_CHARS = 600            # 单卡上限（比用户卡 400 略宽：多「当前阶段 + 阻塞」）
+PROJECT_SLOT_MAX_CHARS = 120            # 单槽缺省上限
+
+
 ROLE_LIFE_DDL = """
 CREATE TABLE IF NOT EXISTS role_life_events (
   event_id    TEXT PRIMARY KEY,
@@ -1054,6 +1106,8 @@ def connect_memory(data_dir: str | Path | None = None) -> sqlite3.Connection:
     _migrate_role_life_table(conn)
     _migrate_quarantine_discard_reason(conn)
     _migrate_memory_cards_table(conn)
+    # T-516 C0（2026-12-10）：项目卡两表（D-100）——老库补表，新库同一条 DDL 真源。
+    _migrate_project_cards_table(conn)
     # 2.1（WP1，2026-11-25）：三张新表（L1 截断台账 / route 迁移批次台账 / 技能提名指针）。
     # 记忆九列与索引由上面的 _migrate_memory_2_0_columns 承载（架构 v1.1 修订：
     # 不另建 _migrate_memory_2_1_columns，避免同一份列清单两处漂移）。
@@ -2378,6 +2432,20 @@ def _migrate_memory_cards_table(conn: sqlite3.Connection) -> None:
     必须走迁移函数才能补齐新表。
     """
     conn.executescript(MEMORY_CARDS_DDL)
+    conn.commit()
+
+
+def _migrate_project_cards_table(conn: sqlite3.Connection) -> None:
+    """老库迁移：建项目卡两表（D-100 / T-516 C0，2026-12-10）。幂等。
+
+    与 `_migrate_memory_cards_table` 同模式：独立 DDL 常量 + 本迁移函数——老库
+    schema_versions 已登记 memory_v4，光靠 MEMORY_DDL 不会补出这两张新表。
+
+    ⚠️ 本迁移只建结构，**不写任何数据**：空卡由 C1 的 `project_register` 同批建，
+    `project_meta.milestone` → `stage` 槽位的值迁移也在 C1（C0 保持零业务写路径）。
+    SCHEMA_VERSION 按项目惯例不动（CREATE IF NOT EXISTS 自证）。
+    """
+    conn.executescript(PROJECT_CARDS_DDL)
     conn.commit()
 
 

@@ -202,6 +202,8 @@ FILES = {
     "zcode_watch": ROOT / "adapters" / "zcode" / "scripts" / "care_watch.py",
     # D-79（2026-11-05）：core 记忆卡（G-2 补断言 2026-11-16）
     "memory_card_dao": S / "data" / "memory_card_dao.py",
+    # D-100（2026-12-10）：项目卡（T-516 C0 面）
+    "project_card_dao": S / "data" / "project_card_dao.py",
     "core_cards_mod": S / "profile" / "core_cards.py",
     "routes_cards": S / "server" / "routes_cards.py",
     "operations_cards": S / "operations" / "cards.py",
@@ -1496,6 +1498,34 @@ def _(self):
          *has("backup_manager", 'skills_src = sqlite3.connect(str(skills_path))')),
         ("同步真源保护（空引导源拒绝删除）",
          *has("skills_ops", "source_empty")),
+    ]
+
+
+@check("D-100", "项目卡：一项目一卡 + 6 槽位（C0 面：表 / DAO / 迁移）", "partial")
+def _(self):
+    """C0 面断言（2026-12-10 审查 C5 定稿）。
+
+    只断「结构存在」：DDL 常量、迁移注册、DAO 符号、上限数值、6 槽位定死。
+    C1–C4（注册建卡 / 端点 / v033 project_patches / 注入 / skill 边界）未施工，
+    故 doc 声明为 partial——**不得**因本条断言全过就改 done。
+    """
+    return [
+        ("project_cards / project_card_history / idx_pcard_hist DDL 常量",
+         *has("db", 'PROJECT_CARDS_DDL = """',
+              "CREATE TABLE IF NOT EXISTS project_cards",
+              "CREATE TABLE IF NOT EXISTS project_card_history",
+              "idx_pcard_hist ON project_card_history")),
+        ("老库迁移函数 + connect_memory 链接线",
+         *has("db", "def _migrate_project_cards_table",
+              "_migrate_project_cards_table(conn)")),
+        ("DAO 六函数（get_card / ensure_card / set_slot / append_item / list_history）",
+         *has("project_card_dao", "def get_card", "def ensure_card", "def set_slot",
+              "def append_item", "def list_history")),
+        ("硬上限常量（卡 600 / 槽 120 / stack 60）",
+         *has("db", "PROJECT_CARD_MAX_CHARS = 600", "PROJECT_SLOT_MAX_CHARS = 120",
+              '"slot_max": {"stack": 60}')),
+        ("6 槽位定死（goal/stage/decisions/blockers/stack/next）",
+         *has("db", '"goal", "stage", "decisions", "blockers", "stack", "next"')),
     ]
 
 
