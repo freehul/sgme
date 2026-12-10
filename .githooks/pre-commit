@@ -55,6 +55,45 @@ if [ "${_SYNC_CODE:-0}" -gt 0 ]; then
     echo "[pre-commit]   （文档在私有仓 SGME-internal，需单独提交）。仅提醒，不拦截。"
 fi
 
+# ============================================================
+# 第四道：版本/清单同步门禁（2026-12-10 新增）
+#
+# 背景：两条红测试长期存在却没人看见——
+#   ① `adapters/hermes/plugin.yaml` version 停在 2.5.11（SGME 已 2.5.17，发版忘 bump）；
+#   ② 提示词 v032 正文改了（21a46ce 把示例改反例），`manifest.yaml` 的 sha256 没跟。
+# 规则：暂存区改到「会打破这两条不变量」的文件时，跑对应测试（秒级）。判据只有一个
+#       ——测试本身，不在这里重写一套判定逻辑（避免两处漂移）。
+# 逃生：GIT_COMMIT_SKIP_SYNC_CHECK=1 git commit …（留痕）
+# ============================================================
+if [ "${GIT_COMMIT_SKIP_SYNC_CHECK:-}" = "1" ]; then
+    echo "[pre-commit] GIT_COMMIT_SKIP_SYNC_CHECK=1 —— 已跳过版本/清单同步检查（留痕）" >&2
+else
+    _STAGED="$(git diff --cached --name-only || true)"
+    _SYNC_TESTS=""
+    # ① 插件版本跟随项目版本：改 plugin.yaml / pyproject / sgme.__version__ 任一都要一致
+    if printf '%s\n' "$_STAGED" | grep -qE '^(adapters/[^/]+/plugin\.yaml|pyproject\.toml|sgme/__init__\.py)$'; then
+        _SYNC_TESTS="$_SYNC_TESTS tests/test_hermes_adapter.py::test_plugin_yaml_version_follows_sgme_version"
+    fi
+    # ② 提示词正文 ↔ manifest sha256：改到 prompts/ 下任何文件都要同步
+    if printf '%s\n' "$_STAGED" | grep -qE '^sgme/resources/prompts/'; then
+        _SYNC_TESTS="$_SYNC_TESTS tests/test_prompt_l1_contract.py"
+    fi
+    if [ -n "$_SYNC_TESTS" ]; then
+        _SYNC_ROOT="$(git rev-parse --show-toplevel)"
+        _SYNC_PY="$_SYNC_ROOT/.venv/Scripts/python.exe"
+        [ -x "$_SYNC_PY" ] || _SYNC_PY="python"
+        # shellcheck disable=SC2086
+        if ( cd "$_SYNC_ROOT" && PYTHONPATH= "$_SYNC_PY" -m pytest $_SYNC_TESTS -q -p no:cacheprovider ) > "$_SYNC_ROOT/.git/sgme_sync.log" 2>&1; then
+            echo "[pre-commit] 版本/清单同步通过"
+        else
+            echo "[pre-commit] ❌ 版本/清单同步失败（plugin.yaml 版本跟随 / 提示词 manifest sha256）：" >&2
+            grep -E "AssertionError|assert |FAILED" "$_SYNC_ROOT/.git/sgme_sync.log" | head -10 >&2
+            echo "[pre-commit] 处置：bump plugin.yaml 并重跑 publish_adapter_skills.py / 改正文后重算 manifest sha256；逃生 GIT_COMMIT_SKIP_SYNC_CHECK=1（留痕）" >&2
+            exit 1
+        fi
+    fi
+fi
+
 if [ "${GIT_COMMIT_SKIP_SCAN:-}" = "1" ]; then
     echo "[pre-commit] GIT_COMMIT_SKIP_SCAN=1 —— 已跳过数据卫生扫描（留痕）" >&2
     exit 0

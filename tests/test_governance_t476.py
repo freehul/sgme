@@ -155,7 +155,11 @@ def test_migrate_script_writes_generic_log(tmp_path):
             " 'active','skill_candidate',NULL,NULL)"
         )
         conn.commit()
-        plan = mig.build_plan(conn)
+        # trust_legacy_route=True：本用例验的是「迁移脚本写通用 migration_log」，
+        # 与 2.1 判据无关。默认 judge_mode="content" 会走 decide_route，而 2.1 目标
+        # 收缩（D-98）把「无人物主体」的纯技术正文判 discard——样例正文正是这类，
+        # eligible 恒 0（见 test_build_plan_content_only_follows_2_1_shrink）。
+        plan = mig.build_plan(conn, trust_legacy_route=True)
         assert plan["eligible"] == 1
         mig.apply_plan(conn, plan, batch_id="batch-t476", now="2026-12-02T00:00:00Z")
         row = conn.execute("SELECT * FROM migration_log").fetchone()
@@ -396,3 +400,35 @@ def test_unified_asset_read_surface(app_client):
     assert body["audit"][0]["action"] == "update"
     assert body["migrations"][0]["batch_id"] == "b-1"
     assert app_client.get("/v1/admin/wiki-pages/p-404", headers=ADMIN).status_code == 404
+
+def test_build_plan_content_only_follows_2_1_shrink(tmp_path):
+    """2.1 目标收缩（D-98）后：纯技术正文走 content 判定口径 → discard，不进迁移计划。
+
+    背景（2026-12-10）：`build_plan` 默认 `judge_mode="content"` 会调 `decide_route`；
+    D-98 把「无人物主体」的技术步骤判 `discard`（reason=no_person_subject），于是这类
+    存量记忆不再被「迁移进 skill 路线」。本用例锁死这个交叉行为——判据再改就红，
+    避免又出现「迁移脚本空跑而无人察觉」（T-476 用例曾因此静默失败）。
+    """
+    conn = db_mod.connect_memory(tmp_path / "data")
+    cfg = sgme_config.load_config()
+    memory_dao.import_registry(conn, cfg["dimensions"], cfg["aliases"])
+    try:
+        conn.execute(
+            "INSERT INTO memories (memory_id, content, memory_type, priority,"
+            " time_velocity, created_at, updated_at, status, route, lifecycle, inject_tier)"
+            " VALUES ('m-tech','先备份数据库，再执行迁移脚本，最后验证结果并确认退出码。',"
+            " 'persona',50,'slow','2026-08-01T00:00:00Z','2026-08-01T00:00:00Z',"
+            " 'active','skill_candidate',NULL,NULL)"
+        )
+        conn.commit()
+        plan = mig.build_plan(conn)  # 默认 content 口径
+
+        assert plan["total_scanned"] == 1
+        assert plan["eligible"] == 0
+        assert plan["skipped"]["not_method"] == 1
+        assert plan["decision_counts"].get("discard") == 1
+
+        # 显式 trust_legacy_route 才绕过判据（存量迁移用「照旧迁」而不是「按新判据重判」）
+        assert mig.build_plan(conn, trust_legacy_route=True)["eligible"] == 1
+    finally:
+        conn.close()
