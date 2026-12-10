@@ -135,6 +135,12 @@ gh api user/starred/freehul/sgme >/dev/null 2>&1 \
 ### 机器门禁（兜底）
 
 - `.githooks/pre-commit`（暂存区）+ `pre-push`（推送新增行）：命中真实标识即拦截；行内 `scan-allow` 注释豁免；逃生开关 `GIT_PUSH_SKIP_SECRET_SCAN=1`（留痕）；新克隆先跑 `sh scripts/install_git_hooks.sh` 启用。
+
+- `.githooks/pre-commit` 另有四道本地闸（都带逃生开关、都会留痕）：
+  - **数据卫生扫描**（T-165）：暂存区新增行含真实标识即拒（`GIT_COMMIT_SKIP_SCAN=1`）。
+  - **设计决策对账**（2026-11-03）：改到 `sgme/**/*.py` 或对账脚本时跑 `verify_decisions.py`，MISMATCH 必须 0（`GIT_COMMIT_SKIP_DECISION_CHECK=1`）。
+  - **状态回写提醒**（仅提醒不拦）：改了 `sgme/` 代码就提示回写 Backlog / 台账 / 总纲。
+  - **版本与清单同步**（2026-12-10）：改到 `adapters/*/plugin.yaml`、`pyproject.toml`、`sgme/__init__.py` 时跑「插件版本跟随项目版本」测试；改到 `sgme/resources/prompts/` 时跑提示词契约测试（manifest sha256 / 工作副本一致）。**判据复用测试，钩子里不另写逻辑**（`GIT_COMMIT_SKIP_SYNC_CHECK=1`）。背景：这两条测试红了很久没人看见——plugin.yaml 停在 2.5.11 而项目已 2.5.17、v032 改正文后 manifest 没跟。
 - `pre-push` 另挂两道**产物门禁**（拦截，不是警告）：
   - **能力面对账（T-170）**：八官方适配器对 MCP 工具面无未声明漂移；逃生 `GIT_PUSH_SKIP_PARITY=1`。
   - **分发新鲜度（T-227）**：`skills/adapter-<host>/` 必须与 `adapters/<host>/` 重打包结果一致、`adapters/dsh/sgme-bridge/lib/` 必须与 `src/` 同步（真源改了不重跑 publish / build 就拦住）；修复见报错提示，逃生 `GIT_PUSH_SKIP_FRESHNESS=1`（留痕）。部署态契约在此仍只警告——部署落后于仓库是正常时序。**教训**：2026-10-26 真源改了副本没跟上，当时 pre-push 只查 T-170，连续 5 次 push 静默放行，靠 CI 每次 9 分钟才发现。
