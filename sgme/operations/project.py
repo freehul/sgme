@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sgme.operations.errors import ERR_NOT_FOUND, InvalidArgs, OperationResult
-from sgme.data import project_dao
+from sgme.data import project_card_dao, project_dao
 
 # project_id = 项目名（纯英文，**一律大写**——DHVS / AIRDT / SGME，数据模型 §二 project_meta）。
 # 与 <projects-root> 下的项目目录名按**大小写不敏感**对应：定位项目目录靠 project_meta.path
@@ -246,8 +246,145 @@ def register_project(
         last_active_at=last_active_value,
         milestone=milestone_value,
     )
+    # D-100 / T-516 C1（2026-12-10）：立项同批建空卡，把「有项目必有卡」的不变量立起来。
+    # ⚠️ 建卡失败时**不吞异常**（避免卡静默缺失、到 C2 才暴露成 ProjectNotFoundError）。
+    # 但返回 500 **不代表项目未登记**——upsert 已提交、项目行在库；重试安全（upsert 幂等、
+    # ensure_card 幂等），调用方不要因 500 换 project_id 重试。
+    _seed_card(mem_conn, pid, milestone_value)
     return OperationResult.succeed(
         {"project": row, "created": created, "generated_at": _now_iso()}
+    )
+
+
+def _seed_card(mem_conn: sqlite3.Connection, project_id: str, milestone: str | None) -> None:
+    """建空卡 + 用 milestone 播种 `stage` 槽（D-100 C1，审查 A3/B4）。
+
+    Args:
+        mem_conn: memory.db 连接。
+        project_id: 已归一化的项目名（调用方保证 project_meta 行已存在）。
+        milestone: 本次登记带的里程碑值；None/空 → 只建卡不播种。
+
+    Note:
+        播种用 ``set_slot``（**覆盖语义**），不用 ``append_item``——stage 是「当前阶段」，
+        初始值只有一条。空判定精确为「无 stage 键 或 值为 None/""/[]」，不靠 falsy 猜；
+        已有非空 stage 时**不覆盖**（人工设过的优先，C2 之后用 append_item 正常追加）。
+        ``project_meta.milestone`` 自此仅作展示（deprecated），卡里的 stage 是唯一权威。
+    """
+    card = project_card_dao.ensure_card(mem_conn, project_id, changed_by="agent")
+    if not milestone:
+        return
+    slots = card.get("slots") or {}
+    if slots.get("stage"):
+        return
+    project_card_dao.set_slot(
+        mem_conn,
+        project_id,
+        "stage",
+        milestone,
+        changed_by="agent",
+        reason="from_milestone",
+    )
+
+
+# ---------- 操作 5：项目卡（D-100 / T-516 C1，人工通道） ----------
+
+def get_project_card(mem_conn: sqlite3.Connection, project_id: Any) -> OperationResult:
+    """读取项目卡（含槽位 schema）。
+
+    Args:
+        mem_conn: memory.db 连接。
+        project_id: 项目名（主键，大小写不敏感，内部归一为大写）。
+
+    Returns:
+        ``{"project": {...}, "card": {...}|None, "exists": bool, "schema": {...},
+        "generated_at": iso}``；项目不存在 → ``fail(ERR_NOT_FOUND)``。
+        ``exists=False`` 表示项目已登记但**尚未建卡**（不是错误——老项目/手工建行的项目）。
+
+    Note:
+        J4：卡不存在返回 200 + ``exists=false``，**不是 404**——否则 WebUI 会把
+        「还没建卡」渲染成错误页。本函数**只读**，不在读路径里建卡。
+
+        ``schema`` 来自 ``project_card_dao.schema()``，是 C3 WebUI 渲染槽位表格的
+        **契约面**：改它的键名/结构必须同步 C3。
+
+    Raises:
+        InvalidArgs: project_id 非法（→ 400）。
+    """
+    pid = _normalize_project_id(project_id)
+    row = project_dao.get_project(mem_conn, pid)
+    if row is None:
+        return OperationResult.fail(ERR_NOT_FOUND, f"项目不存在: {pid}")
+    card = project_card_dao.get_card(mem_conn, pid)
+    return OperationResult.succeed(
+        {
+            "project": row,
+            "card": card,
+            "exists": card is not None,
+            "schema": project_card_dao.schema(),
+            "generated_at": _now_iso(),
+        }
+    )
+
+
+def update_project_card(
+    mem_conn: sqlite3.Connection,
+    project_id: Any,
+    slot_key: Any = None,
+    value: Any = None,
+    reason: Any = None,
+) -> OperationResult:
+    """人工改项目卡的一个槽位（整槽覆盖 / 清空）。
+
+    人工通道只走 ``set_slot``（覆盖语义）：``value`` 为字符串（多值槽=单元素数组）、
+    数组（多值槽=整表替换）或 ``None``/空（清空该槽）。**不暴露 ``append_item``**——
+    追加语义只给 C2 的提炼自动写入（J2：两个语义同时给人用，会把「想覆盖却追加」
+    的坑推给调用方）。
+
+    Args:
+        mem_conn: memory.db 连接。
+        project_id: 项目名（归一为大写）。
+        slot_key: 槽位名（goal / stage / decisions / blockers / stack / next）。
+        value: 新值；``None`` 表示清空该槽（history 记旧值，可溯源）。
+        reason: 可选理由（落 ``project_card_history.reason``）。
+
+    Returns:
+        ``{"card": {...}, "result": {...}, "generated_at": iso}``。
+
+    Raises:
+        InvalidArgs: slot_key 缺失 / 值类型或长度非法（→ 400）。
+        ValueError 翻译见下——**DAO 异常必须在本层吞掉并翻译**（审查 A1）：
+            ``ProjectNotFoundError`` → 返回 ``fail(ERR_NOT_FOUND)``（→ 404）；
+            ``ProjectCardLimitError`` / ``ValueError`` → ``raise InvalidArgs``（→ 400）。
+            否则它们会穿透 ``run_operation``（只 catch InvalidArgs / OperationError）
+            变成 500，接口语义错位。
+    """
+    pid = _normalize_project_id(project_id)
+    if not isinstance(slot_key, str) or not slot_key.strip():
+        raise InvalidArgs(
+            f"slot_key 必填（可写 {' / '.join(project_card_dao.SLOT_KEYS)}）"
+        )
+    reason_value = _normalize_text(reason, "reason")
+
+    try:
+        result = project_card_dao.set_slot(
+            mem_conn,
+            pid,
+            slot_key.strip(),
+            value,
+            changed_by="user",
+            reason=reason_value,
+        )
+    except project_card_dao.ProjectNotFoundError as exc:
+        return OperationResult.fail(ERR_NOT_FOUND, str(exc))
+    except (project_card_dao.ProjectCardLimitError, ValueError) as exc:
+        raise InvalidArgs(str(exc)) from exc
+
+    return OperationResult.succeed(
+        {
+            "card": project_card_dao.get_card(mem_conn, pid),
+            "result": result,
+            "generated_at": _now_iso(),
+        }
     )
 
 

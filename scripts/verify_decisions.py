@@ -204,6 +204,8 @@ FILES = {
     "memory_card_dao": S / "data" / "memory_card_dao.py",
     # D-100（2026-12-10）：项目卡（T-516 C0 面）
     "project_card_dao": S / "data" / "project_card_dao.py",
+    # D-100（2026-12-10）：项目卡人工通道（T-516 C1 面，C1 审查 A2 补）
+    "project_ops": S / "operations" / "project.py",
     "core_cards_mod": S / "profile" / "core_cards.py",
     "routes_cards": S / "server" / "routes_cards.py",
     "operations_cards": S / "operations" / "cards.py",
@@ -1501,7 +1503,7 @@ def _(self):
     ]
 
 
-@check("D-100", "项目卡：一项目一卡 + 6 槽位（C0 面：表 / DAO / 迁移）", "partial")
+@check("D-100", "项目卡：一项目一卡 + 6 槽位（C0/C1 面：表 / DAO / 迁移 / 人工通道）", "partial")
 def _(self):
     """C0 面断言（2026-12-10 审查 C5 定稿）。
 
@@ -1526,6 +1528,15 @@ def _(self):
               '"slot_max": {"stack": 60}')),
         ("6 槽位定死（goal/stage/decisions/blockers/stack/next）",
          *has("db", '"goal", "stage", "decisions", "blockers", "stack", "next"')),
+        # C1 面（2026-12-10 审查 A1/A2 定稿）：人工通道 + DAO 异常翻译 + HTTP 端点
+        ("人工通道两函数 + DAO 异常显式翻译（不穿透成 500）",
+         *has("project_ops", "def get_project_card(mem_conn",
+              "def update_project_card(",
+              "except project_card_dao.ProjectNotFoundError",
+              "except (project_card_dao.ProjectCardLimitError, ValueError)")),
+        ("HTTP 项目卡端点（GET / PATCH .../{project_id}/card）",
+         *has("routes_admin", '@router.get("/v1/admin/projects/{project_id}/card")',
+              '@router.patch("/v1/admin/projects/{project_id}/card")')),
     ]
 
 

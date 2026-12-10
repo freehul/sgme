@@ -861,6 +861,59 @@ def update_project(
     return run_operation(update_project_operation, mem_conn, project_id, body)
 
 
+# ---------- 项目卡（D-100 / T-516 C1，2026-12-10） ----------
+#
+# 卡是 2.1 收缩后 project scope 的落脚点：自动写入走 C2 的提炼管线（append_item），
+# 人工编辑走本节的 HTTP（set_slot，整槽覆盖）。入口层只做协议翻译，业务在
+# sgme.operations.project（get_project_card / update_project_card）。
+#
+# 语义要点：卡不存在 → 200 + exists=false（不是 404，WebUI 要显示「尚未建卡」）；
+# 项目不存在 → 404 ERR_NOT_FOUND；槽位/长度非法 → 400 ERR_INVALID_ARGS。
+
+
+@router.get("/v1/admin/projects/{project_id}/card")
+def get_project_card(
+    project_id: str,
+    request: Request,
+    _: str = Depends(require_admin_key),
+):
+    """读项目卡 + 槽位 schema；项目存在但未建卡时返回 `exists=false`。"""
+    from sgme.operations.project import get_project_card as get_project_card_operation
+
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    return run_operation(get_project_card_operation, mem_conn, project_id)
+
+
+@router.patch("/v1/admin/projects/{project_id}/card")
+def update_project_card(
+    project_id: str,
+    request: Request,
+    body: dict | None = None,
+    _: str = Depends(require_admin_key),
+):
+    """人工改一个槽位（整槽覆盖；`value=null` 清空该槽，history 记旧值）。
+
+    请求体：`{"slot_key": str, "value": str | list[str] | null, "reason": str?}`。
+
+    一次性改多槽不支持（要多次调用，每次独立事务 → 非原子，请按槽显示保存状态）。
+
+    Returns:
+        {"card": {...}, "result": {changed, version, evicted, ...}, "generated_at": iso}
+    """
+    from sgme.operations.project import update_project_card as update_project_card_operation
+
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    payload = body or {}
+    return run_operation(
+        update_project_card_operation,
+        mem_conn,
+        project_id,
+        slot_key=payload.get("slot_key"),
+        value=payload.get("value"),
+        reason=payload.get("reason"),
+    )
+
+
 # ==================== /v1/admin/templates —— 模板管理（0.8 T-16 / 契约 §5.8） ====================
 #
 # 业务逻辑在 sgme/operations/template.py，本节四个函数只做协议翻译
