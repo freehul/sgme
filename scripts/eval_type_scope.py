@@ -84,6 +84,24 @@ _MINIMAL_PROMPT = """你是一个记忆单元标注器。给你一条记忆正�
 5. 正文「这次临时用了 curl」→ {"type": "state", "scope": "none"}
 """
 
+def _load_v032_judgement() -> str:
+    """从 v032 提示词里抽「## 判定」段（不含路由表与示例），作对照规约。
+
+    审查要点：**不喂 v032 全文**——它是「会话 → 单元数组」的提炼提示词，
+    喂给分类任务是换了个任务；这里只取它对 type/scope 的定义段。
+    """
+    p = ROOT / "sgme/resources/prompts/versions/l1_extraction/v032.txt"
+    txt = p.read_text(encoding="utf-8")
+    m = re.search(r"## 判定(.*?)## 示例", txt, re.S)
+    body = (m.group(1).strip() if m else "")
+    return (
+        "你是一个记忆单元标注器。给你一条记忆正文，判定它的 type 和 scope。\n\n"
+        + body
+        + "\n\n## 输出\n只输出一个 JSON 对象，不要解释、不要代码块："
+          '{"type": "...", "scope": "..."}\n'
+    )
+
+
 TYPE5 = ("semantic", "episodic", "procedural", "convention", "state")
 SCOPE4 = ("user", "agent", "project", "none")
 
@@ -139,7 +157,7 @@ def _http_chat(base_url: str, payload: dict, api_key: str, timeout: float = 120.
 
 
 def call_model(base_url: str, api_key: str, model: str, content: str,
-               max_tokens: int, retries: int = 1) -> dict:
+               max_tokens: int, retries: int = 1, system_prompt: str | None = None) -> dict:
     """返回 {raw, parsed, status, latency}；status ∈ ok / parse_fail / empty / error。"""
     user = f"正文：「{content}」\n请判定 type 与 scope。"
     last_err = None
@@ -149,7 +167,7 @@ def call_model(base_url: str, api_key: str, model: str, content: str,
             resp = _http_chat(base_url, {
                 "model": model,
                 "messages": [
-                    {"role": "system", "content": _MINIMAL_PROMPT},
+                    {"role": "system", "content": system_prompt or _MINIMAL_PROMPT},
                     {"role": "user", "content": user},
                 ],
                 "temperature": 0,
@@ -296,11 +314,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sleep", type=float, default=0.0)
     ap.add_argument("--retries", type=int, default=1)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--prompt-mode", default="minimal", choices=("minimal",),
-                    help="预留：v032 判定章节对比（当前仅 minimal）")
+    ap.add_argument("--prompt-mode", default="minimal", choices=("minimal", "v032"),
+                    help="minimal=最小规约（§10.2 判据+5示例）；v032=用 v032 的判定段作规约")
     args = ap.parse_args(argv)
 
     api_key = os.environ.get(args.api_key_env, "not-needed") if args.api_key_env else "not-needed"
+    system_prompt = _MINIMAL_PROMPT if args.prompt_mode == "minimal" else _load_v032_judgement()
 
     gold = load_gold(Path(args.gold), args.limit)
     if not gold:
@@ -313,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.time()
     for i, g in enumerate(gold, 1):
         r = call_model(args.host, api_key, args.model, g["content"],
-                       args.max_tokens, args.retries)
+                       args.max_tokens, args.retries, system_prompt=system_prompt)
         parsed = r.get("parsed") or {}
         results.append({
             "i": i,
