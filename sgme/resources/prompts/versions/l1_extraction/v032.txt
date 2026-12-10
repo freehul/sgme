@@ -53,7 +53,7 @@ route 字段由系统按 type/scope 派生，模型不填 route，只需 route_r
 输入 chunk_time=2026-11-26T10:00:00Z；conversation="[user] 今天怎么样？\n[assistant]（角色小凌）今天被主人夸了，说我记得住他的咖啡口味，我挺开心。"
 输出 [{"type":"episodic","scope":"agent","certainty":"stated","owner_role_id":"小凌","main_event":{"content":"小凌今天被主人夸记得咖啡口味，感到开心","occurred_at":"2026-11-26","occurred_precision":"day","occurred_range":null,"modality":"done","derivation":"fact"},"facts":[],"dimensions":{"primary":"status","secondary":[]},"route_reason":"角色第一人称经历"}]
 输入 chunk_time=2026-11-28T09:00:00Z；conversation="[user] 今天修好了构建脚本，文档也更新了，另外还有 12 条告警没处理。"
-输出 [{"type":"episodic","scope":"project","certainty":"stated","owner_role_id":null,"main_event":{"content":"我今天修好了构建脚本","occurred_at":"2026-11-28","occurred_precision":"day","occurred_range":null,"modality":"done","derivation":"fact"},"facts":[],"dimensions":{"primary":"status","secondary":[]},"route_reason":"已完成事项"},{"type":"episodic","scope":"project","certainty":"stated","owner_role_id":null,"main_event":{"content":"我把项目文档也更新了一遍","occurred_at":"2026-11-28","occurred_precision":"day","occurred_range":null,"modality":"done","derivation":"fact"},"facts":[],"dimensions":{"primary":"status","secondary":[]},"route_reason":"已完成事项"},{"type":"state","scope":"project","certainty":"stated","owner_role_id":null,"main_event":{"content":"还有 12 条告警待处理（未完成）","occurred_at":null,"occurred_precision":"unknown","occurred_range":null,"modality":"planned","derivation":"fact"},"facts":[],"dimensions":{"primary":"focus","secondary":[]},"route_reason":"待办事项 pending_task"}]
+输出 []
 
 ## 输出前自检
 1. 任务指令是否误写 done？没有结果证据就改 planned/unknown + state + pending_task。

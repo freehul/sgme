@@ -197,7 +197,7 @@ versions:
     status: candidate
   - version: v032
     file: versions/l1_extraction/v032.txt
-    sha256: ddc3c927b3656bb255161b7a6c9346cd30efa9a79b9669fa427467b6f7154600
+    sha256: 65d31c9401f185e01b7f148168fdac2a83148caf21ac449f85e0480681a6e027
     created_at: '2026-12-09T00:00:00Z'
     note: 2.1 目标收缩（2026-12-09 用户定稿）：基座 v031（原件不动）。① 删第 3 行「纯技术事实与可复用做法照常提炼，系统会按 type/scope 分流到 wiki/skills，不算记忆池主体」整句——技术记忆入库的直接原因；② 新增最高优先级硬约束：只提炼关于这个人的内容，判据是主体是不是人（技术事实/命令/端口/路径/版本号/部署步骤/报错排查无人做主体一律空，宁可空不许凑）+ 主体判据正反例 6 条；wiki/skill 不再由提炼模型分流提名。active 仍 v029，灰度由主控。
     status: candidate
