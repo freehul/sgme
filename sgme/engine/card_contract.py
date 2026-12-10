@@ -36,7 +36,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from sgme.data.db import CARD_MAX_CHARS, CARD_SCHEMA, SLOT_MAX_CHARS
+from sgme.data.project_card_dao import PROJECT_ID_MAX_LEN, PROJECT_ID_RE
+from sgme.data.db import (
+    CARD_MAX_CHARS,
+    CARD_SCHEMA,
+    PROJECT_CARD_SCHEMA,
+    PROJECT_SLOT_MAX_CHARS,
+    SLOT_MAX_CHARS,
+)
 
 #: stream 条目的 scope 枚举（与 v029 单元级 scope 同值，但语义是流水条目归属）
 VALID_SCOPES: tuple[str, ...] = ("user", "agent", "project", "none")
@@ -64,6 +71,24 @@ NOMINATION_GIST_MAX_CHARS = 120
 #: 契约三个数组的键名（缺一即整块拒绝：空输出也必须显式三个空数组）
 CONTRACT_KEYS: tuple[str, ...] = ("card_patches", "stream", "nominations")
 
+#: 项目卡补丁键名（v034 起，D-100 / T-516 C2）。**可选**：
+#: v030/v031/v033 的输出没有这个键 —— 缺字段按空列表（宽松），一旦存在就逐条严格校验。
+#: 为什么不强制：``card_contract.enabled`` 打开时若强制四数组，旧 prompt 的所有输出
+#: 会被整块拒绝（整块拒绝语义见模块头）。
+PROJECT_CONTRACT_KEY = "project_patches"
+
+#: 项目卡 patch 的 reason 上限（比槽位值宽一点：要写清依据）
+PROJECT_REASON_MAX_CHARS = 120
+
+#: 项目卡槽位白名单与单条上限（**从 db 常量取，不抄第二份**——db.PROJECT_CARD_SCHEMA 是唯一真源）
+PROJECT_SLOT_KEYS: tuple[str, ...] = tuple(PROJECT_CARD_SCHEMA["slots"])
+
+
+def project_slot_max(slot_key: str) -> int:
+    """项目卡某槽位的单条字数上限（stack 60，其余走全局 120）。"""
+    overrides = PROJECT_CARD_SCHEMA.get("slot_max") or {}
+    return int(overrides.get(slot_key) or PROJECT_SLOT_MAX_CHARS)
+
 
 class CardContractError(ValueError):
     """契约不合规（整块拒绝，不部分接受）。
@@ -78,15 +103,22 @@ class CardContractError(ValueError):
 
 @dataclass
 class CardContract:
-    """解析并校验通过的三数组契约（值为归一化后的副本）。"""
+    """解析并校验通过的四数组契约（值为归一化后的副本）。
+
+    ``project_patches`` 是 v034 起的可选第四数组（D-100 / T-516 C2）；旧版本输出没有
+    该键时恒为 ``[]``。
+    """
 
     card_patches: list[dict[str, Any]] = field(default_factory=list)
     stream: list[dict[str, Any]] = field(default_factory=list)
     nominations: list[dict[str, Any]] = field(default_factory=list)
+    project_patches: list[dict[str, Any]] = field(default_factory=list)
 
     def is_empty(self) -> bool:
-        """三数组全空 = 「无新人信息」的高频空输出。"""
-        return not (self.card_patches or self.stream or self.nominations)
+        """四数组全空 = 「无新人信息」的高频空输出。"""
+        return not (
+            self.card_patches or self.stream or self.nominations or self.project_patches
+        )
 
 
 # ---------- 开关 ----------
@@ -228,9 +260,26 @@ def validate_card_contract(
     dim_ids = _dimension_ids(dimensions) if data["stream"] else set()
     stream = _validate_stream(data["stream"], dim_ids, errors)
     nominations = _validate_nominations(data["nominations"], errors)
+
+    # 可选第四数组（v034，C2）：缺字段 = 空列表（兼容旧 prompt）；存在则逐条严格校验。
+    project_patches: list[dict[str, Any]] = []
+    raw_project = data.get(PROJECT_CONTRACT_KEY)
+    if raw_project is not None:
+        if not isinstance(raw_project, list):
+            errors.append(
+                f"{PROJECT_CONTRACT_KEY} 必须是数组，当前是 {type(raw_project).__name__}"
+            )
+        else:
+            project_patches = _validate_project_patches(raw_project, errors)
+
     if errors:
         raise CardContractError(errors)
-    return CardContract(card_patches=patches, stream=stream, nominations=nominations)
+    return CardContract(
+        card_patches=patches,
+        stream=stream,
+        nominations=nominations,
+        project_patches=project_patches,
+    )
 
 
 def _validate_card_patches(
@@ -321,6 +370,98 @@ def _validate_card_patches(
             errors.append(
                 f"card_patches 中 {card} 合计 {total}/{CARD_MAX_CHARS} 字，超单卡上限"
             )
+    return out
+
+
+def _validate_project_patches(items: list[Any], errors: list[str]) -> list[dict[str, Any]]:
+    """校验 v034 的 ``project_patches``（D-100 / T-516 C2）。
+
+    与 ``card_patches`` 的差别（都是刻意的）：
+    - ``project_id`` 只校验**格式**（去空白 + 大写 + 字符集），**不查存在性** —— 存在性
+      要连库，属运行时 DAO 的事（``project_card_dao._require_project``）。解析层不碰库。
+    - ``value`` **只收字符串**（D-100 §11.2.2「C2 的 patch value 恒为字符串」）。数组/对象
+      一律拒，不留给 DAO 去兜——否则会形成「解析过 → DAO 拒 → 计数 blocked_card_invalid」
+      的死路径，且两条校验口径会漂移。
+    - 同一 ``(project_id, slot_key)`` 在**同一输出内**最多一条：模型自我矛盾的重复条目
+      （「已完成」+「进行中」）在这里就拒，比落库后由 append 叠两条更好排查。跨次提炼
+      的重复不受此限（append 幂等去重 + 演进语义照旧）。
+
+    超出 ``max_items`` 不在这里拒：条数上限由 DAO 的滚动淘汰承担（C0 定稿口径）。
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    allowed_slots = ", ".join(PROJECT_SLOT_KEYS)
+
+    for idx, item in enumerate(items):
+        where = f"{PROJECT_CONTRACT_KEY}[{idx}]"
+        if not isinstance(item, Mapping):
+            errors.append(f"{where} 必须是对象")
+            continue
+
+        raw_pid = item.get("project_id")
+        if not isinstance(raw_pid, str) or not raw_pid.strip():
+            errors.append(f"{where}.project_id 必填（字符串，纯英文）")
+            continue
+        project_id = raw_pid.strip().upper()
+        if len(project_id) > PROJECT_ID_MAX_LEN or not PROJECT_ID_RE.match(project_id):
+            errors.append(
+                f"{where}.project_id 非法: {raw_pid!r}"
+                f"（仅英文字母/数字/下划线/连字符，最长 {PROJECT_ID_MAX_LEN}）"
+            )
+            continue
+
+        slot_key = str(item.get("slot_key") or "").strip()
+        if slot_key not in PROJECT_SLOT_KEYS:
+            errors.append(
+                f"{where}.slot_key 未注册: {slot_key!r}（允许: {allowed_slots}）"
+            )
+            continue
+
+        raw_value = item.get("value")
+        if not isinstance(raw_value, str):
+            errors.append(
+                f"{where}.value 必须是字符串（数组/对象不允许）: "
+                f"{type(raw_value).__name__}"
+            )
+            continue
+        value = raw_value.strip()
+        if not value:
+            errors.append(f"{where}.value 不能为空（清除槽位不走 patch）")
+            continue
+        limit = project_slot_max(slot_key)
+        if len(value) > limit:
+            errors.append(
+                f"{where} 超槽位上限: {slot_key} {len(value)}/{limit} 字"
+            )
+            continue
+
+        reason = item.get("reason")
+        if reason is not None:
+            if not isinstance(reason, str):
+                errors.append(f"{where}.reason 必须是字符串")
+                continue
+            reason = reason.strip() or None
+            if reason is not None and len(reason) > PROJECT_REASON_MAX_CHARS:
+                errors.append(
+                    f"{where}.reason 超上限（{len(reason)}/{PROJECT_REASON_MAX_CHARS} 字）"
+                )
+                continue
+
+        key = (project_id, slot_key)
+        if key in seen:
+            errors.append(
+                f"{where} 同项目同槽重复: {project_id}.{slot_key}"
+                "（同一输出内每项目每槽最多一条，取最新一条）"
+            )
+            continue
+        seen.add(key)
+
+        out.append({
+            "project_id": project_id,
+            "slot_key": slot_key,
+            "value": value,
+            "reason": reason,
+        })
     return out
 
 

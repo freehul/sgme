@@ -1623,18 +1623,24 @@ def _resolve_refine_cfg(
 
 
 def _merge_card_contracts(parts: list[dict]) -> dict:
-    """多块契约合并去重：patches 按 (card,slot,value)、stream 按 content、提名按 (kind,title)。
+    """多块契约合并去重：patches 按 (card,slot,value)、stream 按 content、提名按 (kind,title)、
+    项目卡补丁按 (project_id,slot_key,value)。
 
     为什么按值而非按块拼接：同一事实常被相邻块重复抽到（块重叠 1200 字）；
     不合并会让同一槽位/同一流水条在落库侧重复写一遍。值用 JSON 串归一
     （多值槽是列表，直接进 set 不可哈希）。保留**首次出现**的顺序。
+
+    v034（D-100 / T-516 C2）：**project_patches 必须一起合并**——这里不认第四数组，
+    多块文件在合并阶段就被丢干净，下游 `_persist_card_contract` 看不到任何项目卡 patch。
     """
     patches: list[dict] = []
     stream: list[dict] = []
     nominations: list[dict] = []
+    project_patches: list[dict] = []
     seen_p: set[str] = set()
     seen_s: set[str] = set()
     seen_n: set[tuple[str, str]] = set()
+    seen_proj: set[str] = set()
     for part in parts:
         if not isinstance(part, dict):
             continue
@@ -1659,7 +1665,21 @@ def _merge_card_contracts(parts: list[dict]) -> dict:
                 continue
             seen_n.add(key)
             nominations.append(n)
-    return {"card_patches": patches, "stream": stream, "nominations": nominations}
+        for pp in part.get("project_patches") or []:
+            key = json.dumps(
+                [pp.get("project_id"), pp.get("slot_key"), pp.get("value")],
+                ensure_ascii=False, sort_keys=True,
+            )
+            if key in seen_proj:
+                continue
+            seen_proj.add(key)
+            project_patches.append(pp)
+    return {
+        "card_patches": patches,
+        "stream": stream,
+        "nominations": nominations,
+        "project_patches": project_patches,
+    }
 
 
 

@@ -207,6 +207,12 @@ versions:
     created_at: '2026-12-09T00:00:00Z'
     note: 2.1 目标收缩（2026-12-09 用户定稿）：基座 v030（原件不动）。① 新增最高优先级硬约束：只提炼关于这个人的内容，判据是主体是不是人（技术事实/命令/端口/路径/版本号/部署步骤/报错排查无人做主体一律空，宁可空不许凑）+ 主体判据正反例 6 条；② 删 nominations 提名指令、非空结构示例中的 nominations 条目与示例中的提名输出（提名改由用户在该会话显式触发，nominations 恒为空；三数组契约结构保留）；③「四、禁止项」顺延为「三」；④ {{sunk_refs}} 注释去掉「避免重复提名」。active 仍 v029，灰度由主控。
     status: candidate
+  - version: v034
+    file: versions/l1_extraction/v034.txt
+    sha256: 81d7accbdab3ceeaadcf4808c9119328e06cec5babb54ee6fd733f38c9ace9b9
+    created_at: '2026-12-10T00:00:00Z'
+    note: C2 项目卡契约（2026-12-10 起草，candidate）：基座 v033（原件不动，2.1 收缩灰度基线保持不变）。增量：① 顶层四数组 card_patches / stream / project_patches / nominations，四者必须同时存在；② 新增「三、project_patches」节——6 槽位（goal/stage/decisions/blockers/stack/next）、project_id 只能来自原文（取不到整条不输出）、只写项目状态不写事件、同项目同槽最多一条、value 恒为字符串（≤120 字，stack ≤60）；③ 显式 carve-out：项目状态是「无人主体一律空」硬约束的**唯一例外**，且不得改写成 stream/card_patches 绕过；④ 禁止项由「三」顺延为「四」，正例补一条带 project_patches 的示例。active 仍 v029，代码开关 refine.project_card.enabled 默认关。
+    status: candidate
   l1_research:
   - version: v001
     file: versions/l1_research/v001.txt

@@ -175,6 +175,8 @@ def replay_pending(
                     card_patches=list(payload.get("card_patches") or []),
                     stream=list(payload.get("stream") or []),
                     nominations=list(payload.get("nominations") or []),
+                    # v034（C2）：补跑/重放路径同样要还原第四数组，漏则补跑数据静默丢
+                    project_patches=list(payload.get("project_patches") or []),
                 )
         result = refine_mod.RefineResult(file_id=file_id, memories=normalized)
         if contract is not None:

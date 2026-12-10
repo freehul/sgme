@@ -478,6 +478,120 @@ def _fallback_direct_store(
             "unit_edges": unit_edges}
 
 
+def _persist_project_patches(
+    project_items: list[dict],
+    mem_conn: sqlite3.Connection,
+    file_id: str,
+    stats: dict,
+    project_cfg: dict,
+) -> None:
+    """v034 ``project_patches`` → ``project_cards``（D-100 / T-516 C2）。
+
+    语义（C0/C1 已裁定，别在这里改）：
+    - 每条走 ``project_card_dao.append_item``：单值槽（goal/next）由 DAO 退化为覆盖；
+      多值槽滚动追加、溢出淘汰最旧（数组序=写入序）。
+    - **未登记项目 → 拒收**（``ProjectNotFoundError``）：不猜、不自动建 ``project_meta``
+      （项目注册是用户主动动作），计 ``blocked_project_unknown``。
+    - **「项目已登记但无卡」不是异常**：DAO 内部自愈建空卡后正常追加，不计数、不告警。
+      两者别混：前者是「项目不存在」，后者是「卡还没建」。
+    - 单条失败不阻塞主流程（与 card_patches 段同款）；一个文件**至多一条**
+      ``anomaly_warn``（聚合计数 + 前 3 条被拒摘要），零拒绝不发事件。
+
+    截断：``refine.project_card.max_patches_per_file``（默认 10）——护栏，不是判定阈值。
+    超出按输出顺序保留前 N 条，被截条数进 ``truncated_project_patches``。
+    """
+    from sgme.data import project_card_dao
+
+    limit = 10
+    raw_limit = project_cfg.get("max_patches_per_file", 10)
+    try:
+        limit = max(1, int(raw_limit))
+    except (TypeError, ValueError):
+        limit = 10
+
+    if len(project_items) > limit:
+        dropped = len(project_items) - limit
+        stats["truncated_project_patches"] = dropped
+        project_items = project_items[:limit]
+        logger.warning(
+            "项目卡 patch 超单文件上限（%d > %d），保留前 %d 条、截掉 %d 条（file=%s）",
+            len(project_items) + dropped, limit, limit, dropped, file_id,
+        )
+
+    samples: list[dict] = []
+    for item in project_items:
+        project_id = str(item.get("project_id") or "")
+        slot_key = str(item.get("slot_key") or "")
+        value = item.get("value")
+        reason = item.get("reason")
+        reason_text = f"refine:{file_id}" + (f" {reason}" if reason else "")
+        try:
+            project_card_dao.append_item(
+                mem_conn,
+                project_id,
+                slot_key,
+                value,
+                changed_by="agent",
+                reason=reason_text,
+            )
+            stats["project_patches"] += 1
+        except project_card_dao.ProjectNotFoundError:
+            stats["blocked_project_unknown"] += 1
+            samples.append({
+                "project_id": project_id, "slot_key": slot_key,
+                "value": str(value)[:80], "error": "project_not_found",
+            })
+            logger.warning(
+                "项目卡 patch 拒收（项目未登记，不自动建项目）: %s.%s（file=%s）",
+                project_id, slot_key, file_id,
+            )
+        except project_card_dao.ProjectCardLimitError as e:
+            stats["blocked_card_limit"] += 1
+            samples.append({
+                "project_id": project_id, "slot_key": slot_key,
+                "value": str(value)[:80], "error": "card_limit",
+            })
+            logger.warning("项目卡 patch 超上限（跳过该条）: %s.%s: %s", project_id, slot_key, e)
+        except ValueError as e:
+            stats["blocked_card_invalid"] += 1
+            samples.append({
+                "project_id": project_id, "slot_key": slot_key,
+                "value": str(value)[:80], "error": "invalid",
+            })
+            logger.warning("项目卡 patch 非法（跳过该条）: %s.%s: %s", project_id, slot_key, e)
+
+    blocked = (
+        stats["blocked_project_unknown"]
+        + stats["blocked_card_limit"]
+        + stats["blocked_card_invalid"]
+    )
+    if blocked:
+        # 走 signal.engine.publish（带 30 分钟同源同类型 suppress_hint），不裸插 DAO：
+        # 消费端（SCSM 抑制窗口）依赖该提示。
+        from sgme.signal import engine as signal_engine
+
+        signal_engine.publish(
+            event_type="anomaly_warn",
+            source="project_card",
+            payload={
+                "file_id": file_id,
+                "written": stats["project_patches"],
+                "blocked_project_unknown": stats["blocked_project_unknown"],
+                "blocked_card_limit": stats["blocked_card_limit"],
+                "blocked_card_invalid": stats["blocked_card_invalid"],
+                "truncated": stats["truncated_project_patches"],
+                "samples": samples[:3],
+            },
+            mem_conn=mem_conn,
+        )
+    logger.info(
+        "项目卡 patch file=%s：写入 %d / 项目未登记 %d / 超限 %d / 非法 %d / 截断 %d",
+        file_id, stats["project_patches"], stats["blocked_project_unknown"],
+        stats["blocked_card_limit"], stats["blocked_card_invalid"],
+        stats["truncated_project_patches"],
+    )
+
+
 def _persist_nominations(
     nomination_items: list[dict],
     mem_conn: sqlite3.Connection,
@@ -643,6 +757,10 @@ def _persist_card_contract(
     stream_items = list(getattr(contract, "stream", None) or [])
     patch_items = list(getattr(contract, "card_patches", None) or [])
     nomination_items = list(getattr(contract, "nominations", None) or [])
+    # v034（D-100 / T-516 C2）：项目卡补丁 + 内层第二道闸（开卡片契约之后才可能开它）
+    project_items = list(getattr(contract, "project_patches", None) or [])
+    project_cfg = (cfg.get("refine") or {}).get("project_card") or {}
+    project_enabled = isinstance(project_cfg, dict) and project_cfg.get("enabled") is True
 
     stats = {
         "stored": 0,
@@ -652,13 +770,31 @@ def _persist_card_contract(
         "skill_nominated": 0,
         "wiki_nominated": 0,
         "nominations_skipped": 0,
-        "contract_empty": not (stream_items or patch_items or nomination_items),
+        # ⚠️ 早退判定必须把 project_items 算进来（**但不能改变开关关时的行为**）：
+        #   只改 CardContract.is_empty() 不够——这里用的是局部变量。三数组全空 +
+        #   project_patches 非空时若早退，项目卡 patch 会静默丢失（C2 审查 A3）。
+        "contract_empty": not (
+            stream_items
+            or patch_items
+            or nomination_items
+            or (project_enabled and project_items)
+        ),
         "fallback": False,
         "l15_error": None,
         "scope_rejected": 0,
         # 2.1 目标收缩规则闸（T-513 第 0 步）：被拦条数必须计量，不静默丢弃
         "blocked_no_person": 0,
     }
+    # A5（C2 审查）：project 相关 stats 键只在开关开启时引入——
+    # 开关关时 stats 的键集合与今天完全一致，避免改动既有消费方。
+    if project_enabled:
+        stats.update({
+            "project_patches": 0,
+            "blocked_project_unknown": 0,
+            "blocked_card_limit": 0,
+            "blocked_card_invalid": 0,
+            "truncated_project_patches": 0,
+        })
     # T-491：本批 stream 新落库的 memory_id（提炼晋升对账的输入）
     new_memory_ids: list[str] = []
     if stats["contract_empty"]:
@@ -863,6 +999,10 @@ def _persist_card_contract(
                 "卡片契约写槽失败（跳过该条）: %s.%s: %s",
                 patch.get("card"), patch.get("slot"), e,
             )
+
+    # ---- project_patches → project_cards（v034，D-100 / T-516 C2；开关默认关）----
+    if project_enabled and project_items:
+        _persist_project_patches(project_items, mem_conn, file_id, stats, project_cfg)
 
     # ---- nominations → T-489：skill 指针 / wiki 草稿（幂等，失败不阻塞）----
     if nomination_items:

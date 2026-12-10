@@ -206,6 +206,9 @@ FILES = {
     "project_card_dao": S / "data" / "project_card_dao.py",
     # D-100（2026-12-10）：项目卡人工通道（T-516 C1 面，C1 审查 A2 补）
     "project_ops": S / "operations" / "project.py",
+    # D-100（2026-12-10）：项目卡自动通道（T-516 C2 面，C2 审查 A6 补）
+    "card_contract": S / "engine" / "card_contract.py",
+    "pipeline": S / "engine" / "pipeline.py",
     "core_cards_mod": S / "profile" / "core_cards.py",
     "routes_cards": S / "server" / "routes_cards.py",
     "operations_cards": S / "operations" / "cards.py",
@@ -1537,6 +1540,22 @@ def _(self):
         ("HTTP 项目卡端点（GET / PATCH .../{project_id}/card）",
          *has("routes_admin", '@router.get("/v1/admin/projects/{project_id}/card")',
               '@router.patch("/v1/admin/projects/{project_id}/card")')),
+        # C2 面（2026-12-10 审查 A1/A6 定稿）：v034 四数组解析 + 管线接线 + 三处重建点
+        ("解析层 project_patches 校验（v034，只收字符串 / 6 槽白名单）",
+         *has("card_contract", 'PROJECT_CONTRACT_KEY = "project_patches"',
+              "def _validate_project_patches(items: list[Any]",
+              "value 必须是字符串（数组/对象不允许）")),
+        ("管线 project_patches 落库 + 两类异常计数 + 聚合告警",
+         *has("pipeline", "def _persist_project_patches",
+              "project_card_dao.append_item",
+              "blocked_project_unknown",
+              'event_type="anomaly_warn"')),
+        ("重建点①refine 还原第四数组（漏则静默丢）",
+         *has("refine", 'project_patches=list(cc_payload.get("project_patches")')),
+        ("重建点②chunk_replay 补跑还原第四数组",
+         *has("chunk_replay", 'project_patches=list(payload.get("project_patches")')),
+        ("重建点③l2_extraction 多块合并认第四数组",
+         *has("l2_extraction", '"project_patches": project_patches')),
     ]
 
 

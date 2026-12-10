@@ -960,6 +960,27 @@ def create_app(
     # 从 DB 回刷 cfg["dimensions"]：包含 API 运行时新增/停用的维度，保证 L1 提示词与 DB 一致
     cfg["dimensions"] = memory_dao.list_dimensions(mem_conn, active_only=True)
 
+    # 项目卡自动写入的准入自检（D-100 / T-516 C2，2026-12-10）：
+    # 开关开着但项目池是空表 = 每条 patch 都会被 ProjectNotFoundError 拒掉（100% 拒收
+    # + 一次提炼一条告警）。启动时喊一声，防「补登记后又被人清库」这类漂移。
+    _pc_cfg = (cfg.get("refine") or {}).get("project_card") or {}
+    if isinstance(_pc_cfg, dict) and _pc_cfg.get("enabled") is True:
+        try:
+            _projects = mem_conn.execute(
+                "SELECT COUNT(*) FROM project_meta"
+            ).fetchone()[0]
+        except Exception as e:  # noqa: BLE001 —— 自检失败不阻塞启动
+            logger.warning("项目卡准入自检失败（不阻塞）: %s", e)
+            _projects = None
+        if _projects == 0:
+            logger.warning(
+                "refine.project_card.enabled=true 但 project_meta 为空表（0 行）——"
+                "所有项目卡 patch 将被拒收（ProjectNotFoundError）。"
+                "先跑 scripts/register_known_projects.py 补登记项目。"
+            )
+        elif _projects:
+            logger.info("项目卡自动写入已启用（project_meta %d 个项目）", _projects)
+
     # 鉴权配置
     bearer = bearer_token if bearer_token is not None else os.environ.get("SGME_BEARER_TOKEN")
     store = AgentKeyStore(

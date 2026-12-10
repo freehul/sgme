@@ -917,6 +917,15 @@ DEFAULT_REFINE_CONFIG = {
     "card_contract": {
         "enabled": False,
     },
+    # 项目卡自动写入通道（D-100 / T-516 C2，2026-12-10）：v034 的 project_patches →
+    # project_cards（一项目一卡）。**独立于 card_contract 的第二道闸**：卡片契约灰度开、
+    # 项目卡不开是常见组合。默认关的硬理由：生产 project_meta 为空表（0 行）时一开就是
+    # 100% 拒收（ProjectNotFoundError）+ 刷告警——先补登记项目再开。
+    # max_patches_per_file 是护栏（防 8B 一次吐几百条刷爆卡），不是判定阈值。
+    "project_card": {
+        "enabled": False,
+        "max_patches_per_file": 10,
+    },
     "refine_on_append": False,
     "batch_scan": {
         "enabled": True,
@@ -2456,6 +2465,18 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
         if isinstance(cc.get("enabled"), bool):
             dst_cc["enabled"] = cc["enabled"]
         base["card_contract"] = dst_cc
+    # 项目卡自动写入开关（D-100 / T-516 C2，2026-12-10）：与 card_contract 同款嵌套灰度段。
+    # 缺段/非法值一律按默认（关），不静默沿用用户乱写的值。
+    pc = user_cfg.get("project_card")
+    if isinstance(pc, dict):
+        dst_pc = copy.deepcopy(base["project_card"])
+        if isinstance(pc.get("enabled"), bool):
+            dst_pc["enabled"] = pc["enabled"]
+        raw_limit = pc.get("max_patches_per_file")
+        if (isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                and raw_limit >= 1):
+            dst_pc["max_patches_per_file"] = raw_limit
+        base["project_card"] = dst_pc
     # 本地提炼档（2026-11-29，P1 内容零出本机）：新段不在合并白名单 → sgme.yaml 里
     # 写了也会被静默丢弃（B121 系列同款缺陷）。逐键显式透传 + 类型校验。
     # ⚠️ base 是 `dict(DEFAULT_REFINE_CONFIG)` 浅拷贝——嵌套字典与模块级默认值共享，

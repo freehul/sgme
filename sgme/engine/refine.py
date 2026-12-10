@@ -966,17 +966,21 @@ def refine_file(
         cc_payload = prompt_meta.pop("card_contract", None)
         cc_chunk_time = prompt_meta.pop("card_contract_chunk_time", None)
         if cc_payload is not None:
+            # v034（D-100 / T-516 C2）：**第四数组必须一起还原**——这里漏一个字段，
+            # 下游 `_persist_card_contract` 永远看不到 project_patches（静默丢、测试仍绿）。
             result.card_contract = card_contract_mod.CardContract(
                 card_patches=list(cc_payload.get("card_patches") or []),
                 stream=list(cc_payload.get("stream") or []),
                 nominations=list(cc_payload.get("nominations") or []),
+                project_patches=list(cc_payload.get("project_patches") or []),
             )
             result.card_contract_chunk_time = cc_chunk_time
             logger.info(
-                "卡片契约通道产出: patches=%d stream=%d nominations=%d (file=%s)",
+                "卡片契约通道产出: patches=%d stream=%d nominations=%d project_patches=%d (file=%s)",
                 len(result.card_contract.card_patches),
                 len(result.card_contract.stream),
-                len(result.card_contract.nominations), file_id,
+                len(result.card_contract.nominations),
+                len(result.card_contract.project_patches), file_id,
             )
         result.prompt_versions["l1_extraction"] = prompt_meta
         # 块级失败（2026-11-03）：单块失败被 continue 吞掉，整份仍会标 refined →
