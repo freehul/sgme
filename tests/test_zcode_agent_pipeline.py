@@ -71,7 +71,11 @@ def test_import_persists_memories_and_advances_cursor(home):
     out = staging / manifest["tasks"][0]["out_path"]
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps([
-        {"content": "用户有 4080S 显卡", "memory_type": "fact",
+        # T-514：原数据「用户有 4080S 显卡」会被 route_guard R2（env_fact_to_card：
+        # 硬件词 + 拥有动词）判成环境事实进环境卡、不进记忆池 → 断言落库 1 条必失败。
+        # 该用例测的是「导入→落库→推进游标」链路，不是环境事实的去向，
+        # 故换成人相关事实（无硬件词），链路断言意图不变。
+        {"content": "用户偏好先看结论再看细节", "memory_type": "fact",
          "priority": 50, "time_velocity": "static", "dimensions": ["skills"]},
     ], ensure_ascii=False), encoding="utf-8")
 
@@ -81,7 +85,7 @@ def test_import_persists_memories_and_advances_cursor(home):
 
     m = sqlite3.connect(str(home / "data" / "memory.db"))
     assert m.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
-    assert m.execute("SELECT content FROM memories").fetchone()[0] == "用户有 4080S 显卡"
+    assert m.execute("SELECT content FROM memories").fetchone()[0] == "用户偏好先看结论再看细节"
 
     s = sqlite3.connect(str(home / "data" / "session.db"))
     status, seq = s.execute("SELECT status, last_refined_seq FROM raw_files").fetchone()
