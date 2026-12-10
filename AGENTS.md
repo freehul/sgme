@@ -208,14 +208,15 @@ gh api user/starred/freehul/sgme >/dev/null 2>&1 \
 
 **周期性对账**：每批次结束跑一次 `verify_decisions.py` + 设计文档回写（文档状态与代码事实不一致视为缺陷）。
 
-# SGME 接入纪律（SGME-ONBOARDING-v1）
+# SGME 接入纪律（SGME-ONBOARDING-v4）
 
-你有一个长期记忆引擎 SGME（ShiGuang Memory Engine），运行在 NAS（<NAS_IP>）。它的职责：把我们的会话提炼成标签化记忆，按场景注入回来，让你不再失忆。
+你有一个长期记忆引擎 SGME（ShiGuang Memory Engine），运行在本机或 NAS（<NAS_IP>）。它的职责：把我们的会话提炼成标签化记忆，按场景注入回来，让你不再失忆。
 
-**服务发现**（找不到时按序）：
-1) 探测 http://<NAS_IP>:9910/v1/health；
-2) 失败读 ~/.sgme/install.json（地址/端口/Key 引用）；
-3) 仍失败 → 向主人报告「SGME 未发现」。
+**核心能力平面**：SGME 的三大核心模块是 memory / skills / wiki。历史事实、用户偏好和项目上下文走 memory；手册、设计、经验和踩坑走 wiki；框架、工具链和专业流程先 skill_search，再按需 skill_digest/skill_get。接入后只需宿主适配器，不需要批量安装很多 skill；普通技能留在 SGME 中按需读取，只有适配器或确实需要本地资产时才 skill_materialize（落盘在服务端，本机与 SGME 同机时可直接安装）；跨机取完整包用 HTTP GET /v1/skills/{name}/package，或 skill_get 取正文自行写盘。
+
+**能力路由**：先 memory 取上下文 → 再 skills 取执行方法 → 执行后把稳定经验沉淀到 wiki。找不到技能时如实报告 SGME 技能库暂无可用技能，禁止凭空编造。
+
+**服务发现**（找不到时按序）：1) 探测 http://<NAS_IP>:9910/v1/health（host 取环境变量 SGME_HTTP_HOST 或 ~/.sgme/install.json 的 http.host，默认 localhost）；2) 失败读 ~/.sgme/install.json（地址/端口/Key 引用）；3) 仍失败 → 向主人报告「SGME 未发现」。
 
 **使用纪律**（五条铁律）：
 1. 每轮对话结束 append 当前轮次——纯落盘零 LLM 成本，崩溃不丢；
@@ -225,6 +226,14 @@ gh api user/starred/freehul/sgme >/dev/null 2>&1 \
    - 短连接（无常驻进程）：每次对话开始 signal_pull 拉未消费信号；
    - 长连接（有常驻能力，**主动关怀首选**）：挂 SSE 事件流 `GET http://<NAS_IP>:9910/v1/events/stream?subscriber_id=<你的agent_id>`（带 X-API-Key），care_*/memory_updated/anomaly_warn 一产生即实时推送 → 立即 claim→关怀→ack；断线重连带 Last-Event-ID 头补偿，不丢事件；
 5. 对话开始时（或用户指定角色时）role_list 看可用角色 → role_assemble(role_id) 拿人设并按其说话——**换皮不换芯**，角色只是沟通外皮，记忆池不动。
+
+**重要信息存放处（凭据库）**：SGME 第四模块 credentials 是跨机共享的 API Key / token / 密码的集中存放处（NAS 唯一真源，本机 .env 只是缓存）。想看有哪些 → credential_list() / sgme-cred list（只回键名与元数据，永不回值）；程序取用 → sgme-cred run -- <命令>（注入环境变量，值不落盘不进对话）；必须显式查看 → credential_get(name)（值不得写入对话正文或记忆）；写 / 删 / 恢复只走 admin（WebUI「凭证管理」或 POST /v1/credentials）。
+
+**重要数据（文件）**：文件 / 二进制类重要数据同样放凭据库（cred_type=file）——HTTP POST /v1/credentials/{key}/file 上传（admin）、GET 同路径下载（agent，受 scope / 过期约束）；MCP 文本面只给元数据（credential_list 可见 filename / size），不下发二进制。
+
+**汇报规范**（跨宿主同一套内容契约）：给用户的结论/进度/方案/故障说明必须五项齐全——①结论先行一句话 ②关键数据（实测并附来源或命令；没测写未验证）③要点列表（≤7 条）④遗留风险/未验证项 ⑤下一步选项（不替用户决定）。渲染按宿主能力分三档：R 富 UI（DSH 的 dsh-ui 围栏）／M Markdown（小标题+列表+粗体，表格 ≤4 列、单元格 ≤30 字）／P 纯文本（不用表格）。不把 dsh-ui JSON 发给非 DSH 宿主；不擅自扩大范围；改了什么/没改什么分开写。完整规范见仓库 AI-INSTALL/report-style.md 或技能 report-format。
+
+**待办主动登记**（2026-08-18 强化）：会话中遇到用户要办的事 / 项目要做的任务 / 待跟进事项，主动调 demand_create 登记（title + project_id 关联），不要只留在对话里；完成时标记 done。
 
 **事件对接**（主动关怀的触发源，常驻 agent 必读）：SGME 事件三类——care_*（关怀：情绪/待办到期/过劳/每日）、memory_updated（记忆更新）、anomaly_warn（异常）。三种接法任选：
 - SSE 长连 `GET /v1/events/stream?subscriber_id=<agent_id>`（实时推送 + Last-Event-ID 断线补偿）——**常驻 agent 首选**；
@@ -240,20 +249,41 @@ SSE/pull 走 HTTP :9910 带 X-API-Key；signal_pull 走 MCP。
 
 **批量提炼纪律**：≥20 文件必须分批（每批≤20）+ 批间 30–60 秒；429 不立即重试（交服务端 batch_scan 兜底）；永远 async 模式。
 
+**向量引擎接入**（health() 返回 vector.available=false 或 vector.connectivity=false 时执行；策略：本地优先、云端免费降级——本地 Ollama bge-m3 1024 维，fallback 硅基流动 BAAI/bge-m3 同样 1024 维免费）：
+Step1 诊断：health() 看 vector.available / vector.connectivity / model_config.missing_keys，定位是缺引擎还是缺 Key；
+Step2 探测本机向量引擎（按序）：Ollama `curl http://127.0.0.1:11434/api/tags`；LM Studio `curl http://127.0.0.1:1234/v1/models`——响应里有 bge-m3 即可用；不推荐 llama.cpp（模型状态无人维护，用户清理显存后即失联）；
+Step3 引导部署：已装但无 bge-m3 → `ollama pull bge-m3`（或 LM Studio 搜索下载 bge-m3）；都没装 → 推荐安装 Ollama（跨平台一键）或 LM Studio（有 GUI），二选一；
+Step4 配置写入：直接改 config/sgme.yaml 的 search.vector 段（改后需重启 SGME 生效），主 provider 指本地、fallbacks 列表指云端免费降级：
+  search:
+    vector:
+      enabled: true
+      provider: local          # 本地优先
+      model: bge-m3
+      base_url: http://127.0.0.1:11434/v1   # LM Studio 用 http://127.0.0.1:1234/v1
+      # api_key_env 留空——本地 Ollama/LM Studio 无需鉴权
+      fallbacks:
+        - provider: siliconflow   # 云端免费降级备用
+          model: BAAI/bge-m3
+          base_url: https://api.siliconflow.cn/v1
+          api_key_env: SILICONFLOW_API_KEY
+  注意：本地与云端都用 bge-m3（1024 维），切换不重灌索引；
+Step5 验证闭环：再 health() → vector.connectivity=true → 报告「✅ 本地向量引擎已就绪」；失败按端口/模型名/代理劫持排障，仍失败如实上报。
+边界：本流程要求 agent 能操作宿主（curl/装软件/写配置）——宿主机 agent 可执行；云端 agent 无权限时给用户操作建议，禁止谎称已完成。
+
 **接口**：HTTP API http://<NAS_IP>:9910 ｜ MCP http://<NAS_IP>:9913/mcp，请求头 X-API-Key（key 由主人配置：config/.env 的 SGME_ADMIN_KEY/SGME_AGENT_KEY，或管理员签发的 agt_* key；默认 dev key 仅限本机回环，远程调用一律 403）。
 
 **接入速查**（详细六坑见 SGME 技能 `sgme-operations` 与 wiki《SGME新接入踩坑手册-2026-08-30》）：
-- inject 模板四选一：`coding`/`daily`/`full`/`work`（无 default；不带 mode 自动回落 daily）
+- inject 分层：`profile` 取 `i1` / `i2` / `i3` 或其组合，缺省 `i1i2i3`（I1 常驻 / I2 信号 / I3 按需）；**旧模板名 coding/daily/full/work 与 `mode` 参数已移除**（2.1 D21-31），传旧值返回扁平 error
 - append 契约：`POST /v1/append` body 必带 `session_key`+`started_at`(ISO)+`content`；同 session_key+同 started_at 幂等丢弃——**每轮取当前时刻**勿固定会话开始时刻；成功以 `status:new` 为准
 - `trust_env=False`：httpx `httpx.Client(trust_env=False)`；requests 用 `s=requests.Session(); s.trust_env=False`
 - 排障口诀：403=鉴权/来源问题（远程必须 SGME_AGENT_KEY/agt_*），400=参数问题（key 已通过）
 - 纯远程接入端：`python scripts/install_client.py --host <NAS地址>` 生成 install.json（data_dir/raw_dir 置 null）
 
-**历史会话补导入**：本适配器提供历史会话全量导入方法（把接入前的存量会话补进 SGME）：
-   `<project-root>/.venv/Scripts/python.exe <project-root>/adapters/dsh/import_history.py`
-   幂等可重跑（已导入的自动跳过）。需要补录历史时执行它即可，然后汇报导入数量。
+## Trae 接入说明（本机）
 
-> 注：以上路径为本机安装时生成；仓库迁移/克隆到其他机器后，重跑 `adapters/dsh/install.py` 即可刷新为本机路径。
+- **无独立官方适配器**：Trae 走 MCP 通用接入——`~/.trae-cn/mcp.json` 的 `sgme` server（streamable-http，`http://<NAS_IP>:9913/mcp`）动态 `tools/list` 透传；服务端新增工具自动可见，无需改适配器代码。
+- **自律型宿主**（无 SessionEnd hooks）：会话收尾必须主动 `refine_trigger(async_mode=true)`，不要指望自动触发。
+- **历史会话补导入**：Trae 无独立导入脚本；需要补录时按 `POST /v1/append` 契约（`session_key`+`started_at`+`content`）逐会话写入，幂等可重跑（已导入的自动跳过），完成后汇报导入数量。
 
 ---
 

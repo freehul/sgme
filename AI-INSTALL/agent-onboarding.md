@@ -129,7 +129,7 @@ asyncio.run(main())
 |---|---|---|
 | `agent_onboarding` | 连接即发现：版本/能力清单/快速上手 | 接入后第一个调它 |
 | `append` | L0 捕获：写入原始会话（幂等） | `append(session_key, started_at, content)`，content 首行须 `# {ISO时间戳} {role}` |
-| `inject` | 记忆注入：按模式模板返回画像块 | `inject(mode='daily')` 拿当日画像 |
+| `inject` | 记忆注入：按 I1/I2/I3 分层返回画像块 | `inject(profile='i1i2i3')` 拿完整画像（单层 i1/i2/i3 或组合） |
 | `search` | 混合检索：BM25 + 向量 + RRF，带溯源（记忆池 + 技能，默认 scopes=["memory","skills"]） | `search(query, limit)` |
 | `answer` | 聚合型提问（计数/列举/时序推理），服务端多一步 LLM 合成后直接返回答案 | `answer("我一共提过几次 X")` |
 | `wiki_search` | 检索 wiki 知识库（wiki_pages 知识文档，FTS5 BM25 + 兜底） | `wiki_search(query, limit)` |
@@ -449,7 +449,7 @@ search:
 
 - **注册**：无独立注册步骤——`append` 写入第一条会话即完成接入（同一 `session_key` 延续会话）。
 - **提炼**：`refine_trigger` / `refine_batch` 触发，`refine_status` 查进度。
-- **回忆**：`search(query)` 混合检索带溯源；`inject(mode='daily')` 注入当日画像；`memory_get` 看细节。
+- **回忆**：`search(query)` 混合检索带溯源；`inject(profile='i1i2i3')` 注入画像；`memory_get` 看细节。
 - **关怀**：`signal_pull` 拉未消费关怀信号 → `signal_claim` 原子认领 → 关怀用户 → `signal_ack` 回执（谁消费谁标记，防多 agent 重复打扰）。
 - **管理**：`memory_reject` 纠错（不删除、可恢复）；`stats` / `health` 看状态；`config_get` / `config_update` 读写配置。
 - **技能获取**：`skill_search(query)` 检索专业能力 → `skill_get(name)` 拉全文注入上下文 → 按技能执行；无命中如实告知用户（详见冷启动包中的《技能检索协议》）。

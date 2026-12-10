@@ -74,7 +74,7 @@ SGME 已把常用开发能力纳入统一技能库，Agent 不需要另外批量
 - 健康检查：GET /v1/health（无需 X-API-Key，Bearer 可选）
 - 关键端点：
   - POST /v1/append：写入会话（session_key/started_at/content/agent_id/ended_at）→ 触发提炼
-  - POST /v1/inject：注入画像（mode=daily 等，max_tokens 控制）
+  - POST /v1/inject：注入画像（profile=i1/i2/i3 或其组合，缺省 i1i2i3；max_tokens 控制预算）
   - POST /v1/search：统一检索（scopes=[memory, wiki/scenes, wiki_pages]）
   - GET /v1/wiki/search?q=：知识库检索（FTS5 BM25 + LIKE 兜底）
   - GET /v1/wiki/pages?category=：按分类列页面
@@ -85,7 +85,7 @@ SGME 已把常用开发能力纳入统一技能库，Agent 不需要另外批量
   - POST /v1/wiki/evolve/trigger：自进化触发（会话→经验→写回手册）
 
 ### 2. MCP（:9913，同进程）
-工具集：append / inject / search / memory_get / memory_reject / refine_trigger / refine_batch / refine_status / stats / health / wiki_search / wiki_pages / wiki_page / wiki_page_add / wiki_page_update / wiki_evolve_trigger / config_get / agent_onboarding
+工具集：以 MCP `tools/list` 为准（当前 67 个，覆盖 memory / skills / wiki / credentials 四模块）；常用：append / inject / search / memory_get / memory_reject / refine_trigger / refine_batch / refine_status / stats / health / wiki_* / skill_* / credential_* / agent_onboarding
 
 ### 3. DSH 桥接（dsh-sgme 插件，会话内工具）
 memory_search（L1.5 记忆池检索）/ wiki_search（知识库检索）/ wiki_pages / wiki_page / signal_pull / signal_claim / signal_ack（关怀信号闭环）
