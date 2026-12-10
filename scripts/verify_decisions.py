@@ -72,7 +72,7 @@ S = ROOT / "sgme"
 #   **已补断言**（10 格判空 / episodic 后门 / PENDING 哨兵 / discard 真实丢弃落点 /
 #   阴影计数落盘）；D-99 = 会话触发沉淀（wiki/skill 由用户显式触发，提名停用）
 #   ——仍人工验，待 T-508 提示词升 active 后再补 nominations 断言
-TOTAL_DECISIONS = 94
+TOTAL_DECISIONS = 95
 
 # 常用文件（断言按需取用；文件不存在 → 该断言判失败，并给出预期路径）
 FILES = {
