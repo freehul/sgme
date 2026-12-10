@@ -62,6 +62,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .opt:hover { border-color:var(--accent); }
   .opt.on { background:var(--accent); border-color:var(--accent); color:#111; font-weight:600; }
   .opt kbd { font-size:11px; opacity:.6; margin-left:5px; }
+  .opt .en { font-size:11px; opacity:.45; margin-left:6px; font-family:ui-monospace,Consolas,monospace; }
   textarea { width:100%; min-height:52px; background:#111; color:var(--fg);
              border:1px solid var(--border); border-radius:6px; padding:9px;
              font:14px/1.5 inherit; resize:vertical; }
@@ -99,6 +100,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
 const DATA = __DATA__;
 const TYPE = ["semantic","episodic","procedural","convention","state"];
 const SCOPE = ["user","agent","project","none"];
+const TYPE_CN = {semantic:"事实／语义", episodic:"一次经历", procedural:"可复用做法",
+                 convention:"对 agent 的强制要求", state:"一次性中间态"};
+const SCOPE_CN = {user:"本人或他的世界", agent:"角色第一人称", project:"项目语境", none:"脱离情境"};
 const TKEY = ["1","2","3","4","5"], SKEY = ["q","w","e","r"];
 const STORE = "sgme_state_relabel_v1";
 
@@ -126,18 +130,19 @@ function render() {
     <div class="card">
       <div class="content">${esc(d.content)}</div>
       <div class="orig">
-        原标注：<b>${d.gold_type} / ${d.gold_scope}</b>
+        原标注：<b>${TYPE_CN[d.gold_type]||d.gold_type} / ${SCOPE_CN[d.gold_scope]||d.gold_scope}</b>
+        <span class="en">${d.gold_type} / ${d.gold_scope}</span>
         ${d.note ? `　理由：${esc(d.note)}` : '　<span class="warn">（原标注无理由）</span>'}
       </div>
       <div class="row">
         <div class="label">type</div>
         <div class="opts">${TYPE.map((t,i)=>
-          `<button class="opt ${m.type===t?'on':''}" data-t="${t}">${t}<kbd>${TKEY[i]}</kbd></button>`).join("")}</div>
+          `<button class="opt ${m.type===t?'on':''}" data-t="${t}" title="${t}">${TYPE_CN[t]}<span class="en">${t}</span><kbd>${TKEY[i]}</kbd></button>`).join("")}</div>
       </div>
       <div class="row">
         <div class="label">scope</div>
         <div class="opts">${SCOPE.map((s,i)=>
-          `<button class="opt ${m.scope===s?'on':''}" data-s="${s}">${s}<kbd>${SKEY[i].toUpperCase()}</kbd></button>`).join("")}</div>
+          `<button class="opt ${m.scope===s?'on':''}" data-s="${s}" title="${s}">${SCOPE_CN[s]}<span class="en">${s}</span><kbd>${SKEY[i].toUpperCase()}</kbd></button>`).join("")}</div>
       </div>
       <div class="row">
         <div class="label">判定理由（必填，口径要可追溯）</div>
