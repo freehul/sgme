@@ -196,7 +196,13 @@ def test_2_0_types_compat():
     """2.0 七值别名归一：约束→memory（绑情境）、事实→空（不绑情境，原 wiki）。"""
     route, _, _ = decide_route({"type": "约束", "scope": "user", "content": "提交前必须跑测试"})
     assert route == "memory"
-    route, reason, _ = decide_route({"type": "事实", "content": "Redis 属于内存数据库"})
+    # P2′（2026-12-10）：本用例原本不传 scope，靠「缺失即 none」得到 discard。
+    # 判据改后「缺失」= 判据缺失 → PENDING_ROUTE，故这里显式传 none 保持原意
+    # （测的是「2.0 事实类型 + 显式不绑情境」）；缺失场景见
+    # test_semantic_missing_scope_goes_pending_not_discard。
+    route, reason, _ = decide_route(
+        {"type": "事实", "scope": "none", "content": "Redis 属于内存数据库"}
+    )
     assert route == "discard" and reason == "no_person_subject"
 
 
@@ -420,3 +426,68 @@ def test_person_content_still_produces_memory():
     for item in person_samples:
         route, reason, _ = decide_route(item)
         assert route == "memory", (item, route, reason)
+
+
+
+# ---------- P2′（审查 2026-12-10）：scope 缺失 ≠ 不关于人 ----------
+
+def test_semantic_missing_scope_goes_pending_not_discard():
+    """身份事实不会被判空：`fact`（→semantic）+ scope 缺失 → PENDING_ROUTE。
+
+    实测受害者：「用户叫<姓名>，英文名<英文名>…在某市做后端开发」——memory_type=fact、
+    scope IS NULL，原实现命中 `semantic+none → discard`，切 enforce 会直接丢掉身份记忆。
+    按硬规则 1「判不了不许猜」：判据缺失 → 入 routing_inbox 交人工，既不进池也不丢。
+    """
+    route, reason, conf = decide_route({
+        "type": "fact", "scope": None,
+        "content": "用户叫某甲，英文名 Alex，常用网名某乙，在某市做后端开发",
+    })
+    assert route == PENDING_ROUTE
+    assert reason == "scope_unknown"
+    assert conf < 0.7  # 低置信，明确是「判不了」而非「判定了」
+
+
+def test_semantic_unknown_scope_value_goes_pending():
+    """scope 传了但不在四值白名单内（脏数据）→ 同样按判据缺失处理。"""
+    route, reason, _ = decide_route({
+        "type": "semantic", "scope": "team",
+        "content": "用户偏好先看结论再看细节",
+    })
+    assert route == PENDING_ROUTE and reason == "scope_unknown"
+
+
+def test_semantic_explicit_none_still_discards():
+    """D-98 原格不动：**显式** scope=none 的技术事实仍判空。"""
+    route, reason, _ = decide_route({
+        "type": "semantic", "scope": "none",
+        "content": "SQLite 的 WAL 模式指的是一种并发日志机制",
+    })
+    assert route == "discard" and reason == "no_person_subject"
+
+
+def test_semantic_bound_scope_still_memory():
+    """绑情境的语义事实照常落 memory（未受 P2′ 影响）。"""
+    for scope in ("user", "agent", "project"):
+        route, _, _ = decide_route({
+            "type": "semantic", "scope": scope, "content": "偏好先看结论",
+        })
+        assert route == "memory", scope
+
+
+def test_legacy_persona_type_aliased_to_convention():
+    """2.0 存量类型 persona → convention（审计：4,655 条不在别名表，走形态启发式误判 73.5%）。
+
+    别名只解决「类型认不出」，存量重判仍禁止（`docs/research/审计-2.1判据对存量影响面-20261210.md`）。
+    """
+    route, reason, _ = decide_route({
+        "type": "persona", "scope": None, "content": "全程中文交流，技术术语尽量中文",
+    })
+    # convention + 不绑情境 = 表外非法格 → 不猜，交人工（不是 discard）
+    assert route == PENDING_ROUTE and reason == "illegal_combination"
+
+
+def test_legacy_instruction_type_aliased_to_convention():
+    route, reason, _ = decide_route({
+        "type": "instruction", "scope": "agent", "content": "回复结论先行",
+    })
+    assert route == "memory" and reason == "convention_bound"

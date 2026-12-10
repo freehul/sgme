@@ -149,6 +149,14 @@ _TYPE_ALIASES: dict[str, str] = {
     "habit": "convention",
     "method": "procedural",
     "idea": "idea",
+    # ---- 2.0 存量类型（2026-12-10 审计补；**新链路不再产出**）----
+    # 背景：全库 active 里 `persona` 4,655 条、`instruction` 98 条都不在本表，
+    # 走「未知 type」的形态启发式 → persona 73.5% / instruction 66.3% 被判 discard。
+    # 两者语义都是「对 agent 行为的要求/习惯」→ convention。
+    # ⚠️ **禁止用本判据回扫重判存量**（见 docs/research/审计-2.1判据对存量影响面-20261210.md）：
+    # 存量几乎全部缺 scope，重判会丢约七成或造成 inbox 洪泛。
+    "persona": "convention",
+    "instruction": "convention",
 }
 
 #: 绑情境的 scope 白名单（Q1 判据）；none / 缺失 / 未知 → 不绑情境
@@ -495,7 +503,19 @@ def decide_route(item: dict, card_mode: bool | None = None) -> tuple[str, str, f
     # ⑥ 不绑情境：有 2.1 type 时先按 §2.4 联合查表直判（类型轴优先于形态启发式）。
     #    D21-28：convention 只允许 user/agent/project，与 none 组合是非法格，不猜。
     if type_axis == "semantic":
-        # 2.1 收缩（D-98）：不绑情境的事实 = 无人主体的技术内容 → 空（原 wiki）
+        # 2.1 收缩（D-98）：**显式** scope=none 的事实 = 无人主体的技术内容 → 空（原 wiki）
+        #
+        # P2′（审查 2026-12-10）：`scope` 缺失/未知 ≠「不关于人」，只是**模型没标**。
+        # 原实现在这里一律 discard，等于把「判据缺失」当成「无人主体」——实测受害者：
+        # 「用户叫<姓名>，英文名<英文名>…在某市做后端开发」（memory_type=fact → semantic，
+        # scope IS NULL）被判定 discard，切 enforce 时身份事实直接丢失。
+        # 按硬规则 1「判不了不许猜」：缺失/未知 → PENDING_ROUTE 入 routing_inbox 交人工，
+        # 不进记忆池也不丢（可经人工判回）。
+        # 注意：D-98 的 10 格表以「模型已填 scope」为前提，本分支补的是前提缺失的兜底，
+        # **不修改表里任何一格**（显式 none 仍按原格 discard）。
+        raw_scope = str(item.get("scope") or "").strip().lower()
+        if raw_scope != "none":
+            return (PENDING_ROUTE, "scope_unknown", 0.5)
         return _discard("no_person_subject", 0.9)
     if type_axis == "episodic":
         # G-B1 例外保留：episodic+none 允许落 memory（记 source_ref）——
