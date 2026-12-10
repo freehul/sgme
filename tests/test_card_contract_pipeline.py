@@ -722,3 +722,42 @@ def test_pipeline_rule_gate_blocks_mixed_only_tech(mem_conn, monkeypatch):
     assert "docker compose config 之后再切版本" not in contents
     assert "喜欢无卡模式下载" in contents
     assert "上次部署踩了缓存那个坑" in contents
+
+
+def test_rule_gate_blocked_count_is_recorded(mem_conn, monkeypatch):
+    """审查🟡-A（采纳 A1）：被拦条数必须可查——独立 refine_runs 记录，不只进日志。
+
+    背景：`stats["blocked_no_person"]` 原注释写「→ action_counts」，但 action_counts
+    属于上游 l1_extraction 的 run，卡片闸在它下游、run 早已收尾，从未落库。
+    """
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "none", "type": "procedural", "content": "先备份再迁移，最后重启服务验证"},
+        {"scope": "none", "type": "semantic", "content": "uvicorn 默认监听 8000 端口"},
+    )
+
+    pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    row = mem_conn.execute(
+        "SELECT stage, provider, memories_count, action_counts FROM refine_runs "
+        "WHERE stage = 'card_contract_gate'"
+    ).fetchone()
+    assert row is not None, "被拦条数没有落库（仍是只进日志）"
+    assert row["provider"] == "card_gate"
+    assert row["memories_count"] == 2
+    assert '"blocked_no_person": 2' in (row["action_counts"] or "")
+
+
+def test_rule_gate_zero_blocked_writes_no_run(mem_conn, monkeypatch):
+    """无拦截不写记录（无信号不产噪音，与 l3_rules 同口径）。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "user", "type": "semantic", "content": "偏好先看结论再看细节"},
+    )
+
+    pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    n = mem_conn.execute(
+        "SELECT COUNT(*) AS n FROM refine_runs WHERE stage = 'card_contract_gate'"
+    ).fetchone()["n"]
+    assert n == 0

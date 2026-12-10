@@ -1048,6 +1048,13 @@ DEFAULT_REFINE_CONFIG = {
     # T-448④（2026-11-26）：队列积压告警阈值——queue_depth ≥ 该值时心跳发
     # anomaly_warn（source=refine_queue_backlog）；昨晚瘫痪事故 queue 涨到 17 零告警。
     "queue_alert_threshold": 20,
+    # 审查🟡-B（2026-12-09，采纳 B2）：routing_inbox 积压告警阈值。
+    # 背景：T-511② 接通 PENDING_ROUTE 后，「判不了」会入 routing_inbox 等人判；
+    # 该队列此前**无 TTL、无告警**，会悄悄涨到没人知道（同 T-448④ 队列积压事故族）。
+    # 取 20 的依据：与 queue_alert_threshold 同档，且与审查计划里「人工抽查 10 条/批」
+    # 同数量级。⚠️ 现网零速率数据（mode=shadow、inbox 恒 0），**该值是占位**——
+    # enforce 切换后 7 天按实测日均入队速率校准。
+    "inbox_pending_alert_threshold": 20,
     # E4 体积闸（2026-11-05，B312 待办 2）：单文件超过该字节数 → 直接标 error +
     # last_error='file_too_large'，不进 LLM（不消耗模型额度）。
     # 背景：>10MB 文件反复超时，3 个超大文件占失败风暴 92%。0 或负数 = 关闭体积闸。

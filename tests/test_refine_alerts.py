@@ -407,3 +407,87 @@ class TestT441AuthProbe:
         assert d.data["real_auth"] is False
         d2 = llm_ops.llm_health(cfg, probe=lambda info: {"available": True}, real_auth=True)
         assert d2.data["real_auth"] is True
+
+
+# ---------- 审查🟡-B（2026-12-09）：routing_inbox 积压告警 ----------
+
+
+class TestRoutingInboxBacklogAlert:
+    """T-511② 接通后判不了的条目入 routing_inbox；该队列无 TTL，
+    不告警就会悄悄堆积（T-448④ 队列积压事故同族）。"""
+
+    def _setup(self, monkeypatch, conn):
+        monkeypatch.setattr(
+            health_mod, "check_llm_available",
+            lambda cfg, client=None: {"available": True, "error": None},
+        )
+        monkeypatch.setattr(
+            health_mod, "check_refinement_stalled",
+            lambda sc, threshold_hours=24, paused=False: {
+                "stalled": False, "last_refined_at": None,
+                "stalled_hours": None, "threshold_hours": 24, "state": "never_refined",
+            },
+        )
+        monkeypatch.setattr(
+            health_mod, "check_seq_progression",
+            lambda sc, window_hours=24: {
+                "window_refined_count": 0, "progressed": True,
+                "window_max_seq": 0, "window_hours": 24,
+            },
+        )
+        monkeypatch.setattr(
+            "sgme.data.refine_dao.runs_summary",
+            lambda conn, window_hours=24: {"error_window": 0, "drop_batch_window": 0},
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS routing_inbox ("
+            " inbox_id INTEGER PRIMARY KEY AUTOINCREMENT, source_ref TEXT, source_type TEXT,"
+            " content TEXT, route_guess TEXT, confidence REAL DEFAULT 0, reason TEXT,"
+            " status TEXT DEFAULT 'pending', routed_to TEXT, created_at TEXT,"
+            " resolved_at TEXT, resolved_by TEXT)"
+        )
+        session_conn = sqlite3.connect(":memory:")
+        session_conn.row_factory = sqlite3.Row
+        session_conn.execute(
+            "CREATE TABLE raw_files (file_id TEXT, status TEXT, refined_at TEXT, last_refined_seq INTEGER)"
+        )
+        session_conn.commit()
+        return session_conn
+
+    def _fill_inbox(self, conn, n):
+        for i in range(n):
+            conn.execute(
+                "INSERT INTO routing_inbox (source_ref, source_type, content, status, created_at)"
+                " VALUES (?, 'route', ?, 'pending', '2026-12-09T00:00:00Z')",
+                (f"f{i}:pending", f"待定内容 {i}"),
+            )
+        conn.commit()
+
+    def test_inbox_backlog_publishes(self, monkeypatch):
+        """pending ≥ 阈值（默认 20）→ 发 routing_inbox_backlog。"""
+        conn = _mem_conn()
+        session_conn = self._setup(monkeypatch, conn)
+        self._fill_inbox(conn, 25)
+
+        result = health_mod.check_heartbeat(conn, session_conn, {"refine": {}, "providers": []})
+
+        assert len(_signals(conn, "routing_inbox_backlog")) == 1
+        # 积压不等于服务不健康，不得翻转心跳
+        assert result.get("heartbeat_ok", True) is not False
+
+    def test_inbox_below_threshold_quiet(self, monkeypatch):
+        conn = _mem_conn()
+        session_conn = self._setup(monkeypatch, conn)
+        self._fill_inbox(conn, 3)
+
+        health_mod.check_heartbeat(conn, session_conn, {"refine": {}, "providers": []})
+        assert _signals(conn, "routing_inbox_backlog") == []
+
+    def test_inbox_missing_table_no_false_alarm(self, monkeypatch):
+        """老库无 routing_inbox 表 → 按 0 处理，不误报。"""
+        conn = _mem_conn()
+        session_conn = self._setup(monkeypatch, conn)
+        conn.execute("DROP TABLE routing_inbox")
+
+        health_mod.check_heartbeat(conn, session_conn, {"refine": {}, "providers": []})
+        assert _signals(conn, "routing_inbox_backlog") == []

@@ -738,6 +738,35 @@ def check_heartbeat(
             },
         )
 
+    # ---- 审查🟡-B（2026-12-09，采纳 B2）：routing_inbox 积压告警 ----
+    # T-511② 接通后，判不了的条目入 routing_inbox 等人判；该队列无 TTL，
+    # 不告警就会悄悄堆积（T-448④ 队列积压事故同族）。独立 source，
+    # **不翻转 heartbeat_ok**（积压≠服务不健康，避免 Docker healthcheck 误判）。
+    try:
+        inbox_threshold = int(
+            ((cfg or {}).get("refine") or {}).get("inbox_pending_alert_threshold") or 20
+        )
+    except (TypeError, ValueError):
+        inbox_threshold = 20
+    inbox_pending_n = 0
+    try:
+        inbox_pending_n = int(
+            mem_conn.execute(
+                "SELECT COUNT(*) AS n FROM routing_inbox WHERE status = 'pending'"
+            ).fetchone()["n"]
+        )
+    except Exception:  # noqa: BLE001——老库无表/查询失败按 0，不误报
+        inbox_pending_n = 0
+    if inbox_pending_n >= inbox_threshold:
+        _publish_health_anomaly(
+            mem_conn, "routing_inbox_backlog",
+            {
+                "inbox_pending": inbox_pending_n,
+                "threshold": inbox_threshold,
+                "note": "人工分类队列积压超阈值（判不了的条目在等人处理）",
+            },
+        )
+
     # ---- T-210：care 扫描产出水位 ----
     # Dream 停摆/禁用时 care_* 整体哑火且此前无独立告警；独立 care_scheduler
     # 正常运行才会持续推进水位。告警走独立 source（30min 抑制窗口自带），

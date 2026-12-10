@@ -718,6 +718,11 @@ def _persist_card_contract(
     # 拦什么：procedural+none（技术方法）、semantic+none（技术事实）、state 等；
     #         user/agent/project 三 scope 照常落库（procedural+user 这类非法组合 decide_route
     #         给的是 PENDING_ROUTE 而非 discard，故不拦）。
+    #   ⚠️ 已知差异（审查 2026-12-09 判定「暂不改」，以用户六条原文为准）：
+    #     卡片通道对 PENDING_ROUTE **放行落库**，常规通道则入 routing_inbox 不落库。
+    #     用户六条要求原文是「复用 decide_route 同一判据、只取 discard 结果拦截」，
+    #     拦 PENDING 超出字面授权；且卡片通道生产 enabled=false，当前零暴露面。
+    #     **卡片灰度升 active 前，必须由用户拍板此处语义**（放行 or 入队），不得默认沿用。
     # 被拦条数进 stats["blocked_no_person"]（→ action_counts），不静默丢弃。
     blocked_no_person = 0
     if kept_stream:
@@ -751,6 +756,28 @@ def _persist_card_contract(
             "卡片契约规则闸拦截 %d 条（无「关于这个人」的主体；file=%s）",
             blocked_no_person, file_id,
         )
+        # 审查🟡-A（2026-12-09，采纳 A1）：被拦条数必须**可查**，不能只进日志。
+        # 这里原注释写「→ action_counts」是错的——action_counts 属于上游 l1_extraction
+        # 的 refine_runs，卡片闸在其下游、run 早已收尾，所以该数从未落过库。
+        # 照 `l3_adjudicate._record_l3_rules_run` 先例独立记账：不做 LLM 调用，
+        # 故 provider='card_gate'、version 记卡片契约版本；blocked=0 不写（无信号不产噪音）。
+        # 记账失败只 WARNING——审计面不阻塞落库。
+        try:
+            from sgme.data.refine_dao import RefineRunRecorder
+            from sgme.engine.l2_extraction import CARD_CONTRACT_PROMPT_VERSION
+
+            run_id = RefineRunRecorder.start(
+                mem_conn, file_id=file_id, stage="card_contract_gate",
+                version=CARD_CONTRACT_PROMPT_VERSION, variant=None,
+                provider="card_gate", bucket_key=file_id,
+            )
+            RefineRunRecorder.finish(
+                mem_conn, run_id, memories_count=blocked_no_person,
+                action_counts={"blocked_no_person": blocked_no_person},
+                status="ok", error=None,
+            )
+        except Exception as e:  # noqa: BLE001——记账是观测面，失败不阻断落库
+            logger.warning("卡片闸记账失败（不阻断落库）: %s", e)
 
     # ---- stream → memories 直接 store（复用降级直存同款 memory_dao.insert_memory）----
     # 波次 2（§30.12）：type 由契约条目给出（semantic/episodic/procedural/state/
