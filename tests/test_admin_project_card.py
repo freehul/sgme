@@ -147,3 +147,40 @@ def test_card_endpoints_require_admin_key(client, registered):
     assert client.patch(
         f"{PROJECTS}/DEMOA/card", json={"slot_key": "goal", "value": "x"},
     ).status_code == 403
+
+# ---------- 18~20 修改历史（D-100 C3，审查 A4 口径：同用户卡 min(limit,200)） ----------
+
+def test_card_history_lists_changes(client, registered):
+    for i in range(3):
+        resp = client.patch(
+            f"{PROJECTS}/DEMOA/card",
+            json={"slot_key": "goal", "value": f"目标{i}", "reason": f"第{i}次"},
+            headers=ADMIN_HEADERS,
+        )
+        assert resp.status_code == 200, resp.text
+
+    resp = client.get(f"{PROJECTS}/DEMOA/card/history?limit=10", headers=ADMIN_HEADERS)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["total"] == len(data["items"]) == 3
+    # 最新在前
+    assert data["items"][0]["new_value"] == "目标2"
+    assert data["items"][-1]["old_value"] is None
+    assert data["items"][0]["changed_by"] == "user"
+
+
+def test_card_history_unknown_project_returns_empty(client):
+    resp = client.get(f"{PROJECTS}/GHOST/card/history", headers=ADMIN_HEADERS)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["items"] == []
+
+
+def test_card_history_limit_bounds(client, registered):
+    # limit=0 → 400（非法下界）
+    bad = client.get(f"{PROJECTS}/DEMOA/card/history?limit=0", headers=ADMIN_HEADERS)
+    assert bad.status_code == 400, bad.text
+    assert bad.json()["error"]["code"] == "ERR_INVALID_ARGS"
+
+    # limit=999 → 200 静默封顶 200（与用户卡 min(limit,200) 同口径）
+    ok = client.get(f"{PROJECTS}/DEMOA/card/history?limit=999", headers=ADMIN_HEADERS)
+    assert ok.status_code == 200, ok.text

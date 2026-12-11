@@ -171,7 +171,8 @@ var SgmeClient = class {
 		}
 	}
 	/** 统一 PATCH 请求，返回 [data, error]。失败时 data=null。 */
-	async patch(path, body) {
+	async patch(path, body, keyType = "agent") {
+		const key = keyType === "agent" ? this.agentKey : this.adminKey;
 		const url = `${this.baseUrl}${path}`;
 		try {
 			const ctrl = new AbortController();
@@ -180,7 +181,7 @@ var SgmeClient = class {
 				method: "PATCH",
 				headers: {
 					"Content-Type": "application/json",
-					"X-API-Key": this.agentKey
+					"X-API-Key": key
 				},
 				body: JSON.stringify(body),
 				signal: ctrl.signal
@@ -476,6 +477,26 @@ var SgmeClient = class {
 		const [data, err] = await this.post("/v1/admin/projects", body, "admin");
 		if (err) {
 			console.warn(`[sgme-bridge] projectRegister failed: ${err}`);
+			return null;
+		}
+		return data;
+	}
+	/** 读项目卡（GET /v1/admin/projects/{id}/card，Admin Key；D-100 C3）。失败返回 null。 */
+	async projectCardGet(projectId) {
+		const path = `/v1/admin/projects/${encodeURIComponent(projectId)}/card`;
+		const [data, err] = await this.get(path, "admin");
+		if (err) {
+			console.warn(`[sgme-bridge] projectCardGet failed: ${err}`);
+			return null;
+		}
+		return data;
+	}
+	/** 改项目卡一个槽位（PATCH /v1/admin/projects/{id}/card，Admin Key）。失败返回 null。 */
+	async projectCardUpdate(projectId, body) {
+		const path = `/v1/admin/projects/${encodeURIComponent(projectId)}/card`;
+		const [data, err] = await this.patch(path, body, "admin");
+		if (err) {
+			console.warn(`[sgme-bridge] projectCardUpdate failed: ${err}`);
 			return null;
 		}
 		return data;
@@ -4668,6 +4689,8 @@ function registerTools(ctx, client, defaultLimit, eventSubscriber) {
 	ctx.tools.register(createIdeaAddTool(client));
 	ctx.tools.register(createDemandCreateTool(client));
 	ctx.tools.register(createProjectRegisterTool(client));
+	ctx.tools.register(createProjectCardGetTool(client));
+	ctx.tools.register(createProjectCardUpdateTool(client));
 	ctx.tools.register(createRoleListTool(client));
 	ctx.tools.register(createRoleAssembleTool(client));
 	ctx.tools.register(createRoleActiveGetTool(client));
@@ -4726,19 +4749,25 @@ function createInjectTool(client) {
 			"I1 常驻 / I2 信号 / I3 按需；profile 可传单层 i1、i2、i3 或组合，缺省 i1i2i3。",
 			"低频使用：切换 profile 会使当轮 DeepSeek 前缀缓存失效（该轮历史输入按未命中计费，约 ¥0.22/次），同一会话内请勿反复切换。"
 		].join(" "),
-		parameters: { profile: {
-			type: "string",
-			enum: [
-				"i1",
-				"i2",
-				"i3",
-				"i1i2",
-				"i1i3",
-				"i2i3",
-				"i1i2i3"
-			],
-			description: "注入分层（缺省 i1i2i3）"
-		} },
+		parameters: {
+			profile: {
+				type: "string",
+				enum: [
+					"i1",
+					"i2",
+					"i3",
+					"i1i2",
+					"i1i3",
+					"i2i3",
+					"i1i2i3"
+				],
+				description: "注入分层（缺省 i1i2i3）"
+			},
+			project_id: {
+				type: "string",
+				description: "可选：显式传项目 id 时附带该项目卡块（不默认注入）"
+			}
+		},
 		output: {
 			schema: { type: "string" },
 			render: (_args, value) => [{
@@ -4748,7 +4777,10 @@ function createInjectTool(client) {
 		},
 		async execute(args, _exec) {
 			const a = args;
-			const profile = await client.inject({ profile: a.profile ?? null });
+			const profile = await client.inject({
+				profile: a.profile ?? null,
+				project_id: a.project_id ?? null
+			});
 			if (!profile) return "[inject 失败：SGME Gateway 不可达或 profile 无效，稍后重试]";
 			return buildInjectionText(profile, null);
 		}
@@ -5269,6 +5301,77 @@ function createProjectRegisterTool(client) {
 			});
 			if (!resp) return "[project_register 失败：SGME Gateway 不可达或无 Admin Key，稍后重试]";
 			return `[project_register 已登记：project_id=${resp.project_id}]`;
+		}
+	});
+}
+/** 创建 project_card_get 工具（读项目卡；D-100 C3）。 */
+function createProjectCardGetTool(client) {
+	return defineTool({
+		name: "project_card_get",
+		description: ["读项目卡（D-100）：返回 card/exists/schema。exists=false 表示项目已登记但尚未建卡（不是错误）。", "注入块里项目卡的 items 形状是 {slot,label,values}，与其它块 items[].content 不同。"].join(" "),
+		parameters: { project_id: {
+			type: "string",
+			required: true,
+			description: "项目 id（纯英文，通常大写，如 SGME）"
+		} },
+		output: {
+			schema: { type: "string" },
+			render: (_args, value) => [{
+				type: "text",
+				text: value
+			}]
+		},
+		async execute(args, _exec) {
+			const a = args;
+			const resp = await client.projectCardGet(a.project_id);
+			if (!resp) return "[project_card_get 失败：SGME Gateway 不可达或无 Admin Key，稍后重试]";
+			if (!resp.exists) return `[project_card_get：项目 ${resp.project_id} 已登记但尚未建卡（发版后重跑 register_known_projects 可补建）]`;
+			const slots = resp.card?.slots ?? {};
+			const lines = Object.entries(slots).filter(([, v]) => Array.isArray(v) ? v.length > 0 : Boolean(v)).map(([k, v]) => `- ${k}: ${Array.isArray(v) ? v.join(" / ") : String(v)}`);
+			return [`[project_card_get：${resp.project_id}（version=${resp.card?.version ?? "?"}）]`, lines.length ? lines.join("\n") : "- （卡为空）"].join("\n");
+		}
+	});
+}
+/** 创建 project_card_update 工具（人工改一个槽位；D-100 C3，Admin Key）。 */
+function createProjectCardUpdateTool(client) {
+	return defineTool({
+		name: "project_card_update",
+		description: ["人工改项目卡一个槽位（D-100）：整槽覆盖，value 留空/传空表示清空该槽并留痕。", "6 槽位 goal/stage/decisions/blockers/stack/next；写卡属管理面，需 Admin Key。"].join(" "),
+		parameters: {
+			project_id: {
+				type: "string",
+				required: true,
+				description: "项目 id"
+			},
+			slot_key: {
+				type: "string",
+				required: true,
+				description: "槽位名（goal/stage/decisions/blockers/stack/next）"
+			},
+			value: {
+				type: "string",
+				description: "新值；不传表示清空该槽"
+			},
+			reason: {
+				type: "string",
+				description: "可选理由（落历史留痕）"
+			}
+		},
+		output: {
+			schema: { type: "string" },
+			render: (_args, value) => [{
+				type: "text",
+				text: value
+			}]
+		},
+		async execute(args, _exec) {
+			const a = args;
+			const body = { slot_key: a.slot_key };
+			if (a.value !== void 0 && a.value !== null && a.value !== "") body.value = a.value;
+			else body.value = null;
+			if (a.reason) body.reason = a.reason;
+			if (!await client.projectCardUpdate(a.project_id, body)) return "[project_card_update 失败：SGME Gateway 不可达或无 Admin Key（写卡需管理员 Key）]";
+			return `[project_card_update 已提交：project_id=${a.project_id} slot_key=${a.slot_key}]`;
 		}
 	});
 }
@@ -7393,7 +7496,7 @@ function apply(ctx, config) {
 		logger.info(`SGME 事件订阅已启动（SSE: ${config.baseUrl}/v1/events/stream）`);
 	}
 	registerTools({ tools: ctx.tools }, client, config.searchLimit, eventSubscriber);
-	logger.info("工具已注册（60）：memory_search/answer/memory_get/memory_reject/memory_unreject/memory_delete, wiki_search/pages/page/page_add/page_update, inject, signal_pull/claim/ack/clear, idea_add/demand_create/project_register, role_list/assemble/active, skill_search/digest/get/list/coldstart/materialize/put/delete/rename, skill_catalog_version/manifest/file_get/file_put/lint, conversation_search/persona_fill/guard_reply/health/stats/config_get/config_update/refine_status/refine_trigger/refine_batch/wiki_evolve_trigger, review_list/review_approve/review_reject/review_auto_resolve, credential_list/get, near_dup_list/near_dup_discard/near_dup_restore, card_list/card_update/card_history");
+	logger.info("工具已注册（62）：memory_search/answer/memory_get/memory_reject/memory_unreject/memory_delete, wiki_search/pages/page/page_add/page_update, inject, signal_pull/claim/ack/clear, idea_add/demand_create/project_register/project_card_get/project_card_update, role_list/assemble/active, skill_search/digest/get/list/coldstart/materialize/put/delete/rename, skill_catalog_version/manifest/file_get/file_put/lint, conversation_search/persona_fill/guard_reply/health/stats/config_get/config_update/refine_status/refine_trigger/refine_batch/wiki_evolve_trigger, review_list/review_approve/review_reject/review_auto_resolve, credential_list/get, near_dup_list/near_dup_discard/near_dup_restore, card_list/card_update/card_history");
 	const contextCtx = {
 		on: ctx.on,
 		logger: {

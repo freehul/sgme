@@ -914,6 +914,23 @@ def update_project_card(
     )
 
 
+@router.get("/v1/admin/projects/{project_id}/card/history")
+def get_project_card_history(
+    project_id: str,
+    request: Request,
+    limit: str | None = None,
+    _: str = Depends(require_admin_key),
+):
+    """项目卡修改历史（最新在前）；`limit` 默认 50，>200 静默封顶 200。
+
+    未知项目 → 200 + 空列表（历史查询不做 404，避免前端在未登记项目上弹错误页）。
+    """
+    from sgme.operations.project import get_project_card_history as history_operation
+
+    mem_conn: sqlite3.Connection = request.app.state.mem_conn
+    return run_operation(history_operation, mem_conn, project_id, limit)
+
+
 # ==================== /v1/admin/templates —— 模板管理（0.8 T-16 / 契约 §5.8） ====================
 #
 # 业务逻辑在 sgme/operations/template.py，本节四个函数只做协议翻译

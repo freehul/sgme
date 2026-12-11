@@ -226,6 +226,8 @@ export interface InjectRequest {
   history?: Array<{ role: string; content: string }>
   /** 修补闸：本会话冷场信号已修补过 → 服务端不再重复追加修复块（缺省 false）。 */
   already_repaired?: boolean
+  // D-100 C3：显式传项目 id 时附带项目卡块（不默认注入）
+  project_id?: string | null
 }
 
 /** /v1/inject 响应体。 */
@@ -475,6 +477,39 @@ export interface ProjectRegisterRequest {
 export interface ProjectRegisterResponse {
   project_id: string
   [k: string]: unknown
+}
+
+/** 项目卡槽位（D-100 C3：GET /v1/admin/projects/{id}/card）。 */
+export interface ProjectCard {
+  project_id: string
+  slots: Record<string, string | string[] | undefined>
+  updated_at: string
+  updated_by?: string | null
+  version: number
+}
+
+/** 读项目卡响应体：exists=false 表示项目已登记但尚未建卡（不是错误）。 */
+export interface ProjectCardGetResponse {
+  project_id: string
+  project: Record<string, unknown> | null
+  card: ProjectCard | null
+  exists: boolean
+  schema: Record<string, unknown>
+  generated_at?: string
+}
+
+/** 改项目卡一个槽位（PATCH /v1/admin/projects/{id}/card，Admin Key）。 */
+export interface ProjectCardUpdateRequest {
+  slot_key: string
+  value?: string | null
+  reason?: string | null
+}
+
+/** 改项目卡响应体。 */
+export interface ProjectCardUpdateResponse {
+  card: ProjectCard | null
+  result?: Record<string, unknown>
+  generated_at?: string
 }
 
 // ---------- 角色模板类型（T-86：ST-29 换皮不换芯，Agent Key） ----------
@@ -945,7 +980,12 @@ export class SgmeClient {
   }
 
   /** 统一 PATCH 请求，返回 [data, error]。失败时 data=null。 */
-  private async patch<T>(path: string, body: unknown): Promise<[T | null, string | null]> {
+  private async patch<T>(
+    path: string,
+    body: unknown,
+    keyType: 'agent' | 'admin' = 'agent',
+  ): Promise<[T | null, string | null]> {
+    const key = keyType === 'agent' ? this.agentKey : this.adminKey
     const url = `${this.baseUrl}${path}`
     try {
       const ctrl = new AbortController()
@@ -954,7 +994,7 @@ export class SgmeClient {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          'X-API-Key': this.agentKey,
+          'X-API-Key': key,
         },
         body: JSON.stringify(body),
         signal: ctrl.signal,
@@ -1324,6 +1364,31 @@ export class SgmeClient {
     const [data, err] = await this.post<ProjectRegisterResponse>('/v1/admin/projects', body, 'admin')
     if (err) {
       console.warn(`[sgme-bridge] projectRegister failed: ${err}`)
+      return null
+    }
+    return data
+  }
+
+  /** 读项目卡（GET /v1/admin/projects/{id}/card，Admin Key；D-100 C3）。失败返回 null。 */
+  async projectCardGet(projectId: string): Promise<ProjectCardGetResponse | null> {
+    const path = `/v1/admin/projects/${encodeURIComponent(projectId)}/card`
+    const [data, err] = await this.get<ProjectCardGetResponse>(path, 'admin')
+    if (err) {
+      console.warn(`[sgme-bridge] projectCardGet failed: ${err}`)
+      return null
+    }
+    return data
+  }
+
+  /** 改项目卡一个槽位（PATCH /v1/admin/projects/{id}/card，Admin Key）。失败返回 null。 */
+  async projectCardUpdate(
+    projectId: string,
+    body: ProjectCardUpdateRequest,
+  ): Promise<ProjectCardUpdateResponse | null> {
+    const path = `/v1/admin/projects/${encodeURIComponent(projectId)}/card`
+    const [data, err] = await this.patch<ProjectCardUpdateResponse>(path, body, 'admin')
+    if (err) {
+      console.warn(`[sgme-bridge] projectCardUpdate failed: ${err}`)
       return null
     }
     return data

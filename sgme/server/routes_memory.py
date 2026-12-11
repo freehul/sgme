@@ -74,6 +74,9 @@ class InjectRequest(BaseModel):
     history: list[dict] | None = None
     # D-72：调用方已消费过本次冷场修复提示 → 传 true 避免重复提示
     already_repaired: bool = False
+    # D-100 / T-516 C3（2026-12-10）：显式传 project_id 时附带该项目卡（**不默认注入**；
+    # 注入是读路径，不受 refine.project_card.enabled 影响——那个开关只管 C2 自动写入）。
+    project_id: str | None = None
 
 
 class SearchRequest(BaseModel):
@@ -176,6 +179,8 @@ def inject_memories(
         already_repaired=payload.already_repaired,
         # D-49：注入预算门控（缺省 None → 不裁剪，行为完全不变）
         max_tokens=payload.max_tokens,
+        # D-100 C3：显式传项目卡（None → 与今天字节级一致）
+        project_id=payload.project_id,
     )
 
 

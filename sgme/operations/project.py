@@ -530,3 +530,41 @@ def update_project(
             "generated_at": _now_iso(),
         }
     )
+
+
+def get_project_card_history(
+    mem_conn: sqlite3.Connection,
+    project_id: Any,
+    limit: Any = None,
+) -> OperationResult:
+    """读项目卡的修改历史（最新在前）。
+
+    Args:
+        mem_conn: memory.db 连接。
+        project_id: 项目名（归一为大写）。
+        limit: 条数，默认 50；``>200`` **静默封顶 200**（与用户卡 ``/v1/admin/cards/history``
+            的 ``min(limit,200)`` 同口径，审查 A4 选①）；``0``/负数/非整数 → 400。
+
+    Returns:
+        ``{"items": [...], "total": n, "project_id": pid, "generated_at": iso}``。
+
+    Note:
+        **未知项目返回 200 + 空列表**（不 404）：`project_card_dao.list_history` 不校验
+        项目存在性，历史查询的语义是「有记录就给」，把不存在做成 404 会让前端在
+        删除/未登记的项目上弹错误页。
+
+    Raises:
+        InvalidArgs: project_id 非法 / limit 非法（→ 400）。
+    """
+    pid = _normalize_project_id(project_id)
+    limit_value = _parse_int(limit, "limit", DEFAULT_LIMIT, minimum=1)
+    limit_value = min(limit_value, MAX_LIMIT)
+    items = project_card_dao.list_history(mem_conn, pid, limit=limit_value)
+    return OperationResult.succeed(
+        {
+            "items": items,
+            "total": len(items),
+            "project_id": pid,
+            "generated_at": _now_iso(),
+        }
+    )

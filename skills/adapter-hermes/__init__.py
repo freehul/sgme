@@ -1617,6 +1617,33 @@ class SGMEProvider(MemoryProvider):
             },
         },
         {
+            "name": "sgme_project_card_get",
+            "description": "读项目卡（D-100）：返回 card/exists/schema。exists=false 表示项目已登记但尚未建卡"
+                           "（不是错误）。注入块里项目卡的 items 形状是 {slot,label,values}，与其它块 items[].content 不同。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "项目 id（纯英文，通常大写）"},
+                },
+                "required": ["project_id"],
+            },
+        },
+        {
+            "name": "sgme_project_card_update",
+            "description": "人工改项目卡一个槽位（D-100）：整槽覆盖，value=null 清空并留痕。"
+                           "6 槽位 goal/stage/decisions/blockers/stack/next；写卡属管理面，需管理员 Key。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "项目 id"},
+                    "slot_key": {"type": "string", "description": "槽位名（goal/stage/decisions/blockers/stack/next）"},
+                    "value": {"type": "string", "description": "新值；不传或 null 表示清空该槽"},
+                    "reason": {"type": "string", "description": "可选理由（落历史留痕）"},
+                },
+                "required": ["project_id", "slot_key"],
+            },
+        },
+        {
             "name": "sgme_signal_pull",
             "description": "拉取 SGME 未消费关怀信号（care_*：待办到期/情绪/过劳/每日）。"
                            "会话开始时调用一次，只拉取不消费；拿到事件后用 sgme_signal_claim "
@@ -2664,6 +2691,47 @@ class SGMEProvider(MemoryProvider):
             payload["project_id"] = project_id
             receipt = self._ok(payload)
         return receipt
+
+    def _t_project_card_get(self, args: Dict[str, Any]) -> str:
+        """sgme_project_card_get：读项目卡（card/exists/schema 全量返回）。"""
+        project_id = _arg_str(args, "project_id", 200)
+        if not project_id:
+            return self._err("缺少 project_id")
+        data, err = self._request("GET", f"/v1/admin/projects/{project_id}/card", key="admin")
+        if err:
+            return self._err(f"读项目卡失败: {err}")
+        if not isinstance(data, dict):
+            return self._err("读项目卡响应异常")
+        # 查询工具全量返回：card/exists/schema 都带上（裁剪会把工具变成空壳）
+        return self._ok({
+            "project_id": data.get("project_id") or project_id,
+            "project": data.get("project"),
+            "exists": data.get("exists"),
+            "card": data.get("card"),
+            "schema": data.get("schema"),
+        })
+
+    def _t_project_card_update(self, args: Dict[str, Any]) -> str:
+        """sgme_project_card_update：人工改一个槽位（整槽覆盖；null 清空）。需管理员 Key。"""
+        project_id = _arg_str(args, "project_id", 200)
+        slot_key = _arg_str(args, "slot_key", 60)
+        if not project_id:
+            return self._err("缺少 project_id")
+        if not slot_key:
+            return self._err("缺少 slot_key")
+        body: Dict[str, Any] = {"slot_key": slot_key}
+        # value 支持显式 null（清空）——只传键存在性，区分「没传」与「传 null」
+        if "value" in args:
+            body["value"] = args.get("value")
+        reason = _arg_str(args, "reason", 300)
+        if reason:
+            body["reason"] = reason
+        data, err = self._request(
+            "PATCH", f"/v1/admin/projects/{project_id}/card", key="admin", json_body=body,
+        )
+        if err:
+            return self._err(f"改项目卡失败: {err}")
+        return self._ok_receipt(data)
 
     def _t_signal_clear(self, args: Dict[str, Any]) -> str:
         """sgme_signal_clear：批量清空未消费信号（幂等）。需管理员 Key。"""

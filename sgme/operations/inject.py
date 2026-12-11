@@ -369,6 +369,7 @@ def _inject_layered(
     history: list[dict[str, Any]] | None = None,
     already_repaired: bool = False,
     agent_id: str | None = None,
+    project_id: Any = None,
 ) -> OperationResult:
     """按 ``layers`` 拼装 I1/I2/I3（方案 V2.2 §7.0-7.3；D21-31）。
 
@@ -575,6 +576,8 @@ def _inject_layered(
                 len(i3_pool) - len(i3_items)
             )
         response: dict[str, Any] = {"blocks": blocks, "stats": stats}
+        # D-100 / T-516 C3：显式传 project_id 才附加项目卡块（不默认注入）
+        response = _attach_project_card(response, mem_conn, project_id)
         response = _attach_key_missing_note(_attach_empty_note(response), cfg)
         # D21-31：单层/缺省组合的可行动提示（不改变内容，只补 note）
         if explicit_profile and want_i3 and not i3_requested:
@@ -671,6 +674,96 @@ def _attach_key_missing_note(response: dict[str, Any], cfg: dict[str, Any]) -> d
     return response
 
 
+
+#: 项目卡注入块的 kind（D-100 C3）。与其它块不同，items 形状是 ``{slot,label,values}``
+#: 而非 ``{content}``——消费侧按 kind 分派。
+PROJECT_CARD_KIND = "project_card"
+
+
+def _attach_project_card(
+    response: dict[str, Any],
+    mem_conn: sqlite3.Connection,
+    project_id: Any,
+) -> dict[str, Any]:
+    """附加项目卡块（D-100 / T-516 C3）。
+
+    口径（C3 审查 A7 定稿）：
+    - **仅显式传 ``project_id`` 时附加**；None → 零变化（stats 键集合都不变）。
+    - **不参与预算裁剪**：``_finalize_layered_budget`` 只裁 persona，本块与 core/I1 同级；
+      但 token 必须手动计入 ``stats["tokens_est"]``（persona 先例），否则 ``budget_unmet`` 失真。
+    - 项目未登记 / 读取失败 → 不报错，只追加 ``stats.note``（注入是给对话用的，
+      DAO 异常拖垮整次注入的代价远大于少一个块）。
+    - 项目已登记但无卡 → 仍出块，items 为空 + note「尚未建卡」。
+    """
+    if project_id is None:
+        return response
+
+    try:
+        from sgme.data import project_card_dao, project_dao
+        from sgme.operations.project import _normalize_project_id
+
+        pid = _normalize_project_id(project_id)
+    except Exception as e:  # noqa: BLE001——非法 project_id 只提示，不破注入
+        return _append_note(response, f"project_id 非法，未附加项目卡（{e}）")
+
+    try:
+        project = project_dao.get_project(mem_conn, pid)
+    except Exception as e:  # noqa: BLE001——附加块失败不拖垮注入
+        return _append_note(response, f"项目卡读取失败，未附加（{e}）")
+    if project is None:
+        stats = response.setdefault("stats", {})
+        stats["project_card_present"] = False
+        stats["project_card_slots"] = 0
+        stats["project_card_tokens"] = 0
+        return _append_note(
+            response, f"项目 {pid} 尚未登记（project_register 后再注入可带上项目卡）"
+        )
+
+    card = None
+    try:
+        card = project_card_dao.get_card(mem_conn, pid)
+    except Exception as e:  # noqa: BLE001
+        return _append_note(response, f"项目卡读取失败，未附加（{e}）")
+
+    schema = project_card_dao.schema()
+    labels = schema.get("labels") or {}
+    slots = (card or {}).get("slots") or {}
+    items: list[dict[str, Any]] = []
+    for slot_key in schema.get("slots") or []:
+        raw = slots.get(slot_key)
+        values = raw if isinstance(raw, list) else ([raw] if raw else [])
+        values = [str(v).strip() for v in values if str(v).strip()]
+        if not values:
+            continue
+        items.append({"slot": slot_key, "label": labels.get(slot_key, slot_key), "values": values})
+
+    title = f"## 项目：{project.get('name') or pid}"
+    block = _mk_block(title, PROJECT_CARD_KIND, items)
+    response.setdefault("blocks", []).append(block)
+
+    # token 估算：与 core 卡同口径（中文 1.5 字/token + 8）
+    text_chars = len(title) + sum(
+        len(str(it.get("label") or "")) + sum(len(v) for v in it.get("values") or [])
+        for it in items
+    )
+    tokens = int(text_chars / 1.5) + 8
+
+    stats = response.setdefault("stats", {})
+    stats["project_card_present"] = True
+    stats["project_card_slots"] = len(items)
+    stats["project_card_tokens"] = tokens
+    stats["tokens_est"] = int(stats.get("tokens_est", 0)) + tokens
+
+    if card is None:
+        return _append_note(
+            response,
+            f"项目 {pid} 尚未建卡（卡随项目注册建立；发版后重跑 register_known_projects 可补建）",
+        )
+    if not items:
+        return _append_note(response, f"项目 {pid} 的卡还没有内容，可用 project_card_update 填槽")
+    return response
+
+
 def _append_note(response: dict[str, Any], text: str) -> dict[str, Any]:
     """向 ``stats.note`` 追加一行（不覆盖既有 note；空文本忽略）。"""
     text = str(text or "").strip()
@@ -690,10 +783,14 @@ def _attach_empty_note(response: dict[str, Any]) -> dict[str, Any]:
     """
     total = sum(len(b.get("items", [])) for b in response.get("blocks", []))
     if total == 0:
-        response["stats"]["note"] = (
+        # 2026-12-10 C3：**不覆盖**已有 note（项目卡的「尚未登记/尚未建卡」提示先于本函数写入），
+        # 只在末尾追加空结果引导。
+        current = str(response["stats"].get("note") or "").strip()
+        empty_hint = (
             "暂无相关记忆，注入结果为空：请先通过 POST /v1/append 记录会话，"
             "或检查维度标签是否已注册；记忆沉淀后将自动出现在注入结果中"
         )
+        response["stats"]["note"] = (current + "\n" + empty_hint).strip() if current else empty_hint
     return response
 
 
@@ -853,6 +950,7 @@ def inject(
     profile: str | None = None,
     role_id: str | None = None,
     agent_id: str | None = None,
+    project_id: Any = None,
 ) -> OperationResult:
     """记忆注入：按 ``profile`` 拼装 I1/I2/I3（D21-31，mode 已移除）。
 
@@ -913,4 +1011,5 @@ def inject(
         history=history,
         already_repaired=already_repaired,
         agent_id=agent_id,
+        project_id=project_id,
     )

@@ -701,6 +701,8 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "idea_add", "description": "人工添加创意（用户主动提出才记录；自动打 ideas 标签 + 长期保存 ttl=NULL）"},
     {"name": "demand_create", "description": "新建待办/需求（跨项目统一待办池；可指定 project_id 标记过滤）"},
     {"name": "project_register", "description": "登记/创建项目（用户主动立项；project_meta upsert，二次登记=更新）"},
+    {"name": "project_card_get", "description": "读项目卡（D-100）：card/exists/schema 全量返回；exists=false=项目已登记但尚未建卡（不是错误）。注入块里项目卡的 items 形状是 {slot,label,values}，与其它块 items[].content 不同"},
+    {"name": "project_card_update", "description": "人工改项目卡一个槽位（D-100）：整槽覆盖，value=null 清空并留痕；需管理员 Key（写卡属管理面）"},
     {"name": "signal_pull", "description": "拉取未消费关怀信号（type=care_*；会话开始主动消费，ST-27）"},
     {"name": "signal_claim", "description": "原子认领信号（谁消费谁标记；已被他人消费返回 claimed=false，ST-27）"},
     {"name": "signal_ack", "description": "写消费回执（claimed/acked/failed；认领后报告处理结果，ST-27）"},
@@ -964,6 +966,8 @@ def build_mcp_server():
         custom_filter: dict | None = None,
         history: list[dict] | None = None,
         already_repaired: bool = False,
+        # D-100 C3：显式传 project_id 才附带项目卡块（不默认注入）
+        project_id: str | None = None,
         ctx: Context | None = None,
     ) -> str:
         """记忆注入：按 I1/I2/I3 分层查询记忆池，返回注入块（画像视图）。
@@ -1000,6 +1004,8 @@ def build_mcp_server():
             already_repaired=already_repaired,
             # D-49：预算门控透传（缺省 None → 不裁剪，与 HTTP 同语义）
             max_tokens=max_tokens,
+            # D-100 C3：项目卡块（None → 零变化）
+            project_id=project_id,
         )
         return json.dumps(data, ensure_ascii=False)
 
@@ -1818,6 +1824,61 @@ def build_mcp_server():
             git_repo=git_repo, milestone=milestone,
         )
         return json.dumps(_receipt_brief(data), ensure_ascii=False)  # T-204 D0 回执精简
+
+    # ---------- 项目卡（D-100 / T-516 C3，2026-12-10） ----------
+
+    @mcp.tool()
+    @tool
+    def project_card_get(project_id: str) -> str:
+        """读项目卡（card / exists / schema / project）。
+
+        `exists=false` = 项目已登记但**尚未建卡**（不是错误，卡随注册建立）。
+        schema 含 6 槽位定义与字数上限，前端/agent 按它渲染与校验，不要硬编码。
+        注入（inject(project_id=…)）里项目卡块的 items 形状是 `{slot,label,values}`，
+        与其它块 `items[].content` 不同——按 `kind="project_card"` 分派。
+        """
+        import json
+
+        from sgme.operations.project import get_project_card as get_project_card_operation
+
+        mem_conn = _app_state["mem_conn"]
+        # 查询工具**全量返回**：不走 _receipt_brief（它只留 id+status，会把
+        # card/exists/schema 砍成空壳——C3 审查 A2）。
+        data = _op_json(get_project_card_operation, mem_conn, project_id)
+        return json.dumps(data, ensure_ascii=False)
+
+    @mcp.tool()
+    @tool
+    def project_card_update(
+        project_id: str,
+        slot_key: str,
+        value: str | None = None,
+        reason: str | None = None,
+        ctx: Context | None = None,
+    ) -> str:
+        """人工改项目卡**一个槽位**（整槽覆盖；value=null 清空该槽并留痕）。需管理员 Key。
+
+        写卡属管理面动作：非 admin key → 返回 error JSON（C3 审查 A2 下半，先例 skill_put）。
+        追加语义（append_item）只给提炼管线，本工具不暴露。
+        """
+        import json
+
+        ok, msg = _require_admin(ctx)
+        if not ok:
+            return json.dumps({"error": msg}, ensure_ascii=False)
+
+        from sgme.operations.project import update_project_card as update_project_card_operation
+
+        mem_conn = _app_state["mem_conn"]
+        data = _op_json(
+            update_project_card_operation,
+            mem_conn,
+            project_id,
+            slot_key=slot_key,
+            value=value,
+            reason=reason,
+        )
+        return json.dumps(_receipt_brief(data), ensure_ascii=False)
 
     # ---------- 信号消费（ST-27 T-60：agent 成为消费者，谁消费谁标记） ----------
 

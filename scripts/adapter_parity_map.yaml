@@ -157,20 +157,20 @@ passthrough:
   # 通用 MCP 直调通道，新工具可直呼，无需逐个封装 CLI。
   doubao:
     channel: mcp_raw
-    tools: [skill_nomination_list, skill_nomination_adopt]
-    reason: "客户端已有通用 mcp_raw 直调通道，可调用任意 MCP 工具（含本批提名两工具）"
+    tools: [skill_nomination_list, skill_nomination_adopt, project_card_get, project_card_update]
+    reason: "客户端已有通用 mcp_raw 直调通道，可调用任意 MCP 工具（提名两工具 + 项目卡读写两工具，2026-12-10 C3）"
   mimo:
     channel: mcp_raw
-    tools: [skill_nomination_list, skill_nomination_adopt]
-    reason: "同上（通用 mcp_raw 直调通道）"
+    tools: [skill_nomination_list, skill_nomination_adopt, project_card_get, project_card_update]
+    reason: "同上（通用 mcp_raw 直调通道，含项目卡读写两工具）"
   workbuddy:
     channel: mcp_raw
-    tools: [skill_nomination_list, skill_nomination_adopt]
-    reason: "同上（通用 mcp_raw 直调通道）"
+    tools: [skill_nomination_list, skill_nomination_adopt, project_card_get, project_card_update]
+    reason: "同上（通用 mcp_raw 直调通道，含项目卡读写两工具）"
   zcode:
     channel: mcp_raw
-    tools: [skill_nomination_list, skill_nomination_adopt]
-    reason: "同上（通用 mcp_raw 直调通道）"
+    tools: [skill_nomination_list, skill_nomination_adopt, project_card_get, project_card_update]
+    reason: "同上（通用 mcp_raw 直调通道，含项目卡读写两工具）"
   # hermes 已实现两工具（sgme_skill_nomination_list /
   # sgme_skill_nomination_adopt，HTTP 桥接同端点）；dsh 已在 T-479/D21-34 残余项
   # 补静态工具壳（skill_nomination_list / skill_nomination_adopt，src/tools.ts），

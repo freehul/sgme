@@ -536,6 +536,9 @@ export function registerTools(
   ctx.tools.register(createIdeaAddTool(client))
   ctx.tools.register(createDemandCreateTool(client))
   ctx.tools.register(createProjectRegisterTool(client))
+  // D-100 C3：项目卡读/写（对齐 MCP project_card_get / project_card_update）
+  ctx.tools.register(createProjectCardGetTool(client))
+  ctx.tools.register(createProjectCardUpdateTool(client))
   ctx.tools.register(createRoleListTool(client))
   ctx.tools.register(createRoleAssembleTool(client))
   ctx.tools.register(createRoleActiveGetTool(client))
@@ -609,14 +612,21 @@ export function createInjectTool(client: SgmeClient) {
         enum: ['i1', 'i2', 'i3', 'i1i2', 'i1i3', 'i2i3', 'i1i2i3'],
         description: '注入分层（缺省 i1i2i3）',
       },
+      project_id: {
+        type: 'string',
+        description: '可选：显式传项目 id 时附带该项目卡块（不默认注入）',
+      },
     },
     output: {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value as string }],
     },
     async execute(args, _exec) {
-      const a = args as unknown as { profile?: string }
-      const profile = await client.inject({ profile: a.profile ?? null })
+      const a = args as unknown as { profile?: string; project_id?: string }
+      const profile = await client.inject({
+        profile: a.profile ?? null,
+        project_id: a.project_id ?? null,
+      })
       if (!profile) {
         return '[inject 失败：SGME Gateway 不可达或 profile 无效，稍后重试]'
       }
@@ -1213,6 +1223,97 @@ export function createProjectRegisterTool(client: SgmeClient) {
         return '[project_register 失败：SGME Gateway 不可达或无 Admin Key，稍后重试]'
       }
       return `[project_register 已登记：project_id=${resp.project_id}]`
+    },
+  })
+}
+
+/** 创建 project_card_get 工具（读项目卡；D-100 C3）。 */
+export function createProjectCardGetTool(client: SgmeClient) {
+  return defineTool({
+    name: 'project_card_get',
+    description: [
+      '读项目卡（D-100）：返回 card/exists/schema。exists=false 表示项目已登记但尚未建卡（不是错误）。',
+      '注入块里项目卡的 items 形状是 {slot,label,values}，与其它块 items[].content 不同。',
+    ].join(' '),
+    parameters: {
+      project_id: {
+        type: 'string',
+        required: true,
+        description: '项目 id（纯英文，通常大写，如 SGME）',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value as string }],
+    },
+    async execute(args, _exec) {
+      const a = args as unknown as { project_id: string }
+      const resp = await client.projectCardGet(a.project_id)
+      if (!resp) {
+        return '[project_card_get 失败：SGME Gateway 不可达或无 Admin Key，稍后重试]'
+      }
+      if (!resp.exists) {
+        return `[project_card_get：项目 ${resp.project_id} 已登记但尚未建卡（发版后重跑 register_known_projects 可补建）]`
+      }
+      const slots = resp.card?.slots ?? {}
+      const lines = Object.entries(slots)
+        .filter(([, v]) => (Array.isArray(v) ? v.length > 0 : Boolean(v)))
+        .map(([k, v]) => `- ${k}: ${Array.isArray(v) ? v.join(' / ') : String(v)}`)
+      return [
+        `[project_card_get：${resp.project_id}（version=${resp.card?.version ?? '?'}）]`,
+        lines.length ? lines.join('\n') : '- （卡为空）',
+      ].join('\n')
+    },
+  })
+}
+
+/** 创建 project_card_update 工具（人工改一个槽位；D-100 C3，Admin Key）。 */
+export function createProjectCardUpdateTool(client: SgmeClient) {
+  return defineTool({
+    name: 'project_card_update',
+    description: [
+      '人工改项目卡一个槽位（D-100）：整槽覆盖，value 留空/传空表示清空该槽并留痕。',
+      '6 槽位 goal/stage/decisions/blockers/stack/next；写卡属管理面，需 Admin Key。',
+    ].join(' '),
+    parameters: {
+      project_id: {
+        type: 'string',
+        required: true,
+        description: '项目 id',
+      },
+      slot_key: {
+        type: 'string',
+        required: true,
+        description: '槽位名（goal/stage/decisions/blockers/stack/next）',
+      },
+      value: {
+        type: 'string',
+        description: '新值；不传表示清空该槽',
+      },
+      reason: {
+        type: 'string',
+        description: '可选理由（落历史留痕）',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value as string }],
+    },
+    async execute(args, _exec) {
+      const a = args as unknown as {
+        project_id: string; slot_key: string; value?: string; reason?: string
+      }
+      const body: { slot_key: string; value?: string | null; reason?: string | null } = {
+        slot_key: a.slot_key,
+      }
+      if (a.value !== undefined && a.value !== null && a.value !== '') body.value = a.value
+      else body.value = null  // 显式 null = 清空该槽（与 HTTP 语义一致）
+      if (a.reason) body.reason = a.reason
+      const resp = await client.projectCardUpdate(a.project_id, body)
+      if (!resp) {
+        return '[project_card_update 失败：SGME Gateway 不可达或无 Admin Key（写卡需管理员 Key）]'
+      }
+      return `[project_card_update 已提交：project_id=${a.project_id} slot_key=${a.slot_key}]`
     },
   })
 }

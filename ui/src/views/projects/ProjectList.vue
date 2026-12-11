@@ -2,6 +2,8 @@
 import { onMounted, ref } from 'vue'
 import { createProject, listProjects, updateProject, type Project } from '../../api/projects'
 import { ApiError } from '../../api/client'
+// D-100 / T-516 C3：项目卡面板（看卡 / 单槽改 / 历史）
+import ProjectCardPanel from './ProjectCardPanel.vue'
 
 const rows = ref<Project[]>([])
 const total = ref(0)
@@ -10,6 +12,13 @@ const limit = 20
 const q = ref('')
 const loading = ref(false)
 const error = ref('')
+
+// 哪些项目展开了项目卡（按 project_id）
+const openCards = ref<Record<string, boolean>>({})
+
+function toggleCard(id: string) {
+  openCards.value[id] = !openCards.value[id]
+}
 
 const editing = ref<Project | null>(null)
 const editMilestone = ref('')
@@ -122,7 +131,11 @@ async function saveEdit() {
         </div>
         <div class="actions">
           <button @click="openEdit(p)">编辑</button>
+          <button @click="toggleCard(p.project_id)">
+            {{ openCards[p.project_id] ? '收起项目卡' : '项目卡' }}
+          </button>
         </div>
+        <ProjectCardPanel v-if="openCards[p.project_id]" :project-id="p.project_id" />
       </div>
 
       <div class="pager">

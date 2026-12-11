@@ -1506,7 +1506,7 @@ def _(self):
     ]
 
 
-@check("D-100", "项目卡：一项目一卡 + 6 槽位（C0/C1 面：表 / DAO / 迁移 / 人工通道）", "partial")
+@check("D-100", "项目卡：一项目一卡 + 6 槽位（C0–C3 面：表 / DAO / 迁移 / 人工通道 / 自动写入 / 注入与 MCP）", "partial")
 def _(self):
     """C0 面断言（2026-12-10 审查 C5 定稿）。
 
@@ -1556,6 +1556,19 @@ def _(self):
          *has("chunk_replay", 'project_patches=list(payload.get("project_patches")')),
         ("重建点③l2_extraction 多块合并认第四数组",
          *has("l2_extraction", '"project_patches": project_patches')),
+        # C3 面（2026-12-10 审查 A2/A7 定稿）：注入块 + MCP 两工具 + 八适配器声明
+        ("注入侧项目卡块（不默认注入 + token 记账 + 不参与裁剪）",
+         *has("inject_ops", 'PROJECT_CARD_KIND = "project_card"',
+              "def _attach_project_card",
+              'stats["project_card_tokens"] = tokens',
+              'stats["tokens_est"] = int(stats.get("tokens_est", 0)) + tokens')),
+        ("MCP project_card_get/update（查询全量 + 写侧 admin 强制）",
+         *has("mcp_server", "def project_card_get(project_id: str)",
+              "def project_card_update(",
+              "_require_admin(ctx)",
+              'return json.dumps(data, ensure_ascii=False)')),
+        ("八适配器声明（四客户端 passthrough 含项目卡两工具）",
+         *has("parity_map", "project_card_get, project_card_update")),
     ]
 
 
