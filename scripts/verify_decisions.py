@@ -206,6 +206,8 @@ FILES = {
     "project_card_dao": S / "data" / "project_card_dao.py",
     # D-100（2026-12-10）：项目卡人工通道（T-516 C1 面，C1 审查 A2 补）
     "project_ops": S / "operations" / "project.py",
+    # D-100 C4：项目审计脚本（读 project_meta 真源 + 查卡）
+    "project_audit": ROOT / "scripts" / "project_audit.py",
     # D-100（2026-12-10）：项目卡自动通道（T-516 C2 面，C2 审查 A6 补）
     "card_contract": S / "engine" / "card_contract.py",
     "pipeline": S / "engine" / "pipeline.py",
@@ -1506,13 +1508,18 @@ def _(self):
     ]
 
 
-@check("D-100", "项目卡：一项目一卡 + 6 槽位（C0–C3 面：表 / DAO / 迁移 / 人工通道 / 自动写入 / 注入与 MCP）", "partial")
+@check("D-100", "项目卡：一项目一卡 + 6 槽位（C0–C4 全落地：表 / DAO / 注册建卡 / 通道 / 自动写入 / 注入与 MCP / 审计）", "done")
 def _(self):
-    """C0 面断言（2026-12-10 审查 C5 定稿）。
+    """D-100 全批断言（C0 建结构 → C4 收尾，2026-12-11 定稿为 done）。
 
-    只断「结构存在」：DDL 常量、迁移注册、DAO 符号、上限数值、6 槽位定死。
-    C1–C4（注册建卡 / 端点 / v033 project_patches / 注入 / skill 边界）未施工，
-    故 doc 声明为 partial——**不得**因本条断言全过就改 done。
+    C0 只断「结构存在」（DDL / 迁移 / DAO / 上限 / 6 槽位）；C1 加人工通道；
+    C2 加 v034 四数组与三处重建点；C3 加注入块 / MCP 两工具 / 八适配器声明；
+    C4 加**项目审计**（读 project_meta 真源 + 「已登记未建卡」判定）。
+
+    ⚠️ 旧 docstring 写着「不得因断言全过就改 done」——那是 C1–C4 未施工时的约束。
+    2026-12-11 起 C0–C4 全部落地并随 v2.5.18 发版，Q3 裁定转 done；C4 面属人工
+    验收（`scripts/project_audit.py` 实跑输出 + 技能 push 后生产 digest sha256 变化），
+    已在台账与设计稿 §11.8 留证。
     """
     return [
         ("project_cards / project_card_history / idx_pcard_hist DDL 常量",
@@ -1569,6 +1576,12 @@ def _(self):
               'return json.dumps(data, ensure_ascii=False)')),
         ("八适配器声明（四客户端 passthrough 含项目卡两工具）",
          *has("parity_map", "project_card_get, project_card_update")),
+        # C4 面（2026-12-11）：审计读 project_meta 真源 + 「有项目无卡」判定 + admin key
+        ("项目审计：project_meta 真源 + 有项目无卡判定 + admin key",
+         *has("project_audit", "/v1/admin/projects?limit=",
+              "已登记但未建卡", '"X-API-Key": key')),
+        ("项目审计：不可达不回退记忆（假绿复辟防护）",
+         *has("project_audit", "审计跳过", "未做任何登记判定")),
     ]
 
 
