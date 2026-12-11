@@ -67,6 +67,12 @@ def install(home: Path) -> Path:
             print("  ⚠️ 自救卡源缺失（AI-INSTALL/resilience.md）")
     except Exception as exc:  # 自救卡失败不应阻断安装
         print(f"  ⚠️ 自救卡未落地: {exc}")
+    # T-516 收尾（2026-12-11）：清陈旧字节码。目录型插件的 pyc 会被复用——文件是新的、
+    # 进程里仍是旧代码（实测：装完工具数不变，直到手动删 __pycache__ 才生效）。
+    pycache = dest / "__pycache__"
+    if pycache.is_dir():
+        shutil.rmtree(pycache, ignore_errors=True)
+        print("  🧹 已清理 __pycache__（防陈旧字节码复用）")
     return dest
 
 
