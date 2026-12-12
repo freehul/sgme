@@ -16,6 +16,7 @@ from typing import Any
 from sgme.data import memory_card_dao as dao
 from sgme.data.db import CARD_MAX_CHARS, CARD_SCHEMA, SLOT_MAX_CHARS
 from sgme.operations.errors import ERR_INVALID_ARGS, ERR_NOT_FOUND, OperationResult
+from sgme.operations.slot_value import coerce_multi_value
 
 logger = logging.getLogger("sgme.operations.cards")
 
@@ -83,6 +84,13 @@ def update_slot(
         ERR_INVALID_ARGS: 未知卡片/槽位、类型不符、超硬上限
         ERR_NOT_FOUND: 卡片不存在（理论上 CARD_SCHEMA 已挡，防御性保留）
     """
+    # T-517：多值槽（如 family.成员）的字符串入参先规整——JSON 数组字符串 /
+    # 换行串拆成列表，与项目卡共用 slot_value.coerce_multi_value；单值槽不拆、
+    # list 透传不受影响（DAO 语义不动：str=单元素仍是数据层口径）。
+    spec = CARD_SCHEMA.get(card_id)
+    multi = bool(spec) and slot_key in (spec.get("multi") or [])
+    value = coerce_multi_value(value, multi=multi)
+
     try:
         out = dao.upsert_slot(
             mem_conn, card_id, slot_key, value, changed_by=changed_by, reason=reason,
