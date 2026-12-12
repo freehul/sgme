@@ -28,6 +28,7 @@ HTTP ``PATCH /v1/admin/projects/{id}``     ``update_project``
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -326,6 +327,34 @@ def get_project_card(mem_conn: sqlite3.Connection, project_id: Any) -> Operation
     )
 
 
+# 多值槽：字符串输入按「JSON 数组」或「换行」拆分（D-100 C4 补丁，2026-12-11）
+# 背景（实测）：MCP 工具的 value 形参是 str，调用方按文档传 `["a","b"]` 字面量时，
+# set_slot 把整串当**单个元素**写进多值槽（卡片里出现 `"[\"a\",\"b\"]"` 这坨）。
+# HTTP 可直传数组，MCP 不能——在 operations 层统一规整，八适配器一次到位。
+_MULTI_SLOT_KEYS = frozenset({"stage", "decisions", "blockers", "stack"})
+
+
+def _coerce_slot_value(slot_key: str, value):
+    """多值槽的字符串值 → 列表（JSON 数组 / 换行分隔）；其它情况原样返回。"""
+    if not isinstance(value, str) or slot_key not in _MULTI_SLOT_KEYS:
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+            return [x for x in parsed]
+    if "\n" in text:
+        items = [line.strip() for line in text.splitlines() if line.strip()]
+        if items:
+            return items
+    return value
+
+
 def update_project_card(
     mem_conn: sqlite3.Connection,
     project_id: Any,
@@ -370,7 +399,7 @@ def update_project_card(
             mem_conn,
             pid,
             slot_key.strip(),
-            value,
+            _coerce_slot_value(slot_key.strip(), value),
             changed_by="user",
             reason=reason_value,
         )
