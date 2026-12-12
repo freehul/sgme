@@ -916,6 +916,11 @@ DEFAULT_REFINE_CONFIG = {
     # （解析层见 engine/card_contract.py；落库与 TTL 属第 4 步，本开关不落库）。
     "card_contract": {
         "enabled": False,
+        # T-509⑤（2.1 收缩定案）：技术内容不自动流入 wiki/skill——nominations
+        # **解析兼容保留**（card_contract.py 校验层照常解析），但落库默认关：
+        # kind=skill 不写 skill_nominations 指针、kind=wiki 不写 wiki_pages 草稿。
+        # True = 恢复 T-489 波次 3 落库行为（灰度回退通道，仅显式开启时生效）。
+        "persist_nominations": False,
     },
     # 项目卡自动写入通道（D-100 / T-516 C2，2026-12-10）：v034 的 project_patches →
     # project_cards（一项目一卡）。**独立于 card_contract 的第二道闸**：卡片契约灰度开、
@@ -2464,6 +2469,10 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
         dst_cc = copy.deepcopy(base["card_contract"])
         if isinstance(cc.get("enabled"), bool):
             dst_cc["enabled"] = cc["enabled"]
+        # T-509⑤：nominations 落库开关（默认关）；非法/缺省值一律保持默认 False，
+        # 绝不因配置写错而把落库静默打开（fail-closed）。
+        if isinstance(cc.get("persist_nominations"), bool):
+            dst_cc["persist_nominations"] = cc["persist_nominations"]
         base["card_contract"] = dst_cc
     # 项目卡自动写入开关（D-100 / T-516 C2，2026-12-10）：与 card_contract 同款嵌套灰度段。
     # 缺段/非法值一律按默认（关），不静默沿用用户乱写的值。

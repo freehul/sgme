@@ -327,7 +327,8 @@ def test_legacy_fields_not_rejected_yet():
 
 def test_switch_default_off():
     refine = config.load_config()["refine"]
-    assert refine["card_contract"] == {"enabled": False}
+    # T-509⑤：nominations 落库开关随默认段新增（默认关）
+    assert refine["card_contract"] == {"enabled": False, "persist_nominations": False}
     assert is_enabled(refine) is False
     assert parse_if_enabled(json.dumps(_payload()), refine_cfg=refine, dimensions=DIMS) is None
 

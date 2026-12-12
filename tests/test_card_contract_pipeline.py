@@ -11,6 +11,10 @@
    scope=agent 无 active-role 丢弃计数（L3 不介入）；stream.type 透传为
    type_axis 并按 ttl_policy 分层表取 TTL（本波用桩验证传参）
 8. 调用方传入的 BucketCtx.overrides 不被就地修改（v030 只在副本上叠加）
+9. T-489 波次 3 提名接线（persist_nominations=True 显式开）：skill 指针 /
+   wiki 草稿、幂等、撞题跳过、失败不阻塞流水
+10. T-509⑤（2.1 收缩定案）：nominations 落库默认关——解析兼容保留，
+    skill_nominations / wiki_pages 零新增；开关默认 False；开回时行为恢复
 """
 
 from __future__ import annotations
@@ -260,10 +264,19 @@ def mem_conn(tmp_path):
     db_mod.close(conn)
 
 
-def _pipeline_cfg(enabled: bool = True) -> dict:
+def _pipeline_cfg(enabled: bool = True, persist_nominations: bool | None = None) -> dict:
+    """契约通道配置：enabled=通道开关；persist_nominations=None 时保持默认（False）。
+
+    T-509⑤ 起 nominations 落库默认关——测落库行为的用例必须显式传
+    persist_nominations=True，测「默认不落库」的用例不传（走默认 False）。
+    """
     cfg = config.load_config()
     refine = dict(cfg.get("refine") or {})
-    refine["card_contract"] = {"enabled": enabled}
+    cc = dict(refine.get("card_contract") or {})
+    cc["enabled"] = enabled
+    if persist_nominations is not None:
+        cc["persist_nominations"] = persist_nominations
+    refine["card_contract"] = cc
     cfg["refine"] = refine
     return cfg
 
@@ -520,7 +533,7 @@ def test_pipeline_skill_nomination_creates_pointer(mem_conn):
         {"kind": "skill", "title": title, "gist": gist, "source_ref": "chunk-1"},
     )
 
-    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True, persist_nominations=True))
 
     assert stats["skill_nominated"] == 1
     assert stats["wiki_nominated"] == 0
@@ -542,7 +555,7 @@ def test_pipeline_wiki_nomination_writes_draft(mem_conn, tmp_path):
         {"kind": "wiki", "title": "甲减用药记录", "gist": gist, "source_ref": "chunk-9"},
     )
 
-    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True, persist_nominations=True))
 
     assert stats["wiki_nominated"] == 1
     assert stats["skill_nominated"] == 0
@@ -571,8 +584,8 @@ def test_pipeline_nominations_idempotent_on_rerun(mem_conn, tmp_path):
     )
     result = _refine_result(contract)
 
-    first = pipeline.persist_memories(result, mem_conn, _pipeline_cfg(True))
-    second = pipeline.persist_memories(result, mem_conn, _pipeline_cfg(True))
+    first = pipeline.persist_memories(result, mem_conn, _pipeline_cfg(True, persist_nominations=True))
+    second = pipeline.persist_memories(result, mem_conn, _pipeline_cfg(True, persist_nominations=True))
 
     assert first["skill_nominated"] == 1
     assert first["wiki_nominated"] == 1
@@ -609,7 +622,7 @@ def test_pipeline_wiki_nomination_same_title_skipped(mem_conn, tmp_path):
     contract = _nom_contract(
         {"kind": "wiki", "title": "甲减用药记录", "gist": "提炼又提了一次同名页。", "source_ref": "chunk-9"},
     )
-    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True, persist_nominations=True))
 
     assert stats["wiki_nominated"] == 0
     assert stats["nominations_skipped"] == 1
@@ -638,7 +651,7 @@ def test_pipeline_nomination_failure_does_not_block_stream(mem_conn, monkeypatch
         {"kind": "skill", "title": "部署前检查流程", "gist": "部署前先查磁盘。", "source_ref": "chunk-1"},
     )
 
-    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True, persist_nominations=True))
 
     assert stats["stored"] == 1
     assert stats["skill_nominated"] == 0
@@ -761,3 +774,74 @@ def test_rule_gate_zero_blocked_writes_no_run(mem_conn, monkeypatch):
         "SELECT COUNT(*) AS n FROM refine_runs WHERE stage = 'card_contract_gate'"
     ).fetchone()["n"]
     assert n == 0
+
+
+# ---------- 10. T-509⑤：nominations 停用落库（解析兼容保留） ----------
+
+
+def test_nominations_not_persisted_by_default(mem_conn, tmp_path):
+    """契约通道开 + nominations 有值：skill 指针 / wiki 草稿均不新增行。
+
+    T-509⑤（2.1 收缩定案）：技术内容不自动流入 wiki/skill——解析层照常产出
+    （CardContract.nominations 可读、stats["nominations"] 仍计数），落库层
+    默认停：skill_nominations 与 wiki_pages 零新增；流水照常落库（停的只是
+    nominations 这一路）。
+    """
+    contract = _nom_contract(
+        {"kind": "skill", "title": "部署前检查流程", "gist": "部署前先查磁盘。", "source_ref": "chunk-1"},
+        {"kind": "wiki", "title": "甲减用药记录", "gist": "优甲乐每日早晨。", "source_ref": "chunk-9"},
+    )
+    # ② 解析兼容：CardContract.nominations 仍可读到
+    assert len(contract.nominations) == 2
+    assert {n["kind"] for n in contract.nominations} == {"skill", "wiki"}
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    # 解析统计仍在（兼容字段随解析增长）
+    assert stats["nominations"] == 2
+    # deprecated 三键：开关关时恒 0（读前先确认开关，别误判成「没解析出提名」）
+    assert stats["skill_nominated"] == 0
+    assert stats["wiki_nominated"] == 0
+    assert stats["nominations_skipped"] == 0
+    # ① 流水照常落库（停的只是 nominations 这一路）
+    assert stats["stored"] == 1
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 1
+    # skill_nominations / wiki_pages 均零新增
+    assert mem_conn.execute(
+        "SELECT COUNT(*) AS n FROM skill_nominations"
+    ).fetchone()["n"] == 0
+    wiki = db_mod.connect_wiki(tmp_path)
+    try:
+        assert wiki.execute("SELECT COUNT(*) AS n FROM wiki_pages").fetchone()["n"] == 0
+    finally:
+        db_mod.close(wiki)
+
+
+def test_nominations_persistence_switch_defaults_off():
+    """③ 开关默认 False：出厂默认与配置合并两处都显式 False（fail-closed）。"""
+    assert config.DEFAULT_REFINE_CONFIG["card_contract"]["persist_nominations"] is False
+    merged = config._merge_refine_config({"card_contract": {"enabled": True}})
+    assert merged["card_contract"]["persist_nominations"] is False
+    # 用户显式写 true 才开；非法值保持默认 False（不静默打开）
+    assert config._merge_refine_config(
+        {"card_contract": {"persist_nominations": True}}
+    )["card_contract"]["persist_nominations"] is True
+    assert config._merge_refine_config(
+        {"card_contract": {"persist_nominations": "yes"}}
+    )["card_contract"]["persist_nominations"] is False
+
+
+def test_nominations_persistence_restored_when_switch_on(mem_conn):
+    """③ 开关开回：T-489 波次 3 行为恢复（skill 指针落库，wiki 草稿不落）。"""
+    contract = _nom_contract(
+        {"kind": "skill", "title": "部署前检查流程", "gist": "部署前先查磁盘。", "source_ref": "chunk-1"},
+    )
+    stats = pipeline.persist_memories(
+        _refine_result(contract), mem_conn, _pipeline_cfg(True, persist_nominations=True),
+    )
+    assert stats["skill_nominated"] == 1
+    assert stats["wiki_nominated"] == 0
+    row = mem_conn.execute("SELECT * FROM skill_nominations").fetchone()
+    assert row is not None
+    assert row["source_ref"] == "chunk-1"
+    assert row["status"] == "pending"

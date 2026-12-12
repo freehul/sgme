@@ -601,6 +601,13 @@ def _persist_nominations(
 ) -> None:
     """T-489 波次 3：v030 提名接线（只记线索，不写正文）。
 
+    ⚠️ **T-509⑤（2.1 收缩定案，2026-12）：本函数默认停用**——技术内容不自动流入
+    wiki/skill。调用方 ``_persist_card_contract`` 由开关
+    ``refine.card_contract.persist_nominations``（默认 False）控制是否调用；
+    解析/校验（engine/card_contract.py）与多块合并（l2_extraction._merge_card_contracts）
+    **兼容保留**，``RefineResult.card_contract.nominations`` 照常可读；显式提名通道
+    （routing._dispatch_skill_nominations / MCP skill_nomination_* 工具）不受本开关影响。
+
     - ``kind=skill`` → ``skill_nominations`` 提名指针（D-36：不建候选、不落记忆池）；
       幂等键 ``(source_ref, content_hash)``，写前预检 pending 指针，命中计 skipped；
       ``content_hash`` = 归一后的 ``title + gist``（重试提炼同一条目不重复提名）。
@@ -761,12 +768,19 @@ def _persist_card_contract(
     project_items = list(getattr(contract, "project_patches", None) or [])
     project_cfg = (cfg.get("refine") or {}).get("project_card") or {}
     project_enabled = isinstance(project_cfg, dict) and project_cfg.get("enabled") is True
+    # T-509⑤（2.1 收缩定案）：nominations 落库开关（默认 False = 不落库）。
+    # 解析兼容保留——本开关只门控「落库」这一路，card_contract.py 的解析与
+    # _merge_card_contracts 的合并均不受影响；显式 True 恢复 T-489 波次 3 行为。
+    cc_persist_cfg = (cfg.get("refine") or {}).get("card_contract") or {}
+    nomination_persist_on = cc_persist_cfg.get("persist_nominations") is True
 
     stats = {
         "stored": 0,
         "card_patches": 0,
-        # 兼容字段：提名总数（旧调用方读它）；分类计数见下三键
+        # 兼容字段：提名总数（解析层口径，旧调用方读它；T-509⑤ 起随解析照常增长）
         "nominations": len(nomination_items),
+        # ⚠️ T-509⑤ 起 deprecated：以下三键只在 persist_nominations=True 时增长，
+        # 默认关时恒 0——读它们前先确认开关，别把 0 误判成「没解析出提名」。
         "skill_nominated": 0,
         "wiki_nominated": 0,
         "nominations_skipped": 0,
@@ -1005,12 +1019,20 @@ def _persist_card_contract(
         _persist_project_patches(project_items, mem_conn, file_id, stats, project_cfg)
 
     # ---- nominations → T-489：skill 指针 / wiki 草稿（幂等，失败不阻塞）----
-    if nomination_items:
+    # T-509⑤（2.1 收缩定案）：落库默认关——解析兼容保留（见 _persist_nominations
+    # docstring）；开关 refine.card_contract.persist_nominations=True 才落库。
+    if nomination_items and nomination_persist_on:
         _persist_nominations(nomination_items, mem_conn, file_id, agent_tag, stats)
         logger.info(
             "卡片契约提名 file=%s：总数 %d / skill %d / wiki %d / 跳过 %d",
             file_id, len(nomination_items), stats["skill_nominated"],
             stats["wiki_nominated"], stats["nominations_skipped"],
+        )
+    elif nomination_items:
+        logger.info(
+            "卡片契约提名解析 %d 条但落库停用（refine.card_contract."
+            "persist_nominations=False，T-509⑤/2.1 收缩）：file=%s",
+            len(nomination_items), file_id,
         )
 
     # 与常规路径同序收尾：finalize 对空 memories 直接返回（占位保持调用顺序），
