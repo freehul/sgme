@@ -745,7 +745,9 @@ def _persist_card_contract(
     - ``stream`` 条目 → 逐条直接 store（**不经 L3 裁决**）：这是「事实流水」，
       本波只验证写入契约连通性；冲突/合并留给后续波次。条目 ``type``（§30.12
       五值，缺省 episodic）透传为 ``memories.type_axis``，TTL 交 ``ttl_policy``
-      按类型分层表分档（波次 2）。
+      按类型分层表分档（波次 2）。规则闸（decide_route 同源判据）拦 ``discard``
+      不落库；``PENDING_ROUTE`` 入 ``routing_inbox``（source_type=card_contract）
+      不落库——「判不了不许猜」（Q1-A，灰度 W1）。
     - ``card_patches`` → ``memory_card_dao.upsert_slot``（一槽一值覆盖 + 历史留痕）；
       ``confidence`` 暂存进历史 ``reason``（字段形状未定，不新增列）。
     - ``nominations`` → 波次 3（T-489）提名接线：``kind=skill`` 落
@@ -798,6 +800,10 @@ def _persist_card_contract(
         "scope_rejected": 0,
         # 2.1 目标收缩规则闸（T-513 第 0 步）：被拦条数必须计量，不静默丢弃
         "blocked_no_person": 0,
+        # Q1-A（灰度 W1，2026-12-12）：卡片通道 PENDING_ROUTE → 入队不落库。
+        # pending_route=入队成功数；pending_route_failed=入队失败数（fail-open 放行落库）。
+        "pending_route": 0,
+        "pending_route_failed": 0,
     }
     # A5（C2 审查）：project 相关 stats 键只在开关开启时引入——
     # 开关关时 stats 的键集合与今天完全一致，避免改动既有消费方。
@@ -868,20 +874,24 @@ def _persist_card_contract(
     # 拦什么：procedural+none（技术方法）、semantic+none（技术事实）、state 等；
     #         user/agent/project 三 scope 照常落库（procedural+user 这类非法组合 decide_route
     #         给的是 PENDING_ROUTE 而非 discard，故不拦）。
-    #   ⚠️ 已知差异（审查 2026-12-09 判定「暂不改」，以用户六条原文为准）：
-    #     卡片通道对 PENDING_ROUTE **放行落库**，常规通道则入 routing_inbox 不落库。
-    #     用户六条要求原文是「复用 decide_route 同一判据、只取 discard 结果拦截」，
-    #     拦 PENDING 超出字面授权；且卡片通道生产 enabled=false，当前零暴露面。
-    #     **卡片灰度升 active 前，必须由用户拍板此处语义**（放行 or 入队），不得默认沿用。
+    # Q1-A（灰度 W1，2026-12-12 用户拍板「入队不落库」，送审稿 v2/v3 已审）：卡片通道对
+    #     PENDING_ROUTE **入 routing_inbox 不落库**——「判不了不许猜」，放行落库等于把
+    #     不确定性写进记忆池。常规通道 enforce 时同样入队（refine.normalize_memories），
+    #     两通道判据同源（都走 decide_route），不另写一套拦截。
+    #     入队失败 fail-open：该条照常落库 + pending_route_failed 计数，不阻断主链。
     # 被拦条数进 stats["blocked_no_person"]（→ action_counts），不静默丢弃。
     blocked_no_person = 0
+    # 入队计数适配：_enqueue_pending_route 按属性读写计数（refine 侧 stats 为
+    # NormalizeStats），本函数 stats 是 dict——复用同一 dataclass 形状承接，回写 stats。
+    pending_stats = refine_mod.normalize.NormalizeStats()
+    gate_run_id: str | None = None  # A8：闸 run 延后到 patch 循环收尾再 finish
     if kept_stream:
-        from sgme.engine.route_rules import decide_route
+        from sgme.engine.route_rules import PENDING_ROUTE, decide_route
 
         gated: list[dict] = []
         for item in kept_stream:
             try:
-                route, reason, _conf = decide_route({
+                route, reason, conf = decide_route({
                     "type": item.get("type"),
                     "scope": item.get("scope"),
                     "content": item.get("content"),
@@ -898,33 +908,56 @@ def _persist_card_contract(
                     reason, str(item.get("content"))[:40],
                 )
                 continue
+            if route == PENDING_ROUTE:
+                # 卡片流条目没有 route_reason/_pending_confidence（常规通道由
+                # _apply_route_derive 写入），用闸里已有的 reason/conf 构造适配 dict，
+                # 复用常规通道的入队函数（判据同源，不另写一套）。
+                before = (pending_stats.pending_route, pending_stats.pending_route_failed)
+                refine_mod._enqueue_pending_route(
+                    mem_conn, file_id,
+                    {
+                        "content": item.get("content"),
+                        "route_reason": reason,
+                        "_pending_confidence": conf,
+                    },
+                    pending_stats,
+                    source_type="card_contract",
+                )
+                if pending_stats.pending_route > before[0]:
+                    continue  # 入队成功 → 不落库
+                # fail-open：入队失败（异常 / 无库 / 内容为空）→ 放行落库，不阻断主链
+                gated.append(item)
+                continue
             gated.append(item)
         kept_stream = gated
     stats["blocked_no_person"] = blocked_no_person
+    stats["pending_route"] = pending_stats.pending_route
+    stats["pending_route_failed"] = pending_stats.pending_route_failed
     if blocked_no_person:
         logger.info(
             "卡片契约规则闸拦截 %d 条（无「关于这个人」的主体；file=%s）",
             blocked_no_person, file_id,
         )
+    # A8（灰度 W1，主控补）：触发条件从「仅 blocked>0」扩为「有卡片活动」——
+    # 无拦截但有 patch / 入队的文件原先不产 run，P-2「落库正确率」在这些文件上无数据，
+    # 等于 A8 想修的洞还在。只写观测面 run，不改落库行为。
+    if blocked_no_person or pending_stats.pending_route or patch_items:
         # 审查🟡-A（2026-12-09，采纳 A1）：被拦条数必须**可查**，不能只进日志。
         # 这里原注释写「→ action_counts」是错的——action_counts 属于上游 l1_extraction
         # 的 refine_runs，卡片闸在其下游、run 早已收尾，所以该数从未落过库。
         # 照 `l3_adjudicate._record_l3_rules_run` 先例独立记账：不做 LLM 调用，
         # 故 provider='card_gate'、version 记卡片契约版本；blocked=0 不写（无信号不产噪音）。
+        # A8（灰度 W1）：run 的 start 在此、finish 延后到 patch 循环之后——
+        # action_counts 要带 patches_parsed/stored/failed，须等写槽结果齐了再收尾。
         # 记账失败只 WARNING——审计面不阻塞落库。
         try:
             from sgme.data.refine_dao import RefineRunRecorder
             from sgme.engine.l2_extraction import CARD_CONTRACT_PROMPT_VERSION
 
-            run_id = RefineRunRecorder.start(
+            gate_run_id = RefineRunRecorder.start(
                 mem_conn, file_id=file_id, stage="card_contract_gate",
                 version=CARD_CONTRACT_PROMPT_VERSION, variant=None,
                 provider="card_gate", bucket_key=file_id,
-            )
-            RefineRunRecorder.finish(
-                mem_conn, run_id, memories_count=blocked_no_person,
-                action_counts={"blocked_no_person": blocked_no_person},
-                status="ok", error=None,
             )
         except Exception as e:  # noqa: BLE001——记账是观测面，失败不阻断落库
             logger.warning("卡片闸记账失败（不阻断落库）: %s", e)
@@ -992,6 +1025,10 @@ def _persist_card_contract(
         new_memory_ids.append(mid)
 
     # ---- card_patches → memory_cards（一槽一值 + 历史留痕）----
+    # A8（灰度 W1）：写成功/失败各计数，进闸 run 的 action_counts——P-2「落库正确率」
+    # 的分子（patches_stored）分母（stored+failed）从这里取，不再只进 logger.warning。
+    patches_stored = 0
+    patches_failed = 0
     for patch in patch_items:
         try:
             confidence = patch.get("confidence")
@@ -1008,11 +1045,35 @@ def _persist_card_contract(
                 reason=reason,
             )
             stats["card_patches"] += 1
+            patches_stored += 1
         except Exception as e:  # noqa: BLE001——单条卡 patch 失败不拖垮其余落库
+            patches_failed += 1
             logger.warning(
                 "卡片契约写槽失败（跳过该条）: %s.%s: %s",
                 patch.get("card"), patch.get("slot"), e,
             )
+    # A8：闸 run 收尾（start 在规则闸后）——action_counts 带全六键：
+    # blocked_no_person / patches_parsed（合并去重后待写数）/ patches_stored /
+    # patches_failed / pending_route / pending_route_failed。
+    if gate_run_id is not None:
+        try:
+            from sgme.data.refine_dao import RefineRunRecorder
+
+            RefineRunRecorder.finish(
+                mem_conn, gate_run_id,
+                memories_count=blocked_no_person,
+                action_counts={
+                    "blocked_no_person": blocked_no_person,
+                    "patches_parsed": len(patch_items),
+                    "patches_stored": patches_stored,
+                    "patches_failed": patches_failed,
+                    "pending_route": stats["pending_route"],
+                    "pending_route_failed": stats["pending_route_failed"],
+                },
+                status="ok", error=None,
+            )
+        except Exception as e:  # noqa: BLE001——记账是观测面，失败不阻断落库
+            logger.warning("卡片闸记账收尾失败（不阻断落库）: %s", e)
 
     # ---- project_patches → project_cards（v034，D-100 / T-516 C2；开关默认关）----
     if project_enabled and project_items:

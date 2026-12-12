@@ -368,6 +368,10 @@ def test_pipeline_stream_type_procedural_passthrough(mem_conn, monkeypatch):
 
     TTL 值同样用桩（分层表真值属另一泳道），此处锁「契约 type 不被写死 episodic
     覆盖」——这是本波最容易静默失效的一环。
+
+    Q1-A（灰度 W1，2026-12-12）：procedural+user 是非法组合，decide_route 判
+    PENDING_ROUTE——条目入 routing_inbox 不落库（「判不了不许猜」），不再照常
+    入池；本用例随之改为断言入队分流（旧断言 stored==1 已随语义变更作废）。
     """
     _guard_l3_unused(monkeypatch)
     ttl_calls: list[dict] = []
@@ -393,17 +397,17 @@ def test_pipeline_stream_type_procedural_passthrough(mem_conn, monkeypatch):
 
     stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
 
-    assert stats["stored"] == 1
-    assert ttl_calls[0]["ttl_days"] is None
-    assert ttl_calls[0]["type_axis"] == "procedural"
-    assert ttl_calls[0]["memory_type"] == "procedural"
-    row = mem_conn.execute(
-        "SELECT memory_type, type_axis, ttl_days FROM memories"
-    ).fetchone()
-    # memory_type 列保持旧五值口径（20+ 读者依赖），新轴看 type_axis
-    assert row["memory_type"] == "episodic"
-    assert row["type_axis"] == "procedural"
-    assert row["ttl_days"] == 30  # 桩返回值原样落库
+    # Q1-A：procedural+user → PENDING_ROUTE 入队不落库
+    assert stats["pending_route"] == 1
+    assert stats["pending_route_failed"] == 0
+    assert stats["stored"] == 0
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 0
+    rows = mem_conn.execute(
+        "SELECT source_type, route_reason FROM routing_inbox"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["source_type"] == "card_contract"
+    assert rows[0]["route_reason"] == "illegal_combination"
 
 
 def test_pipeline_empty_contract_returns_contract_empty(mem_conn, monkeypatch):
@@ -845,3 +849,169 @@ def test_nominations_persistence_restored_when_switch_on(mem_conn):
     assert row is not None
     assert row["source_ref"] == "chunk-1"
     assert row["status"] == "pending"
+
+
+# ---------- 11. Q1-A（灰度 W1）：卡片通道 PENDING_ROUTE → 入队不落库 ----------
+#
+# 语义（送审稿 v2/v3 已审，2026-12-12 用户拍板「入队不落库」）：判不了不许猜——
+# PENDING_ROUTE 条目进 routing_inbox（source_type=card_contract）等人工分类，
+# 不进记忆池；入队失败 fail-open（照常落库 + pending_route_failed 计数）。
+
+
+def test_card_gate_pending_route_enqueued_not_stored(mem_conn, monkeypatch):
+    """① PENDING_ROUTE → routing_inbox（source_type=card_contract），记忆池零新增。"""
+    _guard_l3_unused(monkeypatch)
+    # scope 缺失 + semantic → decide_route 判 scope_unknown → PENDING_ROUTE
+    contract = _stream_contract(
+        {"scope": None, "type": "semantic", "content": "用户提到一个没标归属的工具", "tags": []},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["pending_route"] == 1
+    assert stats["pending_route_failed"] == 0
+    assert stats["stored"] == 0
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 0
+    rows = mem_conn.execute(
+        "SELECT source_type, source_ref, route_reason, pending_kind, status, confidence "
+        "FROM routing_inbox"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["source_type"] == "card_contract"
+    assert rows[0]["source_ref"] == "file-card-1:pending"
+    assert rows[0]["pending_kind"] == "route"
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["route_reason"] == "scope_unknown"
+
+
+def test_card_gate_pending_route_fail_open_stores(mem_conn, monkeypatch):
+    """② 入队抛异常 → fail-open：该条照常落库 + pending_route_failed=1，不阻断主链。"""
+    _guard_l3_unused(monkeypatch)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("inbox 写失败（模拟）")
+
+    monkeypatch.setattr("sgme.operations.routing_inbox.create_pending_route", boom)
+    contract = _stream_contract(
+        {"scope": None, "type": "semantic", "content": "用户提到一个没标归属的工具", "tags": []},
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["pending_route"] == 0
+    assert stats["pending_route_failed"] == 1
+    assert stats["stored"] == 1  # fail-open：放行落库
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 1
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM routing_inbox").fetchone()["n"] == 0
+
+
+def test_card_gate_discard_still_skipped_with_pending(mem_conn, monkeypatch):
+    """③ 混合流回归：discard 仍拦下不落库、PENDING 入队不落库、memory 照常落库。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "none", "type": "procedural", "content": "先备份再迁移，最后重启验证"},  # discard
+        {"scope": None, "type": "semantic", "content": "用户提到一个没标归属的工具", "tags": []},  # PENDING
+        {"scope": "user", "type": "semantic", "content": "坚持先报方案再动手", "tags": ["preferences"]},  # memory
+    )
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["blocked_no_person"] == 1
+    assert stats["pending_route"] == 1
+    assert stats["pending_route_failed"] == 0
+    assert stats["stored"] == 1
+    contents = {
+        r["content"] for r in mem_conn.execute("SELECT content FROM memories").fetchall()
+    }
+    assert contents == {"坚持先报方案再动手"}
+    assert mem_conn.execute("SELECT COUNT(*) AS n FROM routing_inbox").fetchone()["n"] == 1
+
+
+# ---------- 12. A8（灰度 W1）：闸 run 的 action_counts 补 patches 计数 ----------
+
+
+def _gate_run_action_counts(mem_conn) -> dict:
+    row = mem_conn.execute(
+        "SELECT action_counts FROM refine_runs WHERE stage = 'card_contract_gate'"
+    ).fetchone()
+    assert row is not None, "card_contract_gate run 未落库"
+    return json.loads(row["action_counts"])
+
+
+def test_gate_run_patch_write_success_counted(mem_conn, monkeypatch):
+    """写成功：patches_parsed=1 / patches_stored=1 / patches_failed=0。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "none", "type": "semantic", "content": "uvicorn 默认监听 8000 端口"},  # discard → run 必写
+    )
+    contract.card_patches = [{"card": "health", "slot": "用药", "value": "每天早晨服优甲乐 50µg"}]
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["card_patches"] == 1
+    counts = _gate_run_action_counts(mem_conn)
+    assert counts["patches_parsed"] == 1
+    assert counts["patches_stored"] == 1
+    assert counts["patches_failed"] == 0
+    assert counts["blocked_no_person"] == 1
+
+
+def test_gate_run_patch_write_failure_counted(mem_conn, monkeypatch):
+    """写失败（非法槽触发 ValueError）：patches_parsed=2 / stored=1 / failed=1。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "none", "type": "procedural", "content": "先备份再迁移，最后重启验证"},  # discard → run 必写
+    )
+    contract.card_patches = [
+        {"card": "health", "slot": "用药", "value": "每天早晨服优甲乐 50µg"},
+        {"card": "health", "slot": "不存在的槽", "value": "x"},  # upsert_slot 抛 ValueError
+    ]
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["card_patches"] == 1  # 既有键语义不变（成功数）
+    counts = _gate_run_action_counts(mem_conn)
+    assert counts["patches_parsed"] == 2
+    assert counts["patches_stored"] == 1
+    assert counts["patches_failed"] == 1
+    assert counts["pending_route"] == 0
+    assert counts["pending_route_failed"] == 0
+
+
+def test_switch_off_never_writes_gate_run(mem_conn, monkeypatch):
+    """开关关：即便带契约也不写 card_contract_gate run（保持既有行为）。"""
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "none", "type": "procedural", "content": "先备份再迁移，最后重启验证"},
+    )
+    contract.card_patches = [{"card": "health", "slot": "用药", "value": "x"}]
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(False))
+
+    assert stats["stored"] == 0
+    n = mem_conn.execute(
+        "SELECT COUNT(*) AS n FROM refine_runs WHERE stage = 'card_contract_gate'"
+    ).fetchone()["n"]
+    assert n == 0
+
+
+def test_gate_run_written_when_only_patches_no_block(mem_conn, monkeypatch):
+    """主控补（A8 本意）：无拦截、只有 patch 的文件也必须产 run，否则 P-2 无数据。
+
+    旧行为只在 blocked_no_person>0 时写 run，导致「契约解析出 patch 且全部写成功」
+    这类最正常的文件反而没有 patches_stored 可查。
+    """
+    _guard_l3_unused(monkeypatch)
+    contract = _stream_contract(
+        {"scope": "user", "type": "semantic", "content": "他每周一三五早上送父亲透析"},
+    )
+    contract.card_patches = [{"card": "health", "slot": "用药", "value": "每天早晨服优甲乐 50µg"}]
+
+    stats = pipeline.persist_memories(_refine_result(contract), mem_conn, _pipeline_cfg(True))
+
+    assert stats["blocked_no_person"] == 0
+    counts = _gate_run_action_counts(mem_conn)
+    assert counts["blocked_no_person"] == 0
+    assert counts["patches_parsed"] == 1
+    assert counts["patches_stored"] == 1
+    assert counts["patches_failed"] == 0

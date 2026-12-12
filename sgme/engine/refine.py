@@ -431,6 +431,7 @@ def _enqueue_pending_route(
     file_id: str,
     rm: dict,
     stats,
+    source_type: str = "l1_extraction",
 ) -> None:
     """T-511②（2026-12-09）：把判不了的条目（PENDING_ROUTE）写入人工分类队列。
 
@@ -441,6 +442,9 @@ def _enqueue_pending_route(
 
     source_ref 用 ``{file_id}:pending``（同文件共用前缀，靠正文前缀区分不同条目）；
     不能用下标——重试时条目顺序可能变化，会导致重复入队。
+
+    source_type（灰度 W1，2026-12-12）：常规通道固定 ``l1_extraction``；卡片契约
+    通道传 ``card_contract``——两条通道的人工待判条目在队列里可区分来源。
     """
     try:
         if mem_conn is None:
@@ -451,7 +455,7 @@ def _enqueue_pending_route(
         inbox_id = create_pending_route(
             mem_conn,
             source_ref=f"{file_id}:pending",
-            source_type="l1_extraction",
+            source_type=source_type,
             content=str(rm.get("content") or ""),
             route_reason=str(rm.get("route_reason") or "unclassified"),
             confidence=float(rm.get("_pending_confidence") or 0.0),
