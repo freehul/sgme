@@ -2927,7 +2927,7 @@ def get_env(name: str) -> str | None:
 # ---------- 配置写入（2026-08-07 模块化重构 B30：config = 配置唯一读写方） ----------
 
 # 可写段白名单（sgme.yaml 顶层键；llm.yaml/registry 属机密与注册表，不由接口改）
-CONFIG_SECTIONS = {"l2_extraction", "l3_adjudicate", "l3", "scene_aggregate", "refine", "search", "backup", "wiki", "skills_hub", "logging", "dream", "scene_gc"}
+CONFIG_SECTIONS = {"l2_extraction", "l3_adjudicate", "l3", "scene_aggregate", "refine", "search", "backup", "wiki", "skills_hub", "logging", "dream", "scene_gc", "ttl"}
 
 # 各段可写字段（防未知键注入；缺省 = 整段白名单）
 SECTION_KEYS: dict[str, set[str]] = {
@@ -2966,6 +2966,11 @@ SECTION_KEYS: dict[str, set[str]] = {
     "backup": {"dir", "schedule", "raw_cold_days", "remote_dir"},
     "dream": {"enabled", "schedule", "max_files", "ttl_mark", "archive_days", "report_dir", "purge_expired", "sediment_retention_days"},
     "scene_gc": {"enabled", "merge_threshold", "min_threshold", "trigger_at", "max_merges"},
+    # T-488 残余（2026-12-12）：ttl 段纳入 admin 可写白名单。只放**顶层**键——
+    # 嵌套 dict（type_axis_days / disposition / meaning_anchor / recall_aging /
+    # card_mode）由 apply_section 深合并写入，嵌套键合法性在 _merge_ttl_config
+    # 加载/热重载时校验（与 search 段「顶层键白名单 + 嵌套由 merge 校验」同款）。
+    "ttl": {"card_mode", "type_axis_days", "disposition", "meaning_anchor", "recall_aging"},
 }
 
 
