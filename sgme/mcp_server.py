@@ -702,7 +702,7 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "demand_create", "description": "新建待办/需求（跨项目统一待办池；可指定 project_id 标记过滤）"},
     {"name": "project_register", "description": "登记/创建项目（用户主动立项；project_meta upsert，二次登记=更新）"},
     {"name": "project_card_get", "description": "读项目卡（D-100）：card/exists/schema 全量返回；exists=false=项目已登记但尚未建卡（不是错误）。注入块里项目卡的 items 形状是 {slot,label,values}，与其它块 items[].content 不同"},
-    {"name": "project_card_update", "description": "人工改项目卡一个槽位（D-100）：整槽覆盖，value=null 清空并留痕；需管理员 Key（写卡属管理面）"},
+    {"name": "project_card_update", "description": "人工改项目卡一个槽位（D-100）：整槽覆盖；多值槽（stage/decisions/blockers/stack）可用换行或 JSON 数组字符串传多条，value=null 或 [] 清空并留痕；需管理员 Key（写卡属管理面）"},
     {"name": "signal_pull", "description": "拉取未消费关怀信号（type=care_*；会话开始主动消费，ST-27）"},
     {"name": "signal_claim", "description": "原子认领信号（谁消费谁标记；已被他人消费返回 claimed=false，ST-27）"},
     {"name": "signal_ack", "description": "写消费回执（claimed/acked/failed；认领后报告处理结果，ST-27）"},
@@ -1857,6 +1857,10 @@ def build_mcp_server():
         ctx: Context | None = None,
     ) -> str:
         """人工改项目卡**一个槽位**（整槽覆盖；value=null 清空该槽并留痕）。需管理员 Key。
+
+        多值槽（stage/decisions/blockers/stack）的 `value` 可写成 **JSON 数组字符串**
+        （如 `'["A","B"]'`）或**换行分隔**（`"A\nB"`）——两者都会落成多条；
+        单值槽（goal/next）不拆。`value=[]` 与 `null` 同效（清空）。
 
         写卡属管理面动作：非 admin key → 返回 error JSON（C3 审查 A2 下半，先例 skill_put）。
         追加语义（append_item）只给提炼管线，本工具不暴露。

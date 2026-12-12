@@ -284,7 +284,7 @@ def _seed_card(mem_conn: sqlite3.Connection, project_id: str, milestone: str | N
         milestone,
         changed_by="agent",
         reason="from_milestone",
-    )
+    )  # 不套 _coerce_slot_value：milestone 是单值语义（播种一次），字符串按单元素落才符合契约
 
 
 # ---------- 操作 5：项目卡（D-100 / T-516 C1，人工通道） ----------
@@ -364,10 +364,16 @@ def update_project_card(
 ) -> OperationResult:
     """人工改项目卡的一个槽位（整槽覆盖 / 清空）。
 
-    人工通道只走 ``set_slot``（覆盖语义）：``value`` 为字符串（多值槽=单元素数组）、
-    数组（多值槽=整表替换）或 ``None``/空（清空该槽）。**不暴露 ``append_item``**——
-    追加语义只给 C2 的提炼自动写入（J2：两个语义同时给人用，会把「想覆盖却追加」
-    的坑推给调用方）。
+    人工通道只走 ``set_slot``（覆盖语义）。``value`` 的接受形态（2026-12-12 A1 同步）：
+
+    - **数组**（HTTP / WebUI）：多值槽=整表替换，单值槽取首元素；
+    - **字符串**（MCP 工具只能传字符串）：多值槽先经 ``_coerce_slot_value`` 归一——
+      ``["a","b"]`` 这类 JSON 数组字面量按数组、含换行按行拆、其余按单元素；
+      单值槽不拆；
+    - ``None`` / 空串 / 空数组：清空该槽（``[]`` 与 ``null`` 同效，history 记旧值）。
+
+    **不暴露 ``append_item``**——追加语义只给 C2 的提炼自动写入（J2：两个语义同时给人用，
+    会把「想覆盖却追加」的坑推给调用方）。
 
     Args:
         mem_conn: memory.db 连接。

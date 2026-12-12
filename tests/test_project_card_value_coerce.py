@@ -32,6 +32,9 @@ from sgme.operations.project import _coerce_slot_value
         ("stage", "   ", "   "),
         # JSON 数组里混非字符串 → 不按数组处理
         ("stage", '["a", 1]', '["a", 1]'),
+        # A4①：空数组字面量 → 空列表（DAO 走「清空槽」分支，与 null 同效）
+        ("stage", "[]", []),
+        ("decisions", '["只有一条"]', ["只有一条"]),
     ],
 )
 def test_coerce_slot_value(slot, value, expected):

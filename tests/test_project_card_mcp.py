@@ -134,3 +134,38 @@ def test_inject_tool_accepts_project_id(mcp):
     blocks = [b for b in data.get("blocks") or [] if b.get("kind") == "project_card"]
     assert len(blocks) == 1
     assert blocks[0]["items"][0]["values"] == ["注入要看得到"]
+
+
+# ---------- 11 A4：MCP 端到端——按 schema 的**字符串**入参传多条 ----------
+
+def test_project_card_update_mcp_multiline_string_end_to_end(mcp, monkeypatch):
+    """原始 bug 的完整复现路径（C4 补丁后回归）。
+
+    宿主 agent 只能按 MCP schema 传 `str`；这里走**真正的 MCP 工具入口**
+    （`mcp.call_tool` → 工具函数 → operations → `_coerce_slot_value` → DAO）。
+
+    ⚠️ 用换行形态而不是 `'["A","B"]'`：进程内 `call_tool` 会把「看起来像 JSON 的字符串」
+    预先解析成 list（pydantic 随即报 string_type），这条只存在于**进程内**调用；
+    走线路的真实宿主（生产实测）拿到的是字符串。JSON 数组形态由
+    `test_project_card_value_coerce.py` 的 `'["a","b"]'` 用例覆盖，两者在 helper 之后同路。
+    """
+    import sgme.mcp_server as ms
+
+    monkeypatch.setattr(ms, "_require_admin", lambda ctx=None: (True, ""))
+    conn = mcp_conn(mcp)
+    card_dao.set_slot(conn, "DEMO", "stage", "旧阶段", changed_by="user")
+    version_before = card_dao.get_card(conn, "DEMO")["version"]
+
+    text = _call(
+        mcp, "project_card_update",
+        {"project_id": "DEMO", "slot_key": "stage", "value": "A\nB", "reason": "A4 端到端"},
+    )
+    assert "error" not in json.loads(text), text
+
+    card = card_dao.get_card(conn, "DEMO")
+    assert card is not None
+    assert card["slots"]["stage"] == ["A", "B"]          # 两条，不是一条含换行的整串
+    assert card["version"] > version_before
+    hist = card_dao.list_history(conn, "DEMO", limit=3)
+    assert any(h.get("reason") == "A4 端到端" for h in hist), hist
+

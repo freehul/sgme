@@ -1637,7 +1637,7 @@ class SGMEProvider(MemoryProvider):
                 "properties": {
                     "project_id": {"type": "string", "description": "项目 id"},
                     "slot_key": {"type": "string", "description": "槽位名（goal/stage/decisions/blockers/stack/next）"},
-                    "value": {"type": "string", "description": "新值；不传或 null 表示清空该槽"},
+                    "value": {"type": "string", "description": "新值；多值槽（stage/decisions/blockers/stack）可用换行或 JSON 数组字符串传多条；不传或 null 表示清空该槽"},
                     "reason": {"type": "string", "description": "可选理由（落历史留痕）"},
                 },
                 "required": ["project_id", "slot_key"],

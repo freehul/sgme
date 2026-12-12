@@ -894,6 +894,8 @@ def update_project_card(
     """人工改一个槽位（整槽覆盖；`value=null` 清空该槽，history 记旧值）。
 
     请求体：`{"slot_key": str, "value": str | list[str] | null, "reason": str?}`。
+    ``value`` 为**字符串**时，多值槽（stage/decisions/blockers/stack）会先归一整：
+    JSON 数组字符串按数组、含换行按行拆、其余按单元素；单值槽不拆。``[]`` 与 ``null`` 同效（清空）。
 
     一次性改多槽不支持（要多次调用，每次独立事务 → 非原子，请按槽显示保存状态）。
 

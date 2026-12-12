@@ -5336,7 +5336,11 @@ function createProjectCardGetTool(client) {
 function createProjectCardUpdateTool(client) {
 	return defineTool({
 		name: "project_card_update",
-		description: ["人工改项目卡一个槽位（D-100）：整槽覆盖，value 留空/传空表示清空该槽并留痕。", "6 槽位 goal/stage/decisions/blockers/stack/next；写卡属管理面，需 Admin Key。"].join(" "),
+		description: [
+			"人工改项目卡一个槽位（D-100）：整槽覆盖，value 留空/传空表示清空该槽并留痕。",
+			"6 槽位 goal/stage/decisions/blockers/stack/next；写卡属管理面，需 Admin Key。",
+			"多值槽（stage/decisions/blockers/stack）的 value 可用换行或 JSON 数组字符串传多条。"
+		].join(" "),
 		parameters: {
 			project_id: {
 				type: "string",
@@ -5350,7 +5354,7 @@ function createProjectCardUpdateTool(client) {
 			},
 			value: {
 				type: "string",
-				description: "新值；不传表示清空该槽"
+				description: "新值；多值槽可用换行或 JSON 数组字符串传多条；不传表示清空该槽"
 			},
 			reason: {
 				type: "string",
