@@ -691,7 +691,7 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "near_dup_discard", "description": "丢弃一条近似重复（不写进记忆池；reason 可选，落 discard_reason 留痕）"},
     {"name": "near_dup_restore", "description": "放行一条近似重复（补录进记忆池 + 向量即时回填；supersede=true 时替代旧记忆、新记忆用人工确认档 priority=80）"},
     {"name": "card_list", "description": "core 记忆卡列表（D-79/§30.3）：七张卡的人属性 + 槽位定义 + 字数上限；注入每次必带的就是这些"},
-    {"name": "card_update", "description": "写 core 记忆卡的一个槽位（覆盖式，旧值进历史；value=null 清除）；只装「人」不装「事」，需用户授权"},
+    {"name": "card_update", "description": "写 core 记忆卡的一个槽位（覆盖式，旧值进历史；value=null 清除）；family 的「成员」是多值槽，可用换行或 JSON 数组字符串传多条；只装「人」不装「事」，需用户授权"},
     {"name": "card_history", "description": "core 记忆卡修改历史（谁在何时改了什么、为什么）"},
     {"name": "refine_status", "description": "提炼进度：待提炼/已完成/失败计数 + 水位 + 最近失败"},
     {"name": "stats", "description": "统计：记忆数/维度分布/原始文件状态/水位"},
@@ -1430,8 +1430,9 @@ def build_mcp_server():
     ) -> str:
         """写 core 记忆卡的一个槽位（覆盖式更新，旧值进历史）。
 
-        card_id/slot_key 见 card_list 返回的 schema；family 的「成员」是多值槽
-        （传数组）。value 传 null 或空字符串 = 清除该槽位。
+        card_id/slot_key 见 card_list 返回的 schema；family 的「成员」是多值槽，
+        可用换行或 JSON 数组字符串传多条（operations 层自动解析成数组）。
+        value 传 null 或空字符串 = 清除该槽位。
 
         ⚠️ 只装「人」不装「事」：家庭、作息、偏好、协作准则、目标、身份。
         项目进度、技术细节走记忆池，不要写卡。**写卡需用户明确授权。**
@@ -1608,11 +1609,14 @@ def build_mcp_server():
         import json
         import sqlite3
 
+        from sgme.data import wiki_dao
         from sgme.operations.wiki import create_page as create_page_operation
 
         conn: sqlite3.Connection | None = _app_state.get("wiki_conn")
         if conn is None:
             return json.dumps({"error": "wiki 扩展未启用"}, ensure_ascii=False)
+        # T-476：MCP create 入口与 HTTP POST /v1/wiki/pages 对齐——写后落审计
+        before = None
         data = _op_json(
             create_page_operation, conn,
             title=title, content=content, category=category, tags=tags,
@@ -1621,6 +1625,19 @@ def build_mcp_server():
             origin=origin, references=references, derived_from=derived_from,
             conflict=conflict, occurred_at=occurred_at, time_kind=time_kind,
         )
+        if "error" not in data:
+            page_id = str(data.get("page_id") or "")
+            try:
+                from sgme.data import governance_dao
+
+                governance_dao.record_audit(
+                    _app_state.get("mem_conn"),
+                    asset_type="wiki", asset_id=page_id, action="create",
+                    actor="mcp", before=before,
+                    after=wiki_dao.get_page(conn, page_id) if page_id else None,
+                )
+            except Exception:  # noqa: BLE001——审计面不阻塞 MCP 写入
+                logger.warning("MCP wiki create 审计写入失败（忽略）", exc_info=True)
         return json.dumps(data, ensure_ascii=False)
 
     @mcp.tool()
@@ -1651,11 +1668,14 @@ def build_mcp_server():
         import json
         import sqlite3
 
+        from sgme.data import wiki_dao
         from sgme.operations.wiki import update_page as update_page_operation
 
         conn: sqlite3.Connection | None = _app_state.get("wiki_conn")
         if conn is None:
             return json.dumps({"error": "wiki 扩展未启用"}, ensure_ascii=False)
+        # T-476：MCP update 入口与 HTTP PATCH /v1/wiki/pages/{id} 对齐——写前/写后双快照
+        before = wiki_dao.get_page(conn, page_id) if page_id else None
         data = _op_json(
             update_page_operation, conn, page_id,
             content=content, append=append, author=author, description=description,
@@ -1663,6 +1683,18 @@ def build_mcp_server():
             origin=origin, references=references,
             occurred_at=occurred_at, time_kind=time_kind,
         )
+        if "error" not in data:
+            try:
+                from sgme.data import governance_dao
+
+                governance_dao.record_audit(
+                    _app_state.get("mem_conn"),
+                    asset_type="wiki", asset_id=page_id, action="update",
+                    actor="mcp", before=before,
+                    after=wiki_dao.get_page(conn, page_id),
+                )
+            except Exception:  # noqa: BLE001——审计面不阻塞 MCP 写入
+                logger.warning("MCP wiki update 审计写入失败（忽略）", exc_info=True)
         return json.dumps(data, ensure_ascii=False)
 
     @mcp.tool()

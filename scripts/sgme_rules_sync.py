@@ -25,10 +25,45 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 from sgme.engine import rules_sync as rs
+
+_BEGIN_VER_RE = re.compile(r"SGME:RULES v(\d+)\s+BEGIN")
+
+
+def _block_version(text: str) -> int | None:
+    """受管区块版本号（解析失败 → None，不抛）。"""
+    m = _BEGIN_VER_RE.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def _record_publish_audit(data_dir: Path, target: Path, old_text: str, block: str) -> None:
+    """T-476：rules 发布落统一审计（before/after 区块版本）。失败不阻塞发布。
+
+    发布 = 配置文件受管区块被重写（created/updated）；``unchanged`` 与 ``--check``
+    不写审计（幂等重跑不刷屏）。审计落 memory.db 的 audit_log（asset_type=rule）。
+    """
+    try:
+        from sgme.data import db as db_mod
+        from sgme.data import governance_dao
+
+        conn = db_mod.connect_memory(data_dir)
+        try:
+            governance_dao.record_audit(
+                conn,
+                asset_type="rule", asset_id=str(target), action="publish",
+                actor="cli", commit=False,
+                before={"block_version": _block_version(old_text)},
+                after={"block_version": _block_version(block), "action": "publish"},
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001——审计面不阻塞规则发布
+        print(f"[rules] 审计写入失败（忽略）: {target}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("targets", nargs="*", help="要同步的配置文件路径")
     parser.add_argument("--rules", default=None, help="rules.yaml 路径（默认随包真源）")
+    parser.add_argument("--data-dir", default=None,
+                        help="数据目录（审计落盘处；默认 config.DATA_DIR）")
     parser.add_argument("--check", action="store_true", help="只校验，不写盘；有过期区块退出 1")
     parser.add_argument("--print-block", action="store_true", help="打印渲染后的受管区块")
     args = parser.parse_args(argv)
@@ -66,15 +103,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     stale = False
+    from sgme import config as sgme_config
+
+    data_dir = Path(args.data_dir) if args.data_dir else Path(sgme_config.DATA_DIR)
     for target in args.targets:
+        target_path = Path(target)
         try:
-            action, _text = rs.sync_file(Path(target), block=block, check=args.check)
+            old_text = target_path.read_text(encoding="utf-8") if target_path.is_file() else ""
+            action, _text = rs.sync_file(target_path, block=block, check=args.check)
         except (OSError, rs.RulesError) as e:
             print(f"[rules] {target}: {e}", file=sys.stderr)
             return 2
         print(f"{action}: {target}")
         if action != "unchanged":
             stale = True
+        # T-476：真实发布（非 check 且区块被重写）→ 落审计；unchanged/--check 不落
+        if not args.check and action != "unchanged":
+            _record_publish_audit(data_dir, target_path, old_text, block)
 
     if args.check and stale:
         print("[rules] --check：存在需要同步的受管区块", file=sys.stderr)

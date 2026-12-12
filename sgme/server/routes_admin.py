@@ -1594,14 +1594,34 @@ def admin_skill_candidate_adopt(
                 str(res.get("message") or "采纳失败"),
                 res.get("details"),
             )
+        try:
+            from sgme.data import governance_dao
+
+            governance_dao.record_audit(
+                request.app.state.mem_conn,
+                asset_type="skill", asset_id=payload.nomination_id.strip(),
+                action="nomination_adopt", actor="admin", before=None,
+                after={"ok": True,
+                       "candidate_status": str(res.get("candidate_status") or "")},
+            )
+        except Exception:  # noqa: BLE001——审计面不阻塞采纳
+            logger.warning("提名采纳审计写入失败（忽略）", exc_info=True)
         return res
 
     # ---- D-67 旧通道：skill_candidate 记忆 → 候选池 ----
     from sgme.operations import skill_candidates as sc
 
+    skills_conn = _skill_candidates_conn(request)
+    # T-476：采纳前取旧态快照（审计 before；采纳前可能尚无候选行）
+    try:
+        from sgme.data import skill_candidates_dao
+
+        before = skill_candidates_dao.get_candidate(skills_conn, payload.memory_id)
+    except Exception:  # noqa: BLE001——快照失败按「无旧态」处理，不阻塞采纳
+        before = None
     r = sc.adopt_skill_candidate(
         request.app.state.mem_conn,
-        _skill_candidates_conn(request),
+        skills_conn,
         payload.memory_id,
         status=payload.status,
         note=payload.note,
@@ -1609,6 +1629,18 @@ def admin_skill_candidate_adopt(
     )
     if not r.ok:
         raise api_error(r.error_code or "ERR_INTERNAL", r.message or "转入候选失败")
+    try:
+        from sgme.data import governance_dao, skill_candidates_dao
+
+        after = skill_candidates_dao.get_candidate(skills_conn, payload.memory_id)
+        asset_id = str((after or before or {}).get("name") or payload.memory_id)
+        governance_dao.record_audit(
+            request.app.state.mem_conn,
+            asset_type="skill", asset_id=asset_id, action="adopt", actor="admin",
+            before=before, after=after,
+        )
+    except Exception:  # noqa: BLE001——审计面不阻塞候选转入
+        logger.warning("候选采纳审计写入失败（忽略）: %s", payload.memory_id, exc_info=True)
     return r.data
 
 

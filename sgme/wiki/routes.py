@@ -459,6 +459,17 @@ def evolve_trigger_endpoint(
     )
     if not result.ok:
         raise api_error(result.error_code or "ERR_INTERNAL", result.message or "自进化失败")
+    # T-476：自进化是批量写回动作（多页），按动作级留审计（页面级审计在写页端点）
+    try:
+        from sgme.data import governance_dao
+
+        governance_dao.record_audit(
+            getattr(request.app.state, "mem_conn", None),
+            asset_type="wiki", asset_id="evolve", action="evolve_trigger",
+            actor="admin", before=None, after=result.data,
+        )
+    except Exception:  # noqa: BLE001——审计面不阻塞自进化
+        logger.warning("自进化审计写入失败（忽略）", exc_info=True)
     return result.data
 
 
@@ -666,6 +677,19 @@ def ingest_wiki_source(
     except Exception:
         _INGEST_GATE.release(caller)
         raise
+    # T-476：任务提交即落审计（ingest 是资产动作端点；提炼结果页由既有写路径留痕）
+    try:
+        from sgme.data import governance_dao
+
+        governance_dao.record_audit(
+            getattr(request.app.state, "mem_conn", None),
+            asset_type="wiki", asset_id=task_id, action="ingest_submit",
+            actor="admin", before=None,
+            after={"task_id": task_id, "status": "queued",
+                   "source_type": payload.source_type},
+        )
+    except Exception:  # noqa: BLE001——审计面不阻塞任务提交
+        logger.warning("ingest 提交审计写入失败（忽略）: %s", task_id, exc_info=True)
 
     def run() -> None:
         conn = None

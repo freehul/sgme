@@ -20,6 +20,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sgme.data import governance_dao, memory_dao
 from sgme.engine import rules_sync
 
 logger = logging.getLogger("sgme.operations.governance")
@@ -416,4 +417,182 @@ def run_checks(
         "checks": checks,
         "total_issues": sum(int(c["count"]) for c in checks),
         "by_asset": by_asset,
+    }
+
+
+# ---------- migration_log 按 batch_id 整批回退（T-476 残留③） ----------
+
+_ISO_Z_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _ts_sort_key(ts: str | None) -> tuple[int, Any]:
+    """时间戳排序键：合规 ISO Z 串按 datetime 比；解析失败退化按原串比（不抛）。"""
+    s = str(ts or "").strip()
+    try:
+        return (0, datetime.strptime(s, _ISO_Z_FMT))
+    except ValueError:
+        return (1, s)
+
+
+def _rollback_already_done(mem_conn, batch_id: str) -> bool:
+    """已回退过：该批次在 audit_log 留过 rollback 行（审计面即状态，防整批重放）。"""
+    rows = governance_dao.list_audit(mem_conn, asset_id=batch_id, limit=1000)
+    return any(r["action"] == "rollback" for r in rows)
+
+
+def plan_batch_rollback(
+    mem_conn: sqlite3.Connection | None,
+    batch_id: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """按 batch_id 回退的**只读预演**（dry-run）：校验 + 出计划与 diff，不写任何数据。
+
+    三类拒绝（§10.13「回退前校验目标在此期间未被新链路改写过」）：
+    - ``batch_not_found``：migration_log 无该批次（批次级，整批拒绝）；
+    - ``already_rolled_back``：该批次已有 rollback 审计（批次级，二次执行被拒）；
+    - ``modified_since`` / ``memory_missing`` / ``unsupported_asset_type``：行级，
+      该行跳过并计入 ``rejected``，其余行照常回退。
+
+    计划项携带 ``old_state`` / ``new_state`` 快照，供 apply 复用（预演与执行同源）。
+    """
+    del now  # 预演不取当前时刻（纯只读；时间比较只用台账 ts 与目标 updated_at）
+    rows = governance_dao.list_migrations(mem_conn, batch_id=batch_id, limit=100000)
+    if not rows:
+        return {
+            "ok": False, "dry_run": True, "error": "batch_not_found",
+            "batch_id": str(batch_id),
+            "message": f"migration_log 无批次: {batch_id}",
+        }
+    if _rollback_already_done(mem_conn, str(batch_id)):
+        return {
+            "ok": False, "dry_run": True, "error": "already_rolled_back",
+            "batch_id": str(batch_id),
+            "message": f"批次 {batch_id} 已回退过（audit_log 有 rollback 行），拒绝重复执行",
+        }
+
+    rolled_back: list[dict[str, Any]] = []
+    no_change: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    for row in rows:
+        asset_id = str(row["asset_id"])
+        old_state = row["old_state"] if isinstance(row["old_state"], dict) else {}
+        new_state = row["new_state"] if isinstance(row["new_state"], dict) else {}
+        item: dict[str, Any] = {
+            "asset_id": asset_id, "old_state": old_state, "new_state": new_state,
+            "ts": row["ts"],
+        }
+        if row["asset_type"] != "memory":
+            item["reason"] = "unsupported_asset_type"
+            rejected.append(item)
+            continue
+        mem = memory_dao.get_memory(mem_conn, asset_id)
+        if mem is None:
+            item["reason"] = "memory_missing"
+            rejected.append(item)
+            continue
+        # 回退前校验：目标行在迁移之后被新链路改写 → 拒该行（不许覆盖新值）
+        if _ts_sort_key(mem["updated_at"]) > _ts_sort_key(row["ts"]):
+            item["reason"] = "modified_since"
+            item["updated_at"] = mem["updated_at"]
+            rejected.append(item)
+            continue
+        old_route = old_state.get("route")
+        old_dims = list(old_state.get("dimensions") or [])
+        cur_dims = list(mem.get("tags") or [])
+        if mem.get("route") == old_route and cur_dims == old_dims:
+            item["action"] = "no_change"
+            no_change.append(item)
+            continue
+        item["action"] = "will_rollback"
+        item["diff"] = {
+            "route": {"from": mem.get("route"), "to": old_route},
+            "dimensions": {"from": cur_dims, "to": old_dims},
+        }
+        rolled_back.append(item)
+
+    return {
+        "ok": True, "dry_run": True, "batch_id": str(batch_id),
+        "total": len(rows),
+        "rolled_back": rolled_back,
+        "no_change": no_change,
+        "rejected": rejected,
+    }
+
+
+def apply_batch_rollback(
+    mem_conn: sqlite3.Connection | None,
+    batch_id: str,
+    *,
+    actor: str = "admin",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """按 batch_id **显式执行**整批回退（写还原值 + 审计；迁移台账与审计行一律不删）。
+
+    流程：重跑只读校验（预演与执行同源，防预演后目标被改写）→ 逐行写回
+    ``old_state``（route 列 UPDATE；dimensions 写回 memory_tags）→ 审计留痕。
+
+    纪律：
+    - 只允许软置/写还原值 + 审计；**不 DELETE 任何台账/审计行**；
+    - memory_tags 的还原会移除「迁移引入、而旧快照里没有」的标签行——这是写回
+      旧值的一部分（纯关联行，无业务载荷），台账行不受影响；
+    - 行级拒绝（modified_since 等）跳过该行，其余照常回退；批次级拒绝直接返回。
+    """
+    plan = plan_batch_rollback(mem_conn, batch_id)
+    if not plan.get("ok"):
+        return plan
+    ts = _now_iso(now)
+    applied: list[str] = []
+    for item in plan["rolled_back"]:
+        asset_id = str(item["asset_id"])
+        old_state = item["old_state"]
+        old_route = old_state.get("route")
+        old_dims = [str(d) for d in (old_state.get("dimensions") or [])]
+        # 还原 route（软置：UPDATE 写回旧值，updated_at 前进留痕）
+        mem_conn.execute(
+            "UPDATE memories SET route=?, updated_at=? WHERE memory_id=?",
+            (old_route, ts, asset_id),
+        )
+        # 还原 dimensions：移除迁移引入的标签行，补回旧快照缺失的行
+        cur = {
+            r[0] for r in mem_conn.execute(
+                "SELECT dimension_id FROM memory_tags WHERE memory_id=?", (asset_id,)
+            ).fetchall()
+        }
+        extra = sorted(cur - set(old_dims))
+        if extra:
+            placeholders = ",".join("?" for _ in extra)
+            mem_conn.execute(
+                f"DELETE FROM memory_tags WHERE memory_id=? AND dimension_id"
+                f" IN ({placeholders})",
+                (asset_id, *extra),
+            )
+        for dim in old_dims:
+            mem_conn.execute(
+                "INSERT OR IGNORE INTO memory_tags (memory_id, dimension_id)"
+                " VALUES (?,?)",
+                (asset_id, dim),
+            )
+        applied.append(asset_id)
+    mem_conn.commit()
+
+    before_snapshot = {"applied": 0, "rejected": len(plan["rejected"])}
+    after_snapshot = {
+        "applied": applied,
+        "rejected": [
+            {"asset_id": it["asset_id"], "reason": it["reason"]}
+            for it in plan["rejected"]
+        ],
+        "no_change": [it["asset_id"] for it in plan["no_change"]],
+    }
+    governance_dao.record_audit(
+        mem_conn,
+        asset_type="migration", asset_id=str(batch_id), action="rollback",
+        actor=actor, before=before_snapshot, after=after_snapshot,
+    )
+    return {
+        "ok": True, "dry_run": False, "batch_id": str(batch_id),
+        "total": plan["total"], "applied": applied,
+        "no_change": [it["asset_id"] for it in plan["no_change"]],
+        "rejected": after_snapshot["rejected"],
     }

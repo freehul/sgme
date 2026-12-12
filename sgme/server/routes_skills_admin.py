@@ -25,6 +25,7 @@ D-97 已冻结 skills-hub，该分支计划在迁移收口（source_dirs 配置�
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request, Response
 
@@ -43,6 +44,27 @@ def _source_dirs(request: Request) -> list[str]:
     cfg = request.app.state.cfg or {}
     sec = cfg.get("skills") or {}
     return list(sec.get("source_dirs") or [])
+
+
+def _record_skill_audit(
+    request: Request,
+    name: str,
+    action: str,
+    *,
+    before: dict | None = None,
+    after: dict | None = None,
+) -> None:
+    """T-476：技能资产动作统一审计（before/after 快照）。失败不阻塞主写。"""
+    try:
+        from sgme.data import governance_dao
+
+        governance_dao.record_audit(
+            getattr(request.app.state, "mem_conn", None),
+            asset_type="skill", asset_id=str(name), action=action,
+            actor="admin", before=before, after=after,
+        )
+    except Exception:  # noqa: BLE001——审计面不阻塞技能写端点
+        logging.warning("技能审计写入失败（忽略）: %s %s", action, name, exc_info=True)
 
 
 def _raise_if_frozen(request: Request) -> None:
@@ -280,6 +302,9 @@ def put_skill(
             path = hub.put_skill(name, content)
         except ValueError as e:
             raise api_error("ERR_INVALID_ARGS", str(e)) from e
+        _record_skill_audit(request, name, "put",
+                           before={"exists": hub.get_skill(name) is not None},
+                           after={"name": name, "path": str(path)})
         return {"name": name, "path": str(path)}
 
     meta, body_text = _parse_body(body)
@@ -291,6 +316,9 @@ def put_skill(
         validate_name(name)
     except ValueError as e:
         raise api_error("ERR_INVALID_ARGS", f"非法技能名: {e}") from e
+
+    # T-476：写入前取旧内容快照（审计 before）
+    existed = (Path(dirs[0]) / name / "SKILL.md").is_file()
 
     try:
         result = skills_store.write_skill(name, meta, body_text, dirs,
@@ -307,6 +335,12 @@ def put_skill(
         raise api_error("ERR_DUPLICATE_SKILL", "查重拒绝（同名冲突或同内容异名）",
                         {"violations": result.get("violations", [])})
     _reindex_skills_db(request)
+    _record_skill_audit(
+        request, name, "put",
+        before={"exists": existed},
+        after={"ok": True, "name": name, **{
+            k: v for k, v in result.items() if k not in ("ok", "violations")}},
+    )
     return {"ok": True, **{k: v for k, v in result.items() if k != "ok"}}
 
 
@@ -386,9 +420,16 @@ def delete_skill(
             deleted = hub.remove_skill(name)
         except ValueError as e:
             raise api_error("ERR_INVALID_ARGS", str(e)) from e
+        _record_skill_audit(
+            request, name, "remove",
+            before={"exists": hub.get_skill(name) is not None},
+            after={"deleted": bool(deleted)},
+        )
         return {"deleted": deleted}
 
     try:
+        # T-476：删除前取旧内容快照（审计 before）
+        existed = (Path(dirs[0]) / name / "SKILL.md").is_file()
         result = skills_store.remove_skill(name, hard=hard, force=force, source_dirs=dirs,
                                            cfg=request.app.state.cfg or {})
     except skills_store.StoreError as e:
@@ -407,6 +448,12 @@ def delete_skill(
     # 删库：硬删立刻清行、软删立刻置 deprecated（不等下一轮 sync_index）
     purged = _purge_deleted_skill(request, name, hard=hard)
     _reindex_skills_db(request)
+    _record_skill_audit(
+        request, name, "remove",
+        before={"exists": existed},
+        after={"ok": True, "hard": bool(hard), **purged,
+               **{k: v for k, v in result.items() if k != "ok"}},
+    )
     return {"ok": True, **{k: v for k, v in result.items() if k != "ok"}, **purged}
 
 
@@ -458,4 +505,10 @@ def rename_skill(
         raise api_error("ERR_LINT_FAILED", "新名未通过准入门禁",
                         {"violations": result.get("violations", [])})
     _reindex_skills_db(request)
+    _record_skill_audit(
+        request, name, "rename",
+        before={"name": name},
+        after={"name": name, "new_name": new_name,
+               **{k: v for k, v in result.items() if k != "ok"}},
+    )
     return {"ok": True, **{k: v for k, v in result.items() if k != "ok"}}
