@@ -388,7 +388,25 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # 2026-11-03：D-67 技能候选池四工具是**管理面**能力（转入/审核决定技能库内容），
 # 由 HTTP /v1/admin/skill-candidates* 承担，静态适配器一律豁免——
 # 口径见 scripts/adapter_parity_map.yaml 的 skill_candidate_* 段。
-EXEMPT_TOOLS = {
+def _load_exempt_tools() -> set:
+    """豁免清单**唯一真源** = ``scripts/adapter_parity_map.yaml`` 的 ``exemptions.<tool>.hermes``。
+
+    原先这里再硬编码一份，与 parity map 形成两处口径：新增工具时 parity 认豁免、
+    本测试红一次，两边各自维护（T-521 加 skill_evidence / skill_set_status 时实测撞上）。
+    现改为从 map 派生，测试与 parity 永远同一口径。
+    """
+    import yaml
+
+    path = REPO_ROOT / "scripts" / "adapter_parity_map.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    ex = data.get("exemptions") or {}
+    return {t for t, v in ex.items() if isinstance(v, dict) and "hermes" in v}
+
+
+EXEMPT_TOOLS = _load_exempt_tools()
+
+#: 早期 6 条豁免的底线清单——它们从 map 里消失等于工具面被悄悄扩大（见下方断言）
+_EXEMPT_FLOOR = {
     "agent_onboarding", "append",
     "skill_candidate_pending", "skill_candidate_list",
     "skill_candidate_adopt", "skill_candidate_review",
@@ -633,6 +651,15 @@ def test_tool_count_and_names():
     assert len(names) == len(expected), f"工具数应为 {len(expected)}，实际 {len(names)}"
     assert len(set(names)) == len(names), "工具名重复"
     assert set(names) == expected, f"工具名单与基准不一致：缺 {sorted(expected - set(names))}，多 {sorted(set(names) - set(expected))}"
+
+
+def test_exempt_floor_not_regressed():
+    """早期 6 条豁免必须仍在 parity map 里。
+
+    `EXEMPT_TOOLS` 现在从 map 派生（单一真源），但「派生」也意味着 map 被误删一条就
+    静默多暴露一个工具——这条断言把历史豁免口径钉住。
+    """
+    assert _EXEMPT_FLOOR <= EXEMPT_TOOLS, f"parity map 丢了 hermes 豁免：{sorted(_EXEMPT_FLOOR - EXEMPT_TOOLS)}"
 
 
 def test_tool_schemas_shape():
