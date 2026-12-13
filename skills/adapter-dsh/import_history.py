@@ -4,10 +4,11 @@
 不同 Agent 会话保存形式不同（Hermes state.db / dsh jsonl.zstd…），
 格式解析在适配层收敛，SGME 只收标准 L0。
 
-dsh 会话存储（2026-08-21 T-90 实测确认，rc8 格式）：
-- 目录：~/.dsh/sessions/<workspace>/<会话id>/session.jsonl.zstd
+dsh 会话存储（2026-08-21 T-90 确认 rc8；2026-12-14 补 v4）：
+- 目录：~/.dsh/sessions/<workspace>/<会话id>/
+- 文件名：rc8 = session.jsonl.zstd；DSH 0.3（v4 头）= session.v4.jsonl.zstd
 - 会话 id 目录两种命名并存：老格式 session-<uuid>/、新格式 <uuid>/（rc8 存储格式不兼容，两代并存）
-- session.jsonl.zstd = zstd 多帧压缩（zstandard 库 stream_reader 解压），
+- 两种文件名都是 zstd 多帧压缩（zstandard 库 stream_reader 解压），
   首行 {"type":"session",...} 头 + 事件流（user/message、assistant/message、
   tool/result、turn/*、step/*、chunk 类噪音事件）
 - 事件结构对齐 sgme-bridge/src/session-sync.ts（T-53 解压确认同款）
@@ -56,8 +57,8 @@ _AGENT_ID = os.environ.get("SGME_DSH_AGENT_ID", "dsh")
 
 # dsh 会话存储根（优先 DSH_HOME 环境变量，兜底 ~/.dsh）
 _DSH_HOME = Path(os.environ.get("DSH_HOME", str(Path.home() / ".dsh")))
-# 会话文件固定名（rc8 格式）
-_SESSION_FILE = "session.jsonl.zstd"
+# 会话文件名（新到旧探测：DSH 0.3 起为 session.v4.jsonl.zstd，rc8 为 session.jsonl.zstd）
+_SESSION_FILES = ("session.v4.jsonl.zstd", "session.jsonl.zstd")
 
 
 def _is_test_workspace(ws_name: str) -> bool:
@@ -84,9 +85,11 @@ def discover_sessions() -> list[Path]:
         for sdir in sorted(ws_dir.iterdir()):
             if not sdir.is_dir():
                 continue
-            f = sdir / _SESSION_FILE
-            if f.exists():
-                files.append(f)
+            for name in _SESSION_FILES:
+                f = sdir / name
+                if f.exists():
+                    files.append(f)
+                    break
     return files
 
 
@@ -119,7 +122,15 @@ def _extract_tool_result(content_arr) -> str:
         return ""
     parts: list[str] = []
     for c in content_arr:
-        if not isinstance(c, dict) or c.get("type") != "tool-result":
+        if not isinstance(c, dict):
+            continue
+        # DSH 0.3（v4）的 tool/result 直接是 [{type:'text'}]，不再套 tool-result 层
+        if c.get("type") == "text":
+            txt = c.get("text")
+            if isinstance(txt, str) and txt.strip():
+                parts.append(txt)
+            continue
+        if c.get("type") != "tool-result":
             continue
         inner = c.get("content")
         if not isinstance(inner, list):

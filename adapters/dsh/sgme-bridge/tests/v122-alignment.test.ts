@@ -719,13 +719,13 @@ describe('skill_put / skill_delete / skill_rename tool', () => {
 })
 
 describe('registerTools 1.2.2 对齐注册', () => {
-  it('新增 24 工具全部挂载且总数 62（T-207 ③ conversation_search；T-277 凭据；T-306 persona_fill；T-307 guard_reply；D-30 待审；2.0 技能缓存/附件 5 个；v0.6.8 近似重复 3 + 记忆卡 3；T-420 memory_delete；D21-34 提名 2）', () => {
+  it('新增 24 工具全部挂载且总数 64（T-207 ③ conversation_search；T-277 凭据；T-306 persona_fill；T-307 guard_reply；D-30 待审；2.0 技能缓存/附件 5 个；v0.6.8 近似重复 3 + 记忆卡 3；T-420 memory_delete；D21-34 提名 2；D-100 项目卡 2）', () => {
     const registered: string[] = []
     const ctx = {
       tools: { register: (tool: unknown) => { registered.push((tool as ToolLike).name); return () => {} } },
     }
     registerTools(ctx as unknown as Parameters<typeof registerTools>[0], makeMockClient({}), 5)
-    expect(registered).toHaveLength(62)
+    expect(registered).toHaveLength(64)
     expect(registered).toContain('conversation_search')
     for (const name of [
       'skill_nomination_list', 'skill_nomination_adopt',
@@ -739,6 +739,8 @@ describe('registerTools 1.2.2 对齐注册', () => {
       // 近似重复隔离区（B313）+ core 记忆卡（D-79），v0.6.8
       'near_dup_list', 'near_dup_discard', 'near_dup_restore',
       'card_list', 'card_update', 'card_history',
+      // D-100 C3：项目卡读/写
+      'project_card_get', 'project_card_update',
     ]) {
       expect(registered).toContain(name)
     }

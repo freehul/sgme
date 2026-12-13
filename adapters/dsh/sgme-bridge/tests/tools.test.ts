@@ -186,7 +186,7 @@ describe('inject tool', () => {
     const tool = asToolLike(createInjectTool(client))
     const result = (await tool.execute({ profile: 'i1i2i3' })) as string
 
-    expect(client.inject).toHaveBeenCalledWith({ profile: 'i1i2i3' })
+    expect(client.inject).toHaveBeenCalledWith({ profile: 'i1i2i3', project_id: null })
     expect(result).toContain('SGME 用户画像')
     expect(result).toContain('Python FastAPI')
   })
@@ -198,4 +198,3 @@ describe('inject tool', () => {
     expect(result).toContain('inject 失败')
   })
 })
-
