@@ -513,3 +513,48 @@ class TestAutoResolveExpired:
         assert conn.execute(
             "SELECT count(*) FROM memories WHERE notes LIKE '%PENDING_EVIDENCE%'"
         ).fetchone()[0] == 0, "观察态不得写任何标记"
+
+
+def test_auto_resolve_records_old_values_in_notes(tmp_path):
+    """处置必须把被覆盖字段的原值写进 notes（灰度默认开的前提）。
+
+    2026-12-13：`dream.auto_resolve.enabled` 与 `dream.skill_verified.enabled` 由
+    「出厂关」改「默认开」。之所以能开，是因为 `low_weight` 会覆盖
+    certainty / priority / updated_at——原实现旧值不留痕、`unreject` 只恢复 status，
+    等于不可逆；现在两条处置路径都把原值追加进 notes，可手工还原。
+    """
+    conn = _make_conn(tmp_path)
+    _insert_memory(
+        conn, "aging", days_ago=30.0, priority=88,
+        certainty="confirmed", notes="原始备注",
+    )
+
+    out = review.auto_resolve_expired(conn, days=7, action="low_weight")
+    assert out.data["low_weight"] == 1
+
+    row = conn.execute(
+        "SELECT certainty, priority, notes FROM memories WHERE memory_id='aging'"
+    ).fetchone()
+    assert row["certainty"] == "inferred"
+    assert row["priority"] <= 88, "只降不升"
+    notes = str(row["notes"])
+    assert "原始备注" in notes, "原 notes 不得被丢弃"
+    assert "原值 certainty=confirmed" in notes, f"缺原 certainty 留痕：{notes}"
+    assert "priority=88" in notes, f"缺原 priority 留痕：{notes}"
+    assert "updated_at=" in notes, f"缺原 updated_at 留痕：{notes}"
+
+
+def test_auto_resolve_discard_records_old_values(tmp_path):
+    """discard 路径同样留原值痕（软删可恢复，但恢复前得知道原 certainty/priority）。"""
+    conn = _make_conn(tmp_path)
+    _insert_memory(conn, "drop", days_ago=20.0, priority=70, certainty="confirmed")
+
+    out = review.auto_resolve_expired(conn, days=7, action="discard")
+    assert out.data["discarded"] == 1
+
+    row = conn.execute(
+        "SELECT status, reject_reason, notes FROM memories WHERE memory_id='drop'"
+    ).fetchone()
+    assert row["status"] == "rejected"
+    notes = str(row["notes"])
+    assert "原值 certainty=confirmed" in notes and "priority=70" in notes

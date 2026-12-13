@@ -92,6 +92,10 @@ def test_step_reads_enabled_from_merged_config():
     assert merged["auto_resolve"]["enabled"] is True
 
     fallback = sgme_config._merge_dream_config({"auto_resolve": {"enabled": "yes"}})
-    assert fallback["auto_resolve"]["enabled"] is False, "非 bool 回退默认"
+    assert (
+        fallback["auto_resolve"]["enabled"]
+        is sgme_config.DEFAULT_DREAM_CONFIG["auto_resolve"]["enabled"]
+    ), "非 bool 回退默认（默认值可随定案调整，这里只断言「不采信非 bool」）"
 
-    assert sgme_config.DEFAULT_DREAM_CONFIG["auto_resolve"]["enabled"] is False
+    # 2026-12-13 收口：默认开（原默认关的顾虑「旧值不留痕」已由 notes 留痕解决）
+    assert sgme_config.DEFAULT_DREAM_CONFIG["auto_resolve"]["enabled"] is True

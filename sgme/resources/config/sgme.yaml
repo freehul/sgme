@@ -204,14 +204,15 @@ dream:
   # T-473：L1 沉淀指针保留天数（与 raw 冷归档同节奏；Dream 每轮清理）
   sediment_retention_days: 180
   # T-519（2026-12-13）：待审超期自动消化（D21-22）挂进梦境每日步骤。
-  # enabled=false（出厂）= 观察态：只统计超期候选条数写日志与日报，一行不改。
-  # 置 true 后按 l3_adjudicate.pending_evidence.expire_action 处置（只碰 status=active）。
+  # **默认开**——被覆盖的 certainty/priority/updated_at 已追加进 notes 留痕、可还原；
+  # 置 false 则退化为观察态：只统计超期候选条数写日志与日报，一行不改。
+  # 处置动作按 l3_adjudicate.pending_evidence.expire_action（只碰 status=active）。
   auto_resolve:
-    enabled: false
+    enabled: true
   # T-521（2026-12-13）：技能五态 candidate→verified 自动晋升（D21-39）。
-  # enabled=false（出厂）= 观察态：只统计候选数、不晋升。verified→approved 仍必须人工。
+  # 判据硬（≥3 个不同任务成功且无失败反例）；verified→approved 仍必须人工。
   skill_verified:
-    enabled: false
+    enabled: true
     max_skills: 200
 ttl:
   # T-488 / §30.12（2026-12-03）：卡模式灰度总开关（默认关 = 现行行为不变）。

@@ -1185,15 +1185,15 @@ DEFAULT_DREAM_CONFIG = {
     "archive_days": 90,
     "report_dir": "data/reports/",
     "purge_expired": False,  # T-205 v0.4②：expired 出池归档（默认关，灰度）
-    # T-519（2026-12-13）：待审超期自动消化（D21-22）挂进梦境每日步骤的灰度开关。
-    # enabled=False（出厂）= **只统计不处置**（观察态）：算出超期候选条数、写日志与
-    # 日报，一行都不改。理由：low_weight 不可精确还原（certainty/priority/updated_at
-    # 旧值不留痕，unreject 只恢复 status），首次上线先看分布再切。
-    "auto_resolve": {"enabled": False},
+    # T-519（2026-12-13）：待审超期自动消化（D21-22）挂进梦境每日步骤。
+    # **2026-12-13 收口后默认开**——原默认关的唯一顾虑是「low_weight 旧值不留痕、
+    # 不可逆」，现已把被覆盖的 certainty/priority/updated_at 追加进 notes 留痕、
+    # 可手工还原，故按设计打开。
+    "auto_resolve": {"enabled": True},
     # T-521（2026-12-13）：技能五态 candidate→verified 自动晋升（D21-39）。
-    # enabled=False（出厂）= 观察态：只统计候选数、不晋升。设计 §10.7 要求「由 L4
-    # 自动统计、不靠人记」，所以该方向是自动的；verified→approved 仍必须人工。
-    "skill_verified": {"enabled": False, "max_skills": 200},
+    # 默认开：判据是硬的（同一 raw_sha256 下 ≥3 个不同任务成功且无失败反例），
+    # 证据不足时天然晋升不了；verified→approved 仍必须人工。
+    "skill_verified": {"enabled": True, "max_skills": 200},
     # T-473（V2.2 §6.0.5 / G-S1）：L1 沉淀指针按 ts 保留天数，与 raw 冷归档同节奏。
     # <=0 视为非法（DAO 拒绝清理全表），merge 时回退默认。
     "sediment_retention_days": 180,

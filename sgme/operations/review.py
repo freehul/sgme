@@ -364,6 +364,10 @@ def auto_resolve_expired(
       needs_review=0；**绝不写 confirmed**；
     - ``discard``：软删——status='rejected' + reject_reason，可恢复、不物理删除。
 
+    两条路径都会把**被覆盖字段的原值**（certainty / priority / updated_at）追加进
+    ``notes`` 留痕（2026-12-13 起），因此处置可手工还原——这是把灰度默认打开的前提
+    （原实现旧值不留痕、``unreject`` 只恢复 status，等于不可逆）。
+
     原「7 天保守直存」（needs_review 清零即当已放行）已按 D21-22 删除：
     该行为等同自动升格，违反「PENDING_EVIDENCE 超期不得自动升格」。
 
@@ -391,14 +395,14 @@ def auto_resolve_expired(
     # needs_review+created_at 取行，实测超期 89 条里 12 条已是 rejected（软删待恢复），
     # 对它们改 certainty/priority 会把「已删行」再动一遍、且不可还原。
     rows = conn.execute(
-        "SELECT memory_id, notes, priority FROM memories "
+        "SELECT memory_id, notes, priority, certainty, updated_at FROM memories "
         "WHERE needs_review = 1 AND status = 'active' AND created_at < ?",
         (cutoff,),
     ).fetchall()
 
     if dry_run:
-        # 观察态：一条都不改。low_weight 不可精确还原（certainty/priority/updated_at
-        # 旧值不留痕、unreject 只恢复 status），首次上线先看分布再切。
+        # 观察态：一条都不改。处置会覆盖 certainty/priority/updated_at——原值已在
+        # notes 留痕（2026-12-13 起），可手工还原；首次上线仍先看分布再切。
         return OperationResult.succeed({
             "resolved": 0,
             "candidates": len(rows),
@@ -420,7 +424,9 @@ def auto_resolve_expired(
             already_marked = notes is not None and marker in str(notes)
             new_notes = notes if already_marked else _append_note(
                 notes,
-                f"[{now}] {marker}（超期 {days} 天，未经人工确认，软删可恢复）",
+                f"[{now}] {marker}（超期 {days} 天，未经人工确认，软删可恢复；"
+                f"原值 certainty={r['certainty']} priority={r['priority']} "
+                f"updated_at={r['updated_at']}）",
             )
             reason = (
                 f"{PENDING_EVIDENCE_MARK} 超期 {days} 天丢弃"
@@ -441,7 +447,9 @@ def auto_resolve_expired(
         already_marked = notes is not None and marker in str(notes)
         new_notes = notes if already_marked else _append_note(
             notes,
-            f"[{now}] {marker}（超期 {days} 天，未经人工确认）",
+            f"[{now}] {marker}（超期 {days} 天，未经人工确认；"
+            f"原值 certainty={r['certainty']} priority={r['priority']} "
+            f"updated_at={r['updated_at']}）",
         )
         current_priority = r["priority"] if r["priority"] is not None else 50
         target_priority = min(int(current_priority), low_prio)
