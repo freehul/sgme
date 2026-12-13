@@ -298,3 +298,7 @@ Step5 验证闭环：再 health() → vector.connectivity=true → 报告「✅ 
 --- scene: git_message ---
 提交信息格式：`<type>: <中文描述>`（type ∈ feat/fix/docs/refactor/test/chore/perf/ci）；描述概括改动不罗列文件；有补充说明时与描述空行分隔；中文描述，术语保留品牌原名。
 ---
+
+<!-- SGME:RULES v1 BEGIN -->
+[SGME 铁律 v1 · 28 条生效 / 36 条] H 12 条硬约束 · C 16 条行为约定；完整清单：GET /v1/rules?since=1
+<!-- SGME:RULES END -->
