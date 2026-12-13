@@ -138,3 +138,104 @@ def test_store_memory_persists_valid_to(tmp_path):
         assert row["modality"] == "planned"
     finally:
         mem.close()
+
+
+# ---------- T-520：planned 给不出 valid_to → 降级 inferred（D-43 未实现条文） ----------
+
+def test_planned_without_valid_to_downgrades_certainty():
+    """D-43 原文「planned 必带 valid_to（给不出→降级 inferred）」的实现断言。
+
+    没有可信有效期的计划不能冒充已确认事实——否则它会像普通事实一样按维度 TTL
+    长期在役，而设计要的是「活到计划日、到期退出」；编一个假日期换取字段成立
+    更糟（违反不编造）。
+    """
+    from sgme.engine.l2_extract import _certainty_for
+
+    assert _certainty_for("planned", None, "confirmed") == "inferred"
+    assert _certainty_for("planned", "", "confirmed") == "inferred"
+    # 有有效期的计划保原值
+    future = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    assert _certainty_for("planned", future, "confirmed") == "confirmed"
+
+
+def test_non_planned_modalities_keep_certainty():
+    """降级只针对 planned：done / wished / quoted / unknown 不动 certainty。"""
+    from sgme.engine.l2_extract import _certainty_for
+
+    for m in ("done", "wished", "quoted", "unknown", "", None):
+        assert _certainty_for(m, None, "confirmed") == "confirmed", m
+    assert _certainty_for("done", None, "reported") == "reported"
+
+
+def test_flatten_unit_downgrades_planned_without_date():
+    """走真实拆条链路（`_flatten_unit`）：planned 且给不出未来点 → 落 inferred。
+
+    覆盖两条落点（主干 + 拆出的 side record），任一漏了都算没实现。
+    """
+    from sgme.engine import l2_extract
+
+    unit = {
+        "route": "memory",
+        "main_event": {
+            "content": "打算下个月去体检，具体日子还没定",
+            "modality": "planned",
+            "certainty": "confirmed",
+            "derivation": "fact",
+            "occurred_at": None,
+            "dimensions": ["health"],
+            "type": "state",
+        },
+        "facts": [
+            {
+                "content": "准备换一台笔记本，日期未定",
+                "type": "state",
+                "modality": "planned",
+                "certainty": "confirmed",
+                "derivation": "fact",
+                "occurred_at": None,
+                "subject": "self",
+            }
+        ],
+        "dimensions": ["health"],
+    }
+    dims = [{"id": "health", "name": "健康", "type": "dynamic"}]
+    records = l2_extract._flatten_unit(unit, dims, unit_key="u1")
+
+    assert records, "至少应产出主干记录"
+    main = records[0]
+    assert main["extra"]["modality"] == "planned"
+    assert main["valid_to"] is None, "给不出未来日期 → 不得编造有效期"
+    assert main["extra"]["certainty"] == "inferred", (
+        f"planned 无 valid_to 应降级 inferred，实际 {main['extra']['certainty']}"
+    )
+    # 拆条与否由 decide_split 判（内容重叠时不拆），但凡拆出的侧事实也必须同口径
+    for r in records[1:]:
+        if r["extra"].get("modality") == "planned" and not r.get("valid_to"):
+            assert r["extra"].get("certainty") == "inferred", f"侧事实未降级：{r['content']}"
+
+
+def test_flatten_unit_keeps_confirmed_when_planned_has_future_date():
+    """反向对照：计划给了未来日期 → 保 confirmed 且 valid_to 有值（降级不误伤）。"""
+    from sgme.engine import l2_extract
+
+    future = _iso(datetime.now(timezone.utc) + timedelta(days=60))
+    unit = {
+        "route": "memory",
+        "main_event": {
+            "content": "下下月体检已约好",
+            "modality": "planned",
+            "certainty": "confirmed",
+            "derivation": "fact",
+            "occurred_at": future,
+            "dimensions": ["health"],
+            "type": "state",
+        },
+        "facts": [],
+        "dimensions": ["health"],
+    }
+    dims = [{"id": "health", "name": "健康", "type": "dynamic"}]
+    records = l2_extract._flatten_unit(unit, dims, unit_key="u2")
+
+    main = records[0]
+    assert main["valid_to"] == future
+    assert main["extra"]["certainty"] == "confirmed"

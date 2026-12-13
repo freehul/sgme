@@ -541,6 +541,11 @@ def _(self):
     # 直存那句字符串会让本条恒绿。多分支落库的应传点数 = 入口数，缺一条即报红。
     r.append(("落库路径传 valid_to（主裁决入口）",
               *has("l3_adjudicate", 'valid_to=new_mem.get("valid_to")')))
+    # 2026-12-13（T-520）：D-43 还有半句「planned 必带 valid_to（**给不出→降级
+    # inferred**）」此前根本没实现——解析层给不出就返回 None、modality 仍是 planned，
+    # 于是「没有有效期的计划」照样以 confirmed 长期在役。断言必须能指到那个降级点。
+    r.append(("planned 给不出 valid_to → 降级 inferred",
+              *has("l2_extract", "_certainty_for")))
     return r
 
 

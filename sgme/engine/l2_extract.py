@@ -106,6 +106,26 @@ def _valid_to_for(
     return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _certainty_for(
+    modality: str | None, valid_to: str | None, certainty: Any
+) -> str:
+    """D-43：``planned`` 必带 ``valid_to``——**给不出就降级 ``inferred``**（T-520）。
+
+    计划没有可信的有效期 = 断言站不住：既不能当已确认事实按维度 TTL 长期在役，
+    也不该为了让字段成立编一个假日期（`_valid_to_for` 宁可返回 None）。降级后
+    走低权注入，仍可溯源，只是不再冒充已确认。
+
+    为什么放在这里而不是 ``_valid_to_for``：后者只回答「有效期是多少」，语义上
+    不该顺手改 certainty；两条轴（时间轴 / 置信轴）在此显式联动，一眼能看出
+    是 D-43 的哪一条。
+    """
+    c = l2_extraction._normalize_certainty(certainty)
+    m = str(modality or "").strip().lower()
+    if m == "planned" and not valid_to:
+        return "inferred"
+    return c
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -302,20 +322,22 @@ def _flatten_unit(
                 "reason": decision.reason,
             })
             continue
+        # D-43（T-520）：planned 必带 valid_to；给不出就把 certainty 降为 inferred。
+        # 先算出有效期再喂 certainty，两处同源，不会出现「有效期没给、置信还 confirmed」。
+        f_occurred = fact.get("occurred_at") if decision.route is None else None
+        f_valid_to = _valid_to_for(fact.get("modality"), f_occurred)
         side_records.append(_base_record(
             content=fcontent,
             dims=dims,
             memory_type="persona" if ftype in _PERSONA_TYPES else "fact",
             route=decision.route or route or None,
-            occurred_at=(fact.get("occurred_at") if decision.route is None else None),
-            valid_to=_valid_to_for(
-                fact.get("modality"),
-                fact.get("occurred_at") if decision.route is None else None,
-            ),
+            occurred_at=f_occurred,
+            valid_to=f_valid_to,
             extra={
                 "type": ftype or None,
                 "subject": l2_extraction._normalize_subject(fact.get("subject")),
-                "certainty": l2_extraction._normalize_certainty(fact.get("certainty")),
+                "certainty": _certainty_for(
+                    fact.get("modality"), f_valid_to, fact.get("certainty")),
                 # 2026-11-02 修复：原先写死 fact/done，从不读模型输出——导致
                 # 「计划下周出差」被记成已发生（modality=done），闸门 A 永远无输入。
                 # 现在逐 fact 取模型值，缺失/非法才回落 fact/unknown（D-43 双轴正交）。
@@ -345,24 +367,26 @@ def _flatten_unit(
     ) or _majority(
         [f.get("modality") for f in facts], l2_extraction.VALID_MODALITY, "unknown"
     )
+    # D-43（T-520）：主干同源——先定 occurred_at / valid_to，再据此定 certainty
+    main_occurred = str(main.get("occurred_at") or "").strip() or None
+    main_valid_to = _valid_to_for(main_modality, main_occurred)
     main_record = _base_record(
         content=content,
         dims=dims,
         memory_type="persona" if _has_static else "fact",
         route=route or None,
-        occurred_at=str(main.get("occurred_at") or "").strip() or None,
+        occurred_at=main_occurred,
         # 主干按生效 modality（main_event 原值优先）判有效期（与下面 extra.modality 同源）
-        valid_to=_valid_to_for(
-            main_modality,
-            str(main.get("occurred_at") or "").strip() or None,
-        ),
+        valid_to=main_valid_to,
         extra={
             "type": _unit_axis_type(unit),
             "subject": "self",
             # T-471：单元级 certainty 是 v029 的 stated/inferred 入口。此前硬编码
             # confirmed，即使 VALID_CERTAINTY 修好也会被这里吞掉（主干是多数记忆的
             # 落点，生产 346/346 全 confirmed 的直接原因之一）。
-            "certainty": l2_extraction._normalize_certainty(unit.get("certainty")),
+            # T-520（D-43）：planned 给不出 valid_to → 由 _certainty_for 降级 inferred。
+            "certainty": "inferred" if need_review else _certainty_for(
+                main_modality, main_valid_to, unit.get("certainty")),
             # 主干两轴取 unit 内 facts 的众数（主干是整段会话的摘要，两轴应代表
             # 这批事实的整体性质）；无 facts 时回落 fact/unknown。
             # need_review=1（降级待审）一律标 inferred——宁可漏注入不可错断言；
