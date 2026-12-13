@@ -717,6 +717,8 @@ ONBOARDING_TOOLS: tuple[dict[str, str], ...] = (
     {"name": "skill_digest", "description": "技能摘要 L1：frontmatter 字段+正文骨架+uses 依赖清单——审核媒介层"},
     {"name": "skill_get", "description": "技能全文 L2：显式注入上下文；section 参数只取该标题节省 token"},
     {"name": "skill_materialize", "description": "技能物化 L3：字节保真落盘 dest_dir/<name>/SKILL.md（脚本执行用），返回 path+sha256；落盘在服务端文件系统（dest_dir 与返回 path 均为服务端视角，含 landing_side=server）；跨机调用改用 HTTP 包通道 GET /v1/skills/{name}/package 下载完整包（tar.gz + MANIFEST.sha256），或 skill_get 取正文自行写盘"},
+    {"name": "skill_evidence", "description": "技能 verified 证据状态（只读）：同一正文版本下 ≥3 个不同任务成功且无失败反例才 eligible；正文覆盖后计数清零重计"},
+    {"name": "skill_set_status", "description": "推进技能五态（唯一状态写入口，需管理员 Key）：candidate→verified 过证据判据，verified→approved 是人审；非法迁移拒绝"},
     {"name": "skill_list", "description": "技能 L0 索引列表（ST-36）：name/description/category/tags，支持分页浏览全量"},
     {"name": "skill_coldstart", "description": "技能冷启动包（ST-36 M5）：仅注入《技能检索协议》1 个 skill，教 agent 用 skill_search 按需检索、skill_get 拉全文注入（全量技能不预载）；另含 SGME 操作手册页"},
     {"name": "skill_put", "description": "写入/覆盖技能（ST-36 M3 写侧）：content 为 SKILL.md 全文（自动解析 frontmatter）；需管理员 Key"},
@@ -2241,8 +2243,12 @@ def build_mcp_server():
 
     @mcp.tool()
     @tool
-    def skill_get(name: str, section: str | None = None) -> str:
-        """技能全文 L2（ST-36 M2）：显式注入正文；section 给定时只回该节（省 token）。"""
+    def skill_get(name: str, section: str | None = None, task_ref: str | None = None) -> str:
+        """技能全文 L2（ST-36 M2）：显式注入正文；section 给定时只回该节（省 token）。
+
+        task_ref（可选）：任务标识——D21-39 证据台账按它去重（同一任务多次取用
+        只算一次证据）；不传则只留痕、不参与 verified 判据。
+        """
         import json
         import sqlite3
 
@@ -2255,12 +2261,20 @@ def build_mcp_server():
         # 2.0 全存库：库优先（与 HTTP 端点同参数），None 时操作层回退扫盘
         skills_conn: sqlite3.Connection | None = _app_state.get("skills_conn")
         data = _op_json(get_operation, cfg, wiki_conn, name=name, section=section,
-                        skills_conn=skills_conn)
+                        skills_conn=skills_conn,
+                        mem_conn=_app_state.get("mem_conn"),
+                        task_ref=task_ref,
+                        caller=None)
         return json.dumps(data, ensure_ascii=False)
 
     @mcp.tool()
     @tool
-    def skill_materialize(name: str, dest_dir: str, allowed_roots: list[str] | None = None) -> str:
+    def skill_materialize(
+        name: str,
+        dest_dir: str,
+        allowed_roots: list[str] | None = None,
+        task_ref: str | None = None,
+    ) -> str:
         """技能物化 L3（ST-36 M2）：字节保真落盘 dest_dir/<name>/SKILL.md，返回 path+sha256。
 
         脚本执行用——不走 LLM 转写；dest_dir 为你的工作区目录（必填）。
@@ -2288,6 +2302,60 @@ def build_mcp_server():
             materialize_operation, cfg, wiki_conn,
             name=name, dest_dir=dest_dir, allowed_roots=allowed_roots,
             skills_conn=skills_conn,
+            mem_conn=_app_state.get("mem_conn"),
+            task_ref=task_ref,
+            caller=None,
+        )
+        return json.dumps(data, ensure_ascii=False)
+
+    @mcp.tool()
+    @tool
+    def skill_evidence(name: str) -> str:
+        """技能 verified 证据状态（只读）：同一正文版本下 ≥3 个不同任务成功、无失败反例。
+
+        判据按 ``raw_sha256`` 版本锚点算，正文覆盖后计数清零重计。
+        """
+        import json
+        import sqlite3
+
+        from sgme.operations.skills import evaluate_verified
+
+        cfg = _app_state["cfg"]
+        if _skills_disabled(cfg):
+            return json.dumps({"error": "skills 模块未启用"}, ensure_ascii=False)
+        skills_conn: sqlite3.Connection | None = _app_state.get("skills_conn")
+        usage_conn: sqlite3.Connection | None = _app_state.get("mem_conn")
+        if skills_conn is None or usage_conn is None:
+            return json.dumps({"error": "skills.db / memory.db 未就绪"}, ensure_ascii=False)
+        data = _op_json(evaluate_verified, skills_conn, usage_conn, name)
+        return json.dumps(data, ensure_ascii=False)
+
+    @mcp.tool()
+    @tool
+    def skill_set_status(name: str, target: str, reviewer: str | None = None) -> str:
+        """推进技能五态（唯一状态写入口，需管理员 Key）。
+
+        - ``candidate → verified`` 必须过证据判据（≥3 个不同任务成功、无失败反例）；
+        - ``verified → approved`` 是人审动作，``reviewer`` 只留痕；
+        - 其余迁移按 ``data/skill_status.STATUS_TRANSITIONS`` 校验，非法拒绝。
+        """
+        import json
+        import sqlite3
+
+        from sgme.operations.skills import advance_skill_status
+
+        cfg = _app_state["cfg"]
+        if _skills_disabled(cfg):
+            return json.dumps({"error": "skills 模块未启用"}, ensure_ascii=False)
+        ok, _caller = _require_admin(None)
+        if not ok:
+            return json.dumps({"error": "需要管理员 Key"}, ensure_ascii=False)
+        skills_conn: sqlite3.Connection | None = _app_state.get("skills_conn")
+        if skills_conn is None:
+            return json.dumps({"error": "skills.db 未就绪"}, ensure_ascii=False)
+        data = _op_json(
+            advance_skill_status, skills_conn, _app_state.get("mem_conn"),
+            name, target, reviewer=reviewer,
         )
         return json.dumps(data, ensure_ascii=False)
 

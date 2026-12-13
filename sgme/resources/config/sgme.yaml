@@ -208,6 +208,11 @@ dream:
   # 置 true 后按 l3_adjudicate.pending_evidence.expire_action 处置（只碰 status=active）。
   auto_resolve:
     enabled: false
+  # T-521（2026-12-13）：技能五态 candidate→verified 自动晋升（D21-39）。
+  # enabled=false（出厂）= 观察态：只统计候选数、不晋升。verified→approved 仍必须人工。
+  skill_verified:
+    enabled: false
+    max_skills: 200
 ttl:
   # T-488 / §30.12（2026-12-03）：卡模式灰度总开关（默认关 = 现行行为不变）。
   # 开 = ① type_axis_days 整表切 §30.12（semantic 永久 / episodic 90 /

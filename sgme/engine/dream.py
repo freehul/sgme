@@ -406,6 +406,11 @@ def _render_report_md(
         f" / 已处置 {stats.get('auto_resolve_resolved', 0)}"
         + ("" if stats.get("auto_resolve_enabled") else "（观察态，未处置）")
     )
+    lines.append(
+        f"- 技能五态晋升：候选 {stats.get('skill_verified_checked', 0)}"
+        f" / 已晋升 {stats.get('skill_verified_promoted', 0)}"
+        + ("" if stats.get("skill_verified_enabled") else "（观察态，未晋升）")
+    )
     lines.append("")
     if quarantine and quarantine.get("total"):
         lines.append("## 近似重复待复核")
@@ -516,6 +521,7 @@ def run_dream(
     mem_conn: sqlite3.Connection,
     session_conn: sqlite3.Connection,
     cfg: dict[str, Any],
+    skills_conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """四步编排（阻塞执行）。执行锁被占用 → 直接返回 running（防重入）。
 
@@ -523,6 +529,7 @@ def run_dream(
         mem_conn: memory.db 连接（L1.5/日报/信号）。
         session_conn: session.db 连接（raw_files 队列）。
         cfg: 运行时配置（dream 段 + 提炼链路）。
+        skills_conn: skills.db 连接（D21-39 自动晋升扫描；None = 跳过该步骤）。
 
     Returns:
         运行摘要 dict：date / status / refined_count / memory_count /
@@ -532,7 +539,7 @@ def run_dream(
     if not RUN_LOCK.acquire(blocking=False):
         return {"status": "running", "message": "Dream 正在执行中（防重入）"}
     try:
-        return _run_dream_locked(mem_conn, session_conn, cfg)
+        return _run_dream_locked(mem_conn, session_conn, cfg, skills_conn=skills_conn)
     finally:
         RUN_LOCK.release()
 
@@ -553,8 +560,14 @@ def run_dream_safe(
 
     d = Path(data_dir) if data_dir else config.DATA_DIR
     mem_conn, session_conn, _ = db_mod.init_databases(d)
+    skills_conn = None
     try:
-        return run_dream(mem_conn, session_conn, cfg)
+        # D21-39：自动晋升扫描需要 skills.db（打不开就跳过该步骤，不拖垮梦境）
+        skills_conn = db_mod.connect_skills(d)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Dream 打开 skills.db 失败（技能晋升步骤跳过）: %s", e)
+    try:
+        return run_dream(mem_conn, session_conn, cfg, skills_conn=skills_conn)
     except Exception as e:
         logger.exception("Dream 运行异常（后台）: %s", e)
         return {"status": "error", "error": str(e)}
@@ -562,6 +575,8 @@ def run_dream_safe(
         try:
             db_mod.close(mem_conn)
             db_mod.close(session_conn)
+            if skills_conn is not None:
+                db_mod.close(skills_conn)
         except Exception:
             pass
 
@@ -601,10 +616,60 @@ def _step_auto_resolve(
     return stats
 
 
+def _step_skill_verified(
+    mem_conn: sqlite3.Connection,
+    skills_conn: sqlite3.Connection | None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """技能五态：``candidate → verified`` 自动晋升（D21-39 / T-521）。
+
+    设计 §10.7:617 明文「verified 判据写死……**由 L4 自动统计，不靠人记**」——这一
+    方向必须自动；``verified → approved`` 才是人审点（同节 :619），本步骤**绝不碰**，
+    也绝不碰 rejected / deprecated / tombstone。
+
+    判据全自动可计算：同一 ``raw_sha256`` 正文版本下 ≥3 个不同任务成功、无失败
+    反例（``skill_usage_dao.verified_evidence``）。``advance_skill_status`` 内部再过
+    一遍闸，这里不重复判。
+
+    灰度：``dream.skill_verified.enabled`` 默认 False = 观察态，只统计候选数、不晋升。
+    """
+    stats: dict[str, Any] = {"enabled": False, "checked": 0, "promoted": 0}
+    if skills_conn is None:
+        return stats
+    sv = ((cfg or {}).get("dream") or {}).get("skill_verified") or {}
+    enabled = bool(sv.get("enabled", False))
+    stats["enabled"] = enabled
+
+    from sgme.data import skill_status, skills_dao
+    from sgme.operations.skills import advance_skill_status
+
+    limit = int(sv.get("max_skills", 200) or 200)
+    rows = skills_dao.list_by_status(
+        skills_conn, skill_status.STATUS_CANDIDATE, limit=limit
+    )
+    stats["checked"] = len(rows)
+    if not enabled:
+        return stats
+    for row in rows:
+        res = advance_skill_status(
+            skills_conn, mem_conn,
+            str(row.get("name") or ""), skill_status.STATUS_VERIFIED,
+        )
+        if res.ok and (res.data or {}).get("changed"):
+            stats["promoted"] += 1
+    logger.info(
+        "Dream 技能晋升: enabled=%s checked=%d promoted=%d",
+        stats["enabled"], stats["checked"], stats["promoted"],
+    )
+    return stats
+
+
 def _run_dream_locked(
     mem_conn: sqlite3.Connection,
     session_conn: sqlite3.Connection,
     cfg: dict[str, Any],
+    *,
+    skills_conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """执行锁已持有的四步编排体（run_dream 内部使用，勿直接调用）。"""
     dream_cfg = cfg.get("dream", {}) or {}
@@ -722,6 +787,17 @@ def _run_dream_locked(
         logger.exception("Dream 待审超期消化失败（该阶段中止）: %s", e)
         stage_errors.append(f"待审超期消化失败: {e}")
 
+    # ③-d 技能五态自动晋升（D21-39，2026-12-13）：设计 §10.7 要求「由 L4 自动统计」，
+    # 只走 candidate→verified 一个方向；verified→approved 是人审点，不在此处。
+    skill_verified_stats: dict[str, Any] = {
+        "enabled": False, "checked": 0, "promoted": 0,
+    }
+    try:
+        skill_verified_stats = _step_skill_verified(mem_conn, skills_conn, cfg)
+    except Exception as e:  # noqa: BLE001——技能晋升失败不阻塞其余阶段
+        logger.exception("Dream 技能自动晋升失败（该阶段中止）: %s", e)
+        stage_errors.append(f"技能自动晋升失败: {e}")
+
     # 关怀信号扫描（ST-28：主动关怀闭环——信号自动产生，零 LLM 幂等去重）。
     # 受 care.enabled 控制（与 routes_care 挂载同开关）；消费仍由 agent 会话开始
     # signal_pull 拉取——SGME 只发信号不做决策（架构铁律）。
@@ -756,6 +832,9 @@ def _run_dream_locked(
         "auto_resolve_enabled": auto_resolve_stats["enabled"],
         "auto_resolve_candidates": auto_resolve_stats["candidates"],
         "auto_resolve_resolved": auto_resolve_stats["resolved"],
+        "skill_verified_enabled": skill_verified_stats["enabled"],
+        "skill_verified_checked": skill_verified_stats["checked"],
+        "skill_verified_promoted": skill_verified_stats["promoted"],
         "tokens": tokens,
     }
     summary = (
@@ -770,6 +849,12 @@ def _run_dream_locked(
             f"（候选 {auto_resolve_stats['candidates']}）"
             if auto_resolve_stats["enabled"]
             else f" / 待审超期候选 {auto_resolve_stats['candidates']}（观察态未处置）"
+        )
+        + (
+            f" / 技能晋升 {skill_verified_stats['promoted']}"
+            f"（候选 {skill_verified_stats['checked']}）"
+            if skill_verified_stats["enabled"]
+            else f" / 技能候选 {skill_verified_stats['checked']}（观察态未晋升）"
         )
     )
     quarantine = _quarantine_summary(mem_conn)  # B313：灰区待复核提示
@@ -801,6 +886,7 @@ def _run_dream_locked(
         "signal_purged_count": signal_purged_count,
         "care_signal_count": care_signal_count,
         "auto_resolve": auto_resolve_stats,
+        "skill_verified": skill_verified_stats,
         "report_path": rel_path,
         "errors": errors,
         "stage_errors": stage_errors,

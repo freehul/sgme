@@ -236,6 +236,7 @@ def test_dream_config_defaults_and_merge(tmp_path):
         "purge_expired": False,  # T-205 v0.4②：出池开关（默认关）
         "sediment_retention_days": 180,  # T-473：L1 沉淀指针保留期
         "auto_resolve": {"enabled": False},  # T-519：超期消化灰度（默认关=只统计）
+        "skill_verified": {"enabled": False, "max_skills": 200},  # T-521：技能晋升灰度
     }
 
     yml2 = tmp_path / "sgme2.yaml"

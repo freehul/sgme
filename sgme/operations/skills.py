@@ -507,6 +507,63 @@ def skill_digest(
     )
 
 
+def _record_skill_use(
+    mem_conn: sqlite3.Connection | None,
+    skills_conn: sqlite3.Connection | None,
+    skill: str,
+    *,
+    task_ref: str | None = None,
+    caller: str | None = None,
+    outcome: str = "success",
+    note: str | None = None,
+) -> None:
+    """记录一次技能取用（D21-39 证据台账；统计旁路，失败不阻塞主流程）。
+
+    挂点 = operations 层的 ``skill_get`` / ``materialize`` / ``package_skill``
+    （HTTP 与 MCP 共用同一汇聚点，一处挂两面生效）。**不挂 search**（检索命中
+    ≠ 使用）、**不挂 digest**（读摘要 ≠ 使用），与 ``skill_usage_daily`` 的分层
+    不同，勿把两套表对齐时把 digest 也记进来。
+
+    ``raw_sha256`` 在这里**统一从 skills.db 的 ``raw_sha256`` 取**（判据
+    ``verified_evidence`` 比的就是这一列），不由调用方各自猜——materialize 的
+    ``sha256`` 是落盘字节的哈希、package 的 ``sha256`` 是清单聚合哈希，都与
+    正文版本锚点不是同一个值。
+
+    ``evidence_ref`` 用**任务标识**（调用方传 ``task_ref``），不是正文指纹——
+    判据按 ``(skill, raw_sha256)`` 过滤行集、再对 ``evidence_ref`` 全等去重，
+    两个参数不同源；填成 sha 会让去重恒 ≤1、判据永远不满足（T-521 审查 R1）。
+
+    outcome 口径（T-521 §1-A1）：本批三个成功取用点只记 ``success``；raw 漂移 / IO
+    失败**不入证据台账**（留痕会永久否决且无重置通道）——它们是服务端与数据完整性
+    问题，走 anomaly 告警排查。``failure`` 留给调用方显式上报（未来工具）。
+    """
+    if mem_conn is None:
+        return
+    raw_sha: str | None = None
+    try:
+        if skills_conn is not None:
+            from sgme.data import skills_dao
+
+            row = skills_dao.get_skill(skills_conn, skill)
+            raw_sha = str((row or {}).get("raw_sha256") or "").strip() or None
+    except Exception:  # noqa: BLE001——锚点取不到只影响判据，不影响记账留痕
+        raw_sha = None
+    try:
+        from sgme.data import skill_usage_dao
+
+        skill_usage_dao.record_skill_outcome(
+            mem_conn,
+            skill,
+            outcome,
+            evidence_ref=task_ref,
+            raw_sha256=raw_sha,
+            caller=caller,
+            note=note,
+        )
+    except Exception:  # noqa: BLE001——统计是旁路，任何失败不得影响取用
+        logger.warning("skill_usage 记账失败（不阻塞取用）: skill=%s", skill, exc_info=True)
+
+
 def skill_get(
     cfg: dict[str, Any],
     wiki_conn: sqlite3.Connection | None,
@@ -514,6 +571,9 @@ def skill_get(
     name: str,
     section: str | None = None,
     skills_conn: sqlite3.Connection | None = None,
+    mem_conn: sqlite3.Connection | None = None,
+    task_ref: str | None = None,
+    caller: str | None = None,
 ) -> OperationResult:
     """L2 全文：正文全文；section 给定时只回该节（找不到该节 → NOT_FOUND）。
 
@@ -541,6 +601,10 @@ def skill_get(
                 f"小节不存在: {section}（技能 {rec.name} 在；先 digest 看骨架确认节名）",
             )
         content = seg
+    # D21-39：取用即记账（统计旁路；raw_sha256 由 helper 从 skills.db 取）
+    _record_skill_use(
+        mem_conn, skills_conn, rec.name, task_ref=task_ref, caller=caller
+    )
     return OperationResult.succeed(
         {
             "name": rec.name,
@@ -849,6 +913,9 @@ def materialize(
     dest_dir: str,
     allowed_roots: list[str] | tuple[str, ...] | None = None,
     skills_conn: sqlite3.Connection | None = None,
+    mem_conn: sqlite3.Connection | None = None,
+    task_ref: str | None = None,
+    caller: str | None = None,
 ) -> OperationResult:
     """L3 物化：SKILL.md 原字节写盘 dest_dir/<name>/SKILL.md（不走 LLM 转写）。
 
@@ -953,6 +1020,10 @@ def materialize(
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     logger.info("skill materialize: name=%s sha=%s ts=%s dest=%s", rec.name, sha256[:12], ts, target)
 
+    # D21-39：物化成功即记账（字节已按库内原字节落盘；锚点由 helper 取 raw_sha256）
+    _record_skill_use(
+        mem_conn, skills_conn, rec.name, task_ref=task_ref, caller=caller
+    )
     return OperationResult.succeed({
         "name": rec.name,
         "path": str(target),
@@ -1069,6 +1140,9 @@ def package_skill(
     *,
     name: str,
     skills_conn: sqlite3.Connection | None = None,
+    mem_conn: sqlite3.Connection | None = None,
+    task_ref: str | None = None,
+    caller: str | None = None,
 ) -> OperationResult:
     """跨机**完整包**（T-281）：枚举包文件集 → 逐文件 sha256 → canonical manifest。
 
@@ -1122,6 +1196,10 @@ def package_skill(
     logger.info(
         "skill package: name=%s sha=%s files=%d bytes=%d",
         rec.name, aggregate[:12], len(members), total,
+    )
+    # D21-39：组包成功即记账（跨机取完整包也是「使用」；锚点由 helper 取 raw_sha256）
+    _record_skill_use(
+        mem_conn, skills_conn, rec.name, task_ref=task_ref, caller=caller
     )
     return OperationResult.succeed(
         {

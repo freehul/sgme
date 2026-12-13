@@ -60,6 +60,9 @@ class MaterializeRequest(BaseModel):
 
     dest_dir: str
     allowed_roots: list[str] | None = None
+    # D21-39：任务标识（可选）。判据按它去重——同一任务多次取用只算一次证据；
+    # 不传则只留痕、不参与 verified 判据。
+    task_ref: str | None = None
 
 
 class NominationAdoptRequest(BaseModel):
@@ -301,7 +304,11 @@ def skill_get(
     name: str,
     request: Request,
     section: str | None = None,
-    _: str = Depends(require_agent_key),
+    task_ref: str | None = Query(
+        default=None,
+        description="任务标识（D21-39 证据台账用：同一任务多次取用只算一次证据）",
+    ),
+    key: str = Depends(require_agent_key),
 ):
     """L2 全文：正文全文注入；section 给定时截取该节（省 token）。"""
     from sgme.operations.skills import skill_get as get_operation
@@ -310,8 +317,12 @@ def skill_get(
     wiki_conn: sqlite3.Connection | None = getattr(request.app.state, "wiki_conn", None)
     # 2.0 全存库：库优先（正文与检索/包同源），None 时操作层回退扫盘
     skills_conn: sqlite3.Connection | None = getattr(request.app.state, "skills_conn", None)
+    # D21-39：取用即记账（mem_conn + 任务标识 + 调用方）
+    mem_conn = getattr(request.app.state, "mem_conn", None)
+    caller = request.app.state.key_store.resolve_agent_id(key)
     return run_operation(get_operation, cfg, wiki_conn, name=name, section=section,
-                         skills_conn=skills_conn)
+                         skills_conn=skills_conn, mem_conn=mem_conn,
+                         task_ref=task_ref, caller=caller)
 
 
 # ---------- POST /v1/skills/{name}/materialize （L3 物化落盘） ----------
@@ -321,7 +332,7 @@ def materialize_skill(
     name: str,
     payload: MaterializeRequest,
     request: Request,
-    _: str = Depends(require_agent_key),
+    key: str = Depends(require_agent_key),
 ):
     """L3 物化：SKILL.md 原文件字节写盘 dest_dir/<name>/SKILL.md。
 
@@ -346,10 +357,13 @@ def materialize_skill(
     wiki_conn: sqlite3.Connection | None = getattr(request.app.state, "wiki_conn", None)
     # 2.0 全存库：记录解析库优先（SKILL.md 字节仍取原文件，见 operations.materialize）
     skills_conn: sqlite3.Connection | None = getattr(request.app.state, "skills_conn", None)
+    mem_conn = getattr(request.app.state, "mem_conn", None)
+    caller = request.app.state.key_store.resolve_agent_id(key)
     return run_operation(
         materialize_operation, cfg, wiki_conn,
         name=name, dest_dir=payload.dest_dir, allowed_roots=payload.allowed_roots,
-        skills_conn=skills_conn,
+        skills_conn=skills_conn, mem_conn=mem_conn,
+        task_ref=payload.task_ref, caller=caller,
     )
 
 
@@ -442,7 +456,11 @@ def skill_package(
     name: str,
     request: Request,
     fmt: str = Query(default="tar.gz", alias="format", description="归档格式（唯一正式值 tar.gz）"),
-    _: str = Depends(require_agent_key),
+    task_ref: str | None = Query(
+        default=None,
+        description="任务标识（D21-39 证据台账：下载完整包也算一次使用）",
+    ),
+    key: str = Depends(require_agent_key),
 ):
     """跨机**完整包**下载（T-281）：流式 tar.gz——归档根 ``MANIFEST.sha256`` + ``<name>/`` 逐文件。
 
@@ -468,7 +486,12 @@ def skill_package(
     cfg = request.app.state.cfg
     wiki_conn: sqlite3.Connection | None = getattr(request.app.state, "wiki_conn", None)
     skills_conn: sqlite3.Connection | None = getattr(request.app.state, "skills_conn", None)
-    data = run_operation(package_operation, cfg, wiki_conn, name=name, skills_conn=skills_conn)
+    data = run_operation(
+        package_operation, cfg, wiki_conn, name=name, skills_conn=skills_conn,
+        mem_conn=getattr(request.app.state, "mem_conn", None),
+        task_ref=task_ref,
+        caller=request.app.state.key_store.resolve_agent_id(key),
+    )
 
     sha256 = str(data["sha256"])
     count = int(data["count"])

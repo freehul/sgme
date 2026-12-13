@@ -1190,6 +1190,10 @@ DEFAULT_DREAM_CONFIG = {
     # 日报，一行都不改。理由：low_weight 不可精确还原（certainty/priority/updated_at
     # 旧值不留痕，unreject 只恢复 status），首次上线先看分布再切。
     "auto_resolve": {"enabled": False},
+    # T-521（2026-12-13）：技能五态 candidate→verified 自动晋升（D21-39）。
+    # enabled=False（出厂）= 观察态：只统计候选数、不晋升。设计 §10.7 要求「由 L4
+    # 自动统计、不靠人记」，所以该方向是自动的；verified→approved 仍必须人工。
+    "skill_verified": {"enabled": False, "max_skills": 200},
     # T-473（V2.2 §6.0.5 / G-S1）：L1 沉淀指针按 ts 保留天数，与 raw 冷归档同节奏。
     # <=0 视为非法（DAO 拒绝清理全表），merge 时回退默认。
     "sediment_retention_days": 180,
@@ -2652,6 +2656,16 @@ def _merge_dream_config(user_cfg: dict | None) -> dict:
         _dst = dict(base.get("auto_resolve") or {})
         _dst["enabled"] = _ar["enabled"]
         base["auto_resolve"] = _dst
+    # T-521：技能自动晋升灰度（enabled 只认 bool；max_skills 只认正整数）
+    _sv = user_cfg.get("skill_verified")
+    if isinstance(_sv, dict):
+        _sdst = dict(base.get("skill_verified") or {})
+        if isinstance(_sv.get("enabled"), bool):
+            _sdst["enabled"] = _sv["enabled"]
+        _ms = _sv.get("max_skills")
+        if isinstance(_ms, int) and not isinstance(_ms, bool) and _ms > 0:
+            _sdst["max_skills"] = _ms
+        base["skill_verified"] = _sdst
     return base
 
 

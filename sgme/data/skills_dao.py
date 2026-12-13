@@ -884,3 +884,19 @@ def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
         """,
         (key, value, _now()),
     )
+
+
+def list_by_status(
+    conn: sqlite3.Connection, status: str, limit: int = 200
+) -> list[dict[str, Any]]:
+    """按生命周期态列技能（轻量投影：name / status / raw_sha256）。
+
+    用途：D21-39 的 ``candidate → verified`` 自动晋升扫描（梦境每日步骤）——判据
+    按 ``raw_sha256`` 版本锚点算，所以把该列一并取出，调用方不必二次查库。
+    """
+    rows = conn.execute(
+        "SELECT name, status, raw_sha256 FROM skills"
+        " WHERE status = ? ORDER BY name LIMIT ?",
+        (str(status or "").strip(), int(limit)),
+    ).fetchall()
+    return [dict(r) for r in rows]

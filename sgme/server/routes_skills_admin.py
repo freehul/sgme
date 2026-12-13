@@ -29,7 +29,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from sgme.server.app import api_error, mark_deprecated, require_admin_key
+from sgme.server.app import api_error, mark_deprecated, require_admin_key, run_operation
 
 router = APIRouter()
 
@@ -512,3 +512,65 @@ def rename_skill(
                **{k: v for k, v in result.items() if k != "ok"}},
     )
     return {"ok": True, **{k: v for k, v in result.items() if k != "ok"}}
+
+
+# ---------- D21-39 / T-521：五态推进 + 证据查询（管理面） ----------
+#
+# 五态状态机与判据早就在（data/skill_status.py + operations/skills.advance_skill_status），
+# 但一直没有入口：record_skill_outcome 零调用者、advance 无 HTTP/MCP 调用方。T-521 补齐。
+
+
+@router.get("/v1/admin/skills/{name}/evidence", operation_id="skill_evidence")
+def skill_evidence(name: str, request: Request, _: str = Depends(require_admin_key)):
+    """当前正文版本的 verified 证据（只读）。
+
+    判据：同一 ``raw_sha256`` 正文版本下 ≥3 个**不同任务**成功（``evidence_ref``
+    去重）且无失败反例。正文覆盖后 sha 变 → 计数清零重计。
+    """
+    from sgme.operations.skills import evaluate_verified
+
+    skills_conn = getattr(request.app.state, "skills_conn", None)
+    usage_conn = getattr(request.app.state, "mem_conn", None)
+    if skills_conn is None or usage_conn is None:
+        raise api_error("ERR_INTERNAL", "skills.db / memory.db 未就绪")
+    return run_operation(evaluate_verified, skills_conn, usage_conn, name)
+
+
+@router.post("/v1/admin/skills/{name}/status", operation_id="skill_set_status")
+def skill_set_status(
+    name: str,
+    request: Request,
+    body: dict | None = None,
+    _: str = Depends(require_admin_key),
+):
+    """推进技能五态（唯一状态写入口）。
+
+    body：``{"target": "candidate|verified|approved|rejected|deprecated|active|tombstone",
+    "reviewer": "?"}``。
+
+    - ``candidate → verified`` 必须过证据判据（≥3 个不同任务成功、无失败反例）——
+      verified 不是口头授予的；
+    - ``verified → approved`` 是人审动作，``reviewer`` 只留痕；
+    - 回执带 ``evidence_after``（推进后的证据快照，人审看「凭什么」）。
+    """
+    from sgme.operations.skills import advance_skill_status, evaluate_verified
+
+    b = body or {}
+    target = str(b.get("target") or "").strip().lower()
+    if not target:
+        raise api_error("ERR_INVALID_ARGS", "target 必填（目标状态）")
+    reviewer = str(b.get("reviewer") or "").strip()[:80] or None
+    skills_conn = getattr(request.app.state, "skills_conn", None)
+    usage_conn = getattr(request.app.state, "mem_conn", None)
+    if skills_conn is None:
+        raise api_error("ERR_INTERNAL", "skills.db 未就绪")
+    data = run_operation(
+        advance_skill_status, skills_conn, usage_conn, name, target,
+        reviewer=reviewer,
+    )
+    if usage_conn is not None:
+        ev = evaluate_verified(skills_conn, usage_conn, name)
+        if ev.ok and ev.data:
+            data["evidence_after"] = ev.data
+    _record_skill_audit(request, name, "status", before=None, after=data)
+    return data
