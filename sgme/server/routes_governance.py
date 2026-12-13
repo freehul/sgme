@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Query, Request
 
 from sgme.data import governance_dao, memory_dao, wiki_dao
 from sgme.engine import rules_sync
 from sgme.operations import governance as governance_ops
-from sgme.server.app import api_error, require_admin_key
+from sgme.server.app import api_error, require_admin_key, require_agent_key
 
 logger = logging.getLogger("sgme.server.governance")
 
@@ -190,6 +191,110 @@ def admin_rule_history(
 ):
     """规则变更历史（rules 发布若写审计，可在此追溯）。"""
     return _history(request, "rules", rule_id)
+
+
+# ---------- agent 面：规则拉取 + 版本上报（D21-26 / T-521） ----------
+#
+# 受管区块里只放「版本号 + 一行摘要 + 拉全文入口」，所以这两个端点是区块文案
+# 能点开的前提——在此之前 `rules_sync.render_managed_block` 渲染的 `?since=` URL
+# 是 404。契约见设计总纲 §10.10.1（字段级，实现须逐字段一致）。
+
+
+def _version_tuple(raw: object) -> tuple[int, ...]:
+    """把版本串解析成可比较的整数元组（`1` / `1.1` / `1.1.0` 都吃）。"""
+    parts: list[int] = []
+    for seg in str(raw or "").strip().lstrip("vV").split("."):
+        try:
+            parts.append(int(seg))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) if parts else (0,)
+
+
+def _version_gt(left: object, right: object) -> bool:
+    """点分数字段逐段比较：left 是否严格晚于 right（缺失段补 0）。"""
+    a, b = _version_tuple(left), _version_tuple(right)
+    width = max(len(a), len(b))
+    return a + (0,) * (width - len(a)) > b + (0,) * (width - len(b))
+
+
+@router.get("/v1/rules")
+def agent_rules(
+    request: Request,
+    since: str | None = Query(
+        default=None,
+        description="上次同步的规则版本（点分数字串，如 1 / 1.1.0；缺省=全量）",
+    ),
+    _: str = Depends(require_agent_key),
+):
+    """规则全文拉取（Agent 面；受管区块里那个 `?since=` URL 就是它）。"""
+    doc, error = _load_rules_or_error()
+    if doc is None:
+        raise api_error("ERR_INTERNAL", f"rules.yaml 加载失败: {error}")
+    rules = doc.get("rules") or []
+    active = [r for r in rules if str(r.get("status") or "") == "active"]
+    revoked = [r for r in rules if r.get("revoked")]
+    if since is None:
+        picked = active
+    else:
+        # 条目级 since 是语义版本（如 1.1.0）；缺省视为 1.0.0。不建变更日志表。
+        picked = [r for r in active if _version_gt(r.get("since") or "1.0.0", since)]
+    return {
+        "version": doc.get("version"),
+        "updated_at": doc.get("updated_at"),
+        "total": len(rules),
+        "active": len(active),
+        "since": since,
+        "changed": len(picked),
+        "rules": picked,
+        "revoked": revoked,
+        "validation_errors": rules_sync.validate_rules(doc),
+    }
+
+
+@router.post("/v1/admin/agents/{agent_id}/rules-report")
+def report_rules_version(
+    agent_id: str,
+    request: Request,
+    body: dict | None = None,
+    key: str = Depends(require_agent_key),
+):
+    """agent 上报自己配置里的受管区块版本（声明型事件，不改线上状态）。
+
+    鉴权（总纲 §10.10 `rules_report` 行）：**只允许写自己的版本**——Agent Key 只能
+    上报反查到的自身 id；Admin Key 视为用户本人，可代为上报任意 id。
+    """
+    store = request.app.state.key_store
+    caller = store.resolve_agent_id(key) or "default"
+    if not store.is_admin(key) and caller != agent_id:
+        raise api_error(
+            "ERR_FORBIDDEN", f"只能上报自己的版本（caller={caller}，path={agent_id}）"
+        )
+    b = body or {}
+    raw_version = b.get("version")
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version < 1:
+        raise api_error("ERR_INVALID_ARGS", "version 必须为正整数")
+    config_path = str(b.get("config_path") or "").strip() or None
+    note = str(b.get("note") or "").strip()[:200] or None
+    reported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    mem_conn = getattr(request.app.state, "mem_conn", None)
+    # asset_type 用独立值 rule_report 与「变更类」审计分开记：本事件是声明，
+    # 不改变任何线上状态（总纲 §10.10.1）。
+    recorded = governance_dao.record_audit(
+        mem_conn,
+        asset_type="rule_report",
+        asset_id=agent_id,
+        action="report",
+        actor=caller,
+        after={"version": raw_version, "config_path": config_path, "note": note},
+        ts=reported_at,
+    )
+    return {
+        "agent_id": agent_id,
+        "version": raw_version,
+        "reported_at": reported_at,
+        "recorded": bool(recorded),
+    }
 
 
 # ---------- 治理体检 ----------
