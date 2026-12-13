@@ -1,0 +1,49 @@
+name: Publish dsh-sgme
+
+# 2026-12-14：npm 已收紧发布 token（bypass-2FA granular token 将于 2027-01 被禁用）。
+# 本工作流用 Trusted Publishing（GitHub OIDC）发布适配器，不再依赖 NPM_KEY。
+# 前置：npmjs.com → package dsh-sgme → Settings → Trusted Publishing 添加
+#       GitHub repo freehul/sgme + workflow publish-dsh-sgme.yml。
+# 发布前先在 adapters/dsh/sgme-bridge/package.json bump 版本并提交。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      - name: Enable pnpm（版本由 packageManager 钉死）
+        run: corepack enable
+
+      - name: Install bridge deps
+        working-directory: adapters/dsh/sgme-bridge
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify (typecheck + tests + build)
+        working-directory: adapters/dsh/sgme-bridge
+        run: pnpm run verify
+
+      - name: Publish via Trusted Publishing
+        working-directory: adapters/dsh/sgme-bridge
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "publishing dsh-sgme@$VERSION"
+          if npm view "dsh-sgme@$VERSION" version >/dev/null 2>&1; then
+            echo "::error::dsh-sgme@$VERSION 已存在，先 bump adapters/dsh/sgme-bridge/package.json"
+            exit 1
+          fi
+          npm publish --provenance --access public --ignore-scripts
