@@ -1402,7 +1402,9 @@ class SGMEProvider(MemoryProvider):
             "description": "触发 SGME 待审队列超期自动消化（D21-22）：超过 N 天（默认 7）无人处理的待审记忆"
                            "按 action 处置——low_weight=转 inferred 低权注入（绝不写 confirmed）/"
                            "discard=软删（可恢复）；action 缺省读服务端配置（出厂 low_weight）。"
-                           "服务端定时任务也会执行；本工具用于手动提前消化或核查消化结果。需管理员 Key。",
+                           "只处置 status=active 的行（已软删的不再动）。"
+                           "每日由梦境步骤执行，但受 dream.auto_resolve.enabled 控制，出厂默认关"
+                           "（关 = 只统计候选条数、不处置）；本工具用于手动提前消化或核查结果。需管理员 Key。",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -401,6 +401,11 @@ def _render_report_md(
     if stats.get("sediment_purged_count"):
         lines.append(f"- L1 沉淀指针清理：{stats['sediment_purged_count']}")
     lines.append(f"- 关怀信号：{stats['care_signal_count']}")
+    lines.append(
+        f"- 待审超期消化：候选 {stats.get('auto_resolve_candidates', 0)}"
+        f" / 已处置 {stats.get('auto_resolve_resolved', 0)}"
+        + ("" if stats.get("auto_resolve_enabled") else "（观察态，未处置）")
+    )
     lines.append("")
     if quarantine and quarantine.get("total"):
         lines.append("## 近似重复待复核")
@@ -561,6 +566,41 @@ def run_dream_safe(
             pass
 
 
+def _step_auto_resolve(
+    mem_conn: sqlite3.Connection, cfg: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """待审超期自动消化（T-519，D21-22）：梦境每日步骤。
+
+    为什么挂在梦境：梦境已有每日到点线程（`ensure_scheduler`），复用零额外成本。
+    此前 D21-22 的「超期消化」只有 MCP / HTTP 两个手动入口，生产待审队列积压
+    43 天、`notes` 里连一条处置标记都没有——即从没有人（也没有进程）消化过一条。
+
+    **为什么必须放在 TTL 段之后**：low_weight 会续期 `updated_at`，而 `updated_at`
+    是 TTL 的起算锚点——先处置会让同一次梦境的 TTL 判定吃到低权续期。
+
+    灰度：`dream.auto_resolve.enabled` 默认 False = 观察态，只统计不处置
+    （`auto_resolve_expired(dry_run=True)`）。low_weight 不可精确还原
+    （certainty/priority/updated_at 旧值不留痕、`unreject` 只恢复 status），
+    首次上线先看分布再切。
+    """
+    from sgme.operations.review import auto_resolve_expired
+
+    ar_cfg = ((cfg or {}).get("dream") or {}).get("auto_resolve") or {}
+    enabled = bool(ar_cfg.get("enabled", False))
+    data = auto_resolve_expired(mem_conn, cfg=cfg, dry_run=not enabled).data or {}
+    stats = {
+        "enabled": enabled,
+        "candidates": int(data.get("candidates") or 0),
+        "resolved": int(data.get("resolved") or 0),
+        "action": data.get("action"),
+    }
+    logger.info(
+        "Dream 待审超期消化: enabled=%s candidates=%d resolved=%d action=%s",
+        stats["enabled"], stats["candidates"], stats["resolved"], stats["action"],
+    )
+    return stats
+
+
 def _run_dream_locked(
     mem_conn: sqlite3.Connection,
     session_conn: sqlite3.Connection,
@@ -670,6 +710,18 @@ def _run_dream_locked(
             logger.exception("Dream expired 出池归档失败（该阶段中止）: %s", e)
             stage_errors.append(f"expired 出池归档失败: {e}")
 
+    # ③-c 待审超期自动消化（T-519，2026-12-13）：D21-22 的超期消化此前只有手动入口，
+    # 生产待审积压 43 天无人处理。复用梦境每日线程（零额外成本）；**必须在 TTL 段之后**
+    # ——low_weight 会续期 updated_at，而它是 TTL 起算锚点。
+    auto_resolve_stats: dict[str, Any] = {
+        "enabled": False, "candidates": 0, "resolved": 0, "action": None,
+    }
+    try:
+        auto_resolve_stats = _step_auto_resolve(mem_conn, cfg)
+    except Exception as e:  # noqa: BLE001——处置失败不阻塞其余阶段
+        logger.exception("Dream 待审超期消化失败（该阶段中止）: %s", e)
+        stage_errors.append(f"待审超期消化失败: {e}")
+
     # 关怀信号扫描（ST-28：主动关怀闭环——信号自动产生，零 LLM 幂等去重）。
     # 受 care.enabled 控制（与 routes_care 挂载同开关）；消费仍由 agent 会话开始
     # signal_pull 拉取——SGME 只发信号不做决策（架构铁律）。
@@ -701,6 +753,9 @@ def _run_dream_locked(
         "sediment_purged_count": sediment_purged_count,
         "purged_pool_count": purged_pool_count,
         "care_signal_count": care_signal_count,
+        "auto_resolve_enabled": auto_resolve_stats["enabled"],
+        "auto_resolve_candidates": auto_resolve_stats["candidates"],
+        "auto_resolve_resolved": auto_resolve_stats["resolved"],
         "tokens": tokens,
     }
     summary = (
@@ -710,6 +765,12 @@ def _run_dream_locked(
         f" / 失败 {error_count}"
         + (f" / 沉淀指针清理 {sediment_purged_count}" if sediment_purged_count else "")
         + (f" / 出池归档 {purged_pool_count}" if purged_pool_count else "")
+        + (
+            f" / 待审超期处置 {auto_resolve_stats['resolved']}"
+            f"（候选 {auto_resolve_stats['candidates']}）"
+            if auto_resolve_stats["enabled"]
+            else f" / 待审超期候选 {auto_resolve_stats['candidates']}（观察态未处置）"
+        )
     )
     quarantine = _quarantine_summary(mem_conn)  # B313：灰区待复核提示
     rel_path = _write_report_md(cfg, date_label, _render_report_md(
@@ -739,6 +800,7 @@ def _run_dream_locked(
         "archived_count": archived_count,
         "signal_purged_count": signal_purged_count,
         "care_signal_count": care_signal_count,
+        "auto_resolve": auto_resolve_stats,
         "report_path": rel_path,
         "errors": errors,
         "stage_errors": stage_errors,

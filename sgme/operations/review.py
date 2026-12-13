@@ -352,11 +352,12 @@ def auto_resolve_expired(
     *,
     action: str | None = None,
     cfg: dict | None = None,
-) -> dict:
+    dry_run: bool = False,
+) -> OperationResult:
     """消化超期未处理的待审记忆（D21-22：不得自动升格为已确认）。
 
-    超期 = ``needs_review=1`` 且 ``created_at`` 早于 days 天前。处置二选一
-    （``action`` 显式传入 > ``l3_adjudicate.pending_evidence.expire_action``）：
+    超期 = ``needs_review=1`` **且 ``status='active'``** 且 ``created_at`` 早于 days 天前。
+    处置二选一（``action`` 显式传入 > ``l3_adjudicate.pending_evidence.expire_action``）：
 
     - ``low_weight``（默认）：转 ``inferred`` 低权注入——certainty='inferred'、
       priority 降到 ``low_weight_priority``（只降不升）、updated_at 续期、
@@ -371,9 +372,12 @@ def auto_resolve_expired(
         days: 超期天数阈值，默认 7。
         action: 显式处置动作（low_weight / discard）；None = 读配置。
         cfg: 全量配置（HTTP/MCP 传入；None = 出厂默认）。
+        dry_run: True = **只统计候选条数、不写库**（梦境灰度观察态用，2026-12-13）。
+            T-519 起梦境每日步骤以 ``dream.auto_resolve.enabled=False`` 调用它。
 
     Returns:
-        ``{"resolved", "action", "low_weight", "discarded"}``。
+        ``{"resolved", "candidates", "action", "low_weight", "discarded", "dry_run"}``。
+        ``candidates`` = 命中超期口径的行数（dry_run 时即「本该处置多少条」）。
 
     Raises:
         InvalidArgs: days < 1 或显式 action 非法。
@@ -383,11 +387,26 @@ def auto_resolve_expired(
     act, low_prio = _pending_evidence_settings(cfg, action)
 
     cutoff = _iso_days_ago(days)
+    # 2026-12-13（T-519 审查 R2）：只处置 status='active'。旧 SQL 只按
+    # needs_review+created_at 取行，实测超期 89 条里 12 条已是 rejected（软删待恢复），
+    # 对它们改 certainty/priority 会把「已删行」再动一遍、且不可还原。
     rows = conn.execute(
         "SELECT memory_id, notes, priority FROM memories "
-        "WHERE needs_review = 1 AND created_at < ?",
+        "WHERE needs_review = 1 AND status = 'active' AND created_at < ?",
         (cutoff,),
     ).fetchall()
+
+    if dry_run:
+        # 观察态：一条都不改。low_weight 不可精确还原（certainty/priority/updated_at
+        # 旧值不留痕、unreject 只恢复 status），首次上线先看分布再切。
+        return OperationResult.succeed({
+            "resolved": 0,
+            "candidates": len(rows),
+            "action": act,
+            "low_weight": 0,
+            "discarded": 0,
+            "dry_run": True,
+        })
 
     now = _now_iso()
     resolved = 0
@@ -438,9 +457,11 @@ def auto_resolve_expired(
     conn.commit()
     return OperationResult.succeed({
         "resolved": resolved,
+        "candidates": len(rows),
         "action": act,
         "low_weight": low_weight_n,
         "discarded": discarded_n,
+        "dry_run": False,
     })
 
 

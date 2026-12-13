@@ -473,3 +473,43 @@ class TestAutoResolveExpired:
         out = review.auto_resolve_expired(conn)
 
         assert out.ok is True and out.data["resolved"] == 1
+
+    def test_skips_rejected_rows(self, tmp_path):
+        """T-519 R2：只处置 status='active' —— 已软删的超期待审行不许再被动一次。
+
+        旧 SQL 只按 needs_review + created_at 取行，生产超期 89 条里 12 条已是
+        rejected；对它们改 certainty/priority 会把「已删行」再动一遍且不可还原。
+        """
+        conn = _make_conn(tmp_path)
+        _insert_memory(conn, "live", days_ago=8.0)
+        _insert_memory(conn, "gone", days_ago=8.0, status="rejected")
+
+        out = review.auto_resolve_expired(conn, days=7)
+
+        assert out.ok is True
+        assert out.data["resolved"] == 1
+        assert out.data["candidates"] == 1, "候选口径不含 rejected 行"
+        row = conn.execute(
+            "SELECT needs_review, certainty, status FROM memories WHERE memory_id='gone'"
+        ).fetchone()
+        assert row["needs_review"] == 1, "已软删行不得被消化"
+        assert row["status"] == "rejected"
+
+    def test_dry_run_counts_without_writing(self, tmp_path):
+        """T-519 观察态：dry_run=True 只报候选数，一行都不改。"""
+        conn = _make_conn(tmp_path)
+        _insert_memory(conn, "old1", days_ago=10.0)
+        _insert_memory(conn, "old2", days_ago=8.0)
+        _insert_memory(conn, "young", days_ago=6.0)
+
+        out = review.auto_resolve_expired(conn, days=7, dry_run=True)
+
+        assert out.ok is True
+        assert out.data["dry_run"] is True
+        assert out.data["candidates"] == 2
+        assert out.data["resolved"] == 0
+        still_pending = review.list_pending(conn).data["total"]
+        assert still_pending == 3, "观察态不得清任何 needs_review"
+        assert conn.execute(
+            "SELECT count(*) FROM memories WHERE notes LIKE '%PENDING_EVIDENCE%'"
+        ).fetchone()[0] == 0, "观察态不得写任何标记"

@@ -1185,6 +1185,11 @@ DEFAULT_DREAM_CONFIG = {
     "archive_days": 90,
     "report_dir": "data/reports/",
     "purge_expired": False,  # T-205 v0.4②：expired 出池归档（默认关，灰度）
+    # T-519（2026-12-13）：待审超期自动消化（D21-22）挂进梦境每日步骤的灰度开关。
+    # enabled=False（出厂）= **只统计不处置**（观察态）：算出超期候选条数、写日志与
+    # 日报，一行都不改。理由：low_weight 不可精确还原（certainty/priority/updated_at
+    # 旧值不留痕，unreject 只恢复 status），首次上线先看分布再切。
+    "auto_resolve": {"enabled": False},
     # T-473（V2.2 §6.0.5 / G-S1）：L1 沉淀指针按 ts 保留天数，与 raw 冷归档同节奏。
     # <=0 视为非法（DAO 拒绝清理全表），merge 时回退默认。
     "sediment_retention_days": 180,
@@ -2617,7 +2622,7 @@ def _merge_dream_config(user_cfg: dict | None) -> dict:
     - max_files / archive_days：正整数，否则回退默认
     - report_dir：str，否则回退默认
     """
-    base = dict(DEFAULT_DREAM_CONFIG)
+    base: dict[str, Any] = dict(DEFAULT_DREAM_CONFIG)
     if not isinstance(user_cfg, dict):
         return base
     if isinstance(user_cfg.get("enabled"), bool):
@@ -2640,6 +2645,13 @@ def _merge_dream_config(user_cfg: dict | None) -> dict:
         and user_cfg["sediment_retention_days"] > 0
     ):
         base["sediment_retention_days"] = user_cfg["sediment_retention_days"]
+    # T-519（2026-12-13）：auto_resolve.enabled 只认 bool；嵌套 dict 先拷贝再落，
+    # 否则会改到模块级 DEFAULT_DREAM_CONFIG 本身（浅拷贝陷阱）。
+    _ar = user_cfg.get("auto_resolve")
+    if isinstance(_ar, dict) and isinstance(_ar.get("enabled"), bool):
+        _dst = dict(base.get("auto_resolve") or {})
+        _dst["enabled"] = _ar["enabled"]
+        base["auto_resolve"] = _dst
     return base
 
 

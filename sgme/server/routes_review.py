@@ -137,9 +137,13 @@ def auto_resolve(
     Body：
     - ``days``（可选，默认 7）；
     - ``action``（可选，``low_weight`` / ``discard``；缺省读
-      ``l3_adjudicate.pending_evidence.expire_action``，出厂默认 low_weight）。
+      ``l3_adjudicate.pending_evidence.expire_action``，出厂默认 low_weight）；
+    - ``dry_run``（可选，默认 false；true = 只统计候选条数、不写库）。
 
-    梦境/定时任务也可调用。鉴权与待审队列其余端点同档。
+    只处置 ``status='active'`` 的超期行（已软删的不再动）。
+
+    梦境每日步骤也会调用本操作（T-519），但受 ``dream.auto_resolve.enabled``
+    控制，出厂默认关（关 = 观察态只统计）。鉴权与待审队列其余端点同档。
     """
     mem_conn: sqlite3.Connection = request.app.state.mem_conn
     b = body or {}
@@ -151,9 +155,17 @@ def auto_resolve(
     action = b.get("action")
     if action is not None and not isinstance(action, str):
         action = str(action)
+    # dry_run（T-519）：显式 true 时只统计候选条数、不写库——与梦境观察态同一机制，
+    # 运维想先看「本该处置多少条」时用。非 bool 输入按常见真值串解析，其余一律 False
+    # （默认 False = 与改造前行为完全一致）。
+    raw_dry = b.get("dry_run", False)
+    if isinstance(raw_dry, bool):
+        dry_run = raw_dry
+    else:
+        dry_run = str(raw_dry).strip().lower() in ("1", "true", "yes", "on")
     return run_operation(
         auto_resolve_operation, mem_conn, days=days,
-        action=action, cfg=request.app.state.cfg,
+        action=action, cfg=request.app.state.cfg, dry_run=dry_run,
     )
 
 

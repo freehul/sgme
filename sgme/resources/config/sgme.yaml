@@ -203,6 +203,11 @@ dream:
   report_dir: data/reports/
   # T-473：L1 沉淀指针保留天数（与 raw 冷归档同节奏；Dream 每轮清理）
   sediment_retention_days: 180
+  # T-519（2026-12-13）：待审超期自动消化（D21-22）挂进梦境每日步骤。
+  # enabled=false（出厂）= 观察态：只统计超期候选条数写日志与日报，一行不改。
+  # 置 true 后按 l3_adjudicate.pending_evidence.expire_action 处置（只碰 status=active）。
+  auto_resolve:
+    enabled: false
 ttl:
   # T-488 / §30.12（2026-12-03）：卡模式灰度总开关（默认关 = 现行行为不变）。
   # 开 = ① type_axis_days 整表切 §30.12（semantic 永久 / episodic 90 /
