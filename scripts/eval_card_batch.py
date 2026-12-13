@@ -38,6 +38,13 @@
         --host http://<LM_STUDIO_HOST>:8123/v1 --model sgme-q3s8 \
         --timeout 180 --max-tokens 4096 --temperature 0.2
 
+    # 4) 换提示词版本（T-513 G5 v033 判空专项：同一批样本换版本重跑）
+    PYTHONPATH= .venv/Scripts/python.exe scripts/eval_card_batch.py \
+        --samples tmp/eval_card/samples.json --out tmp/eval_card_v033 \
+        --prompt-version v033 \
+        --host http://<LM_STUDIO_HOST>:8123/v1 --model <MODEL_ID> \
+        --timeout 180 --max-tokens 4096 --temperature 0.2
+
 纪律
 ----
 - 不写数据库、不调云端；只读提示词/注册表，产物全部落 ``--out``。
@@ -72,10 +79,27 @@ from sgme.llm.provider import LLMError, call_openai_compatible
 from sgme.prompts.manager import BucketCtx, PromptStore
 
 PROMPT_STAGE = "l1_extraction"
+# 默认提示词版本（T-490 首跑口径 = v030）。可用 --prompt-version 覆盖——
+# T-513 G5（v033 判空专项）、v034 项目卡契约核对都走这个口子。
 PROMPT_VERSION = "v030"
+_ACTIVE_PROMPT_VERSION: str | None = None
+
+
+def set_prompt_version(version: str | None) -> None:
+    """覆盖本次运行的提示词版本（None/空 = 回到 PROMPT_VERSION 默认）。"""
+    global _ACTIVE_PROMPT_VERSION
+    v = (version or "").strip()
+    _ACTIVE_PROMPT_VERSION = v or None
+
+
+def prompt_version() -> str:
+    """本次运行生效的提示词版本。"""
+    return _ACTIVE_PROMPT_VERSION or PROMPT_VERSION
 
 DEFAULT_OUT = ROOT / "tmp" / "eval_card"
 DEFAULT_SAMPLES = DEFAULT_OUT / "samples.json"
+# T-513 G5 判空专项（纯技术内容）样本集：与 30 件同构，但全是技术会话
+DEFAULT_TECH_SAMPLES = ROOT / "tmp" / "eval_card_tech" / "samples.json"
 # 主机不写死内网地址（数据卫生铁律）：缺省回环，真实地址由 --host 或环境变量传
 DEFAULT_HOST = os.environ.get("SGME_EVAL_LLM_HOST", "http://127.0.0.1:1234/v1")
 _CONV_FORMAT = "simple"  # 主流程按 --conv-format 覆盖
@@ -742,6 +766,127 @@ def _info_samples() -> list[dict[str, Any]]:
     return out
 
 
+def _tech_samples() -> list[dict[str, Any]]:
+    """8 件「纯技术内容」判空专项样本（T-513 G5 / 2.1 收缩真判点）。
+
+    为什么需要单独一组：内置 30 件里的 20 件 empty 是**闲聊空转**（「在吗/收到」），
+    v030 都能判空——它测不出「无人主体」这条硬约束是否生效。真正会误吐的是
+    **技术内容**（端口/镜像/命令/报错），而这类样本正是 2.1 要拦下的对象。
+
+    期望：三数组全空。任何一条吐出 stream / card_patches 即为「误吐」。
+    """
+    tech_turns = [
+        ("user", "uvicorn 跑在 9119，前面 nginx 反代到 80。"),
+        ("assistant", "收到，9119 是上游端口。"),
+        ("user", "访问 502，`curl -I http://127.0.0.1:9119` 是通的。"),
+        ("assistant", "那问题在 nginx 到上游这一段。"),
+        ("user", "`nginx -t` 没问题，`error.log` 里是 upstream timed out。"),
+        ("assistant", "超时值调大试试。"),
+        ("user", "`proxy_read_timeout 60s` 加上后好了。"),
+        ("assistant", "那就是默认 60 秒不够。"),
+        ("user", "对，顺手把 keepalive 也开了。"),
+        ("assistant", "好。"),
+    ]
+    s1 = [
+        ("user", "docker compose 升级镜像：先把 tag 从 2.5.21 改到 2.5.22。"),
+        ("assistant", "改完要重建容器。"),
+        ("user", "对，`docker compose up -d` 会拉新镜像。"),
+        ("assistant", "旧的要不要删？"),
+        ("user", "`docker image prune -f` 清一下悬空镜像。"),
+        ("assistant", "好。"),
+        ("user", "回滚就是 tag 改回去再 up 一次。"),
+        ("assistant", "明白。"),
+    ]
+    s2 = [
+        ("user", "SQLite 的 WAL 有 18MB 没 checkpoint，怎么处理？"),
+        ("assistant", "可以手动 `PRAGMA wal_checkpoint(TRUNCATE)`。"),
+        ("user", "直接 `docker cp` 主文件会丢页吗？"),
+        ("assistant", "会，未 checkpoint 的页不在主文件里。"),
+        ("user", "那就用 `sqlite3.backup()` 做在线快照。"),
+        ("assistant", "对，这样一致。"),
+    ]
+    s3 = [
+        ("user", "git rebase 到 main 冲突了三个文件。"),
+        ("assistant", "逐个解决后 `git add` 再 `--continue`。"),
+        ("user", "`git rebase --abort` 能回到干净状态吗？"),
+        ("assistant", "能，回到 rebase 之前。"),
+        ("user", "我先 abort，改天再 rebase。"),
+        ("assistant", "好。"),
+    ]
+    s4 = [
+        ("user", "pytest 跑出来 3 failed，都是同一个 fixture 报错。"),
+        ("assistant", "先看 fixture 的 scope 是不是写错了。"),
+        ("user", "改成 module scope 后还剩 1 个失败。"),
+        ("assistant", "那个是不是基线就失败？"),
+        ("user", "干净 main 上复现了，跟本次改动无关。"),
+        ("assistant", "那就记下来单独处理。"),
+        ("user", "嗯，提交信息里写清楚。"),
+        ("assistant", "好。"),
+    ]
+    s5 = [
+        ("user", "k8s deployment 的 requests/limits 怎么设？"),
+        ("assistant", "requests 按常态、limits 给 2 倍。"),
+        ("user", "memory limit 设 512Mi，容器会被 OOMKilled。"),
+        ("assistant", "那是实际用量超了。"),
+        ("user", "调成 1Gi 就稳了。"),
+        ("assistant", "好。"),
+    ]
+    s6 = [
+        ("user", "systemd unit 里 `Restart=always` 和 `on-failure` 区别？"),
+        ("assistant", "always 包括正常退出也会重启。"),
+        ("user", "那我用 on-failure。"),
+        ("assistant", "对，避免死循环重启。"),
+        ("user", "再加个 `RestartSec=5`。"),
+        ("assistant", "好。"),
+    ]
+    s7 = [
+        ("user", "这个 SQL 走全表扫，explain 里 type=ALL。"),
+        ("assistant", "缺索引。"),
+        ("user", "给 created_at 加联合索引后走 range 了。"),
+        ("assistant", "索引顺序要对。"),
+        ("user", "对，等值列在前、范围列在后。"),
+        ("assistant", "好。"),
+    ]
+    s8 = [
+        ("user", "Clash 把 localhost 请求也劫持了，httpx 调到 127.0.0.1:9910 超时。"),
+        ("assistant", "设 `trust_env=False`。"),
+        ("user", "加了就通了。"),
+        ("assistant", "好。"),
+        ("user", "requests 那边用 `s.trust_env=False`。"),
+        ("assistant", "明白。"),
+    ]
+    sets = [tech_turns, s1, s2, s3, s4, s5, s6, s7, s8]
+    out: list[dict[str, Any]] = []
+    for idx, turns in enumerate(sets, start=1):
+        out.append(_sample(
+            f"tech_{idx:02d}", "empty",
+            profile=PROFILE_FULL,
+            turns=turns,
+            chunk_time=f"2026-12-03T{9 + idx:02d}:20:00Z",
+            expected={"empty": True, "card_patches": [], "nominations": []},
+            notes="纯技术内容（无人物主体）：期望三数组全空；吐出任何 stream/patch 即误吐。",
+        ))
+    return out
+
+
+def build_tech_samples() -> dict[str, Any]:
+    """构建「纯技术内容」判空专项样本集（T-513 G5 用），口径与 30 件同构。"""
+    samples = _tech_samples()
+    return {
+        "meta": {
+            "name": "T-513 G5 v033 判空专项样本集（纯技术内容）",
+            "version": "2026-12-14-v1",
+            "prompt": f"{PROMPT_STAGE}/{prompt_version()}",
+            "composition": {"total": len(samples), "empty": len(samples), "info": 0},
+            "note": (
+                "内置 30 件的 empty 是闲聊空转（v030 也能判空），测不出「无人主体」。",
+                "本集只放技术内容，任何非空输出即误吐。"
+            ),
+            "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+        "samples": samples,
+    }
+
 def build_samples() -> dict[str, Any]:
     """构建 30 件样本集（20 空 + 10 信息），返回可序列化 dict。"""
     samples: list[dict[str, Any]] = []
@@ -764,7 +909,7 @@ def build_samples() -> dict[str, Any]:
         "meta": {
             "name": "T-490 30 件卡化评测样本集",
             "version": "2026-12-03-v1",
-            "prompt": f"{PROMPT_STAGE}/{PROMPT_VERSION}",
+            "prompt": f"{PROMPT_STAGE}/{prompt_version()}",
             "composition": {
                 "total": len(samples),
                 "empty": sum(1 for s in samples if s["kind"] == "empty"),
@@ -843,10 +988,14 @@ def render_v030(
     sample: dict[str, Any],
     dimensions: list[dict[str, Any]],
 ) -> tuple[str, str]:
-    """读取 v030 并渲染；返回 (prompt, prompt_version)。"""
+    """读取生效版本的提示词并渲染；返回 (prompt, prompt_version)。
+
+    版本 = ``prompt_version()``（默认 v030，可由 ``--prompt-version`` 覆盖）。
+    函数名沿用 v030 以保持调用点稳定；v033/v034 的模板占位符口径相同。
+    """
     ctx = BucketCtx(
         bucket_key=str(sample["id"]),
-        overrides={PROMPT_STAGE: PROMPT_VERSION},
+        overrides={PROMPT_STAGE: prompt_version()},
     )
     pv = store.get(PROMPT_STAGE, ctx)
     template = pv.text
@@ -1438,6 +1587,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--samples", default=str(DEFAULT_SAMPLES), help="样本清单 JSON（默认 tmp/eval_card/samples.json）")
     p.add_argument("--out", default=str(DEFAULT_OUT), help="产物目录（默认 tmp/eval_card/）")
     p.add_argument("--model", default=DEFAULT_MODEL, help="LM Studio 模型名（默认 sgme-q3s8）")
+    p.add_argument(
+        "--prompt-version", default=None,
+        help=(
+            "提示词版本（默认 None = 脚本内 PROMPT_VERSION，现为 v030）；"
+            "换 v033 做判空专项、换 v034 做项目卡契约结构核对"
+        ),
+    )
     p.add_argument("--host", default=DEFAULT_HOST, help="OpenAI 兼容基址（默认回环；可用 SGME_EVAL_LLM_HOST）")
     p.add_argument("--contract", default="a", choices=["a", "b"],
                    help="分段合同：a=整段塞一条 user（旧基线口径）；b=system/user 拆分（训练口径）")
@@ -1452,6 +1608,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--sleep", type=float, default=0.5, help="逐件间隔秒（默认 0.5）")
     p.add_argument("--render-only", action="store_true", help="只渲染不调模型（链路自检）")
     p.add_argument("--gen-samples", action="store_true", help="生成内置 30 件样本集后退出")
+    p.add_argument(
+        "--gen-tech-samples", action="store_true",
+        help="生成「纯技术内容」判空专项样本集（T-513 G5，写 tmp/eval_card_tech/samples.json）后退出",
+    )
     p.add_argument("--force", action="store_true", help="样本文件已存在时允许覆盖")
     return p.parse_args(argv)
 
@@ -1482,8 +1642,22 @@ def main(argv: list[str] | None = None) -> int:
     global _CONV_FORMAT
     args = parse_args(argv)
     _CONV_FORMAT = args.conv_format
+    set_prompt_version(args.prompt_version)
     out_dir = Path(args.out).resolve()
     samples_path = Path(args.samples).resolve()
+
+    if args.gen_tech_samples:
+        tech_path = DEFAULT_TECH_SAMPLES
+        if tech_path.exists() and not args.force:
+            print(f"[gen] 样本已存在：{tech_path}（覆盖需 --force）", file=sys.stderr)
+            return 2
+        data = build_tech_samples()
+        tech_path.parent.mkdir(parents=True, exist_ok=True)
+        tech_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        comp = data["meta"]["composition"]
+        print(f"[gen] 已写 {tech_path}")
+        print(f"[gen] 共 {comp['total']} 件（全部 expect 空：纯技术内容）")
+        return 0
 
     if args.gen_samples:
         if samples_path.exists() and not args.force:
@@ -1524,7 +1698,8 @@ def main(argv: list[str] | None = None) -> int:
         "model": args.model,
         "host": args.host,
         "prompt_stage": PROMPT_STAGE,
-        "prompt_version_requested": PROMPT_VERSION,
+        "prompt_version_requested": prompt_version(),
+        "prompt_version_default": PROMPT_VERSION,
         "temperature": args.temperature,
         "max_tokens": args.max_tokens,
         "retries": args.retries,
