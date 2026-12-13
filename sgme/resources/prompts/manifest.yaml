@@ -213,6 +213,12 @@ versions:
     created_at: '2026-12-10T00:00:00Z'
     note: C2 项目卡契约（2026-12-10 起草，candidate）：基座 v033（原件不动，2.1 收缩灰度基线保持不变）。增量：① 顶层四数组 card_patches / stream / project_patches / nominations，四者必须同时存在；② 新增「三、project_patches」节——6 槽位（goal/stage/decisions/blockers/stack/next）、project_id 只能来自原文（取不到整条不输出）、只写项目状态不写事件、同项目同槽最多一条、value 恒为字符串（≤120 字，stack ≤60）；③ 显式 carve-out：项目状态是「无人主体一律空」硬约束的**唯一例外**，且不得改写成 stream/card_patches 绕过；④ 禁止项由「三」顺延为「四」，正例补一条带 project_patches 的示例。active 仍 v029，代码开关 refine.project_card.enabled 默认关。
     status: candidate
+  - version: v035
+    file: versions/l1_extraction/v035.txt
+    sha256: f71506bbe27d4449ae54fdbe92da32bbb9314279c1b248830ba5ad519c8a4481
+    created_at: '2026-12-14T00:00:00Z'
+    note: 判空专项迭代（2026-12-14 起草，candidate）：基座 v033（原件不动，v033 保持原样可复现）。增量 = 「主体判据正反例」追加三条**技术操作改写成人物事件**的反例（「用户调整 nginx 超时到 60s」「用户设置 trust_env=False」「用户跑了一遍全量测试」→ 空），针对实测残漏——v033 在纯技术判空 9 件上仍误吐 2/9，两条都是把技术操作写成 `episodic + scope=user` 绕开「无人主体一律空」。active 仍 v029。
+    status: candidate
   l1_research:
   - version: v001
     file: versions/l1_research/v001.txt
