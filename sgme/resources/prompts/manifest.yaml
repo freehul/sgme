@@ -219,6 +219,12 @@ versions:
     created_at: '2026-12-14T00:00:00Z'
     note: 判空专项迭代（2026-12-14 起草，candidate）：基座 v033（原件不动，v033 保持原样可复现）。增量 = 「主体判据正反例」追加三条**技术操作改写成人物事件**的反例（「用户调整 nginx 超时到 60s」「用户设置 trust_env=False」「用户跑了一遍全量测试」→ 空），针对实测残漏——v033 在纯技术判空 9 件上仍误吐 2/9，两条都是把技术操作写成 `episodic + scope=user` 绕开「无人主体一律空」。active 仍 v029。
     status: candidate
+  - version: v036
+    file: versions/l1_extraction/v036.txt
+    sha256: 39c83e130bb1f20e0df39a96aad604696f0f7e6f0604dc78eee2b96fac3bf47b
+    created_at: '2026-12-14T00:00:00Z'
+    note: episodic 边界收紧（2026-12-14 起草，candidate）：基座 v035（原件不动）。增量 = ① `episodic` 定义由「一次经历」改为「这个人自身的经历（状态/感受/生活/关系/身心；工作操作不算）」；② 新增「经历的边界」小节——三条反例（WorkBuddy 同步 / T-149~T-152 完成 / 技术观点总结）+ 两条正例（绿萝浇水 / 赶上线撑不住）+ **可泛化判据（删掉技术名词后是否仍在说这个人）**。动因：G2 冒烟实测 30 份真实会话落库 117 条中个人向个位数，其余是「用户执行了某操作」型工作流水，规则闸判 memory/episodic_bound 放行。active 仍 v029。
+    status: candidate
   l1_research:
   - version: v001
     file: versions/l1_research/v001.txt

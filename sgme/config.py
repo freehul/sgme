@@ -921,6 +921,10 @@ DEFAULT_REFINE_CONFIG = {
         # kind=skill 不写 skill_nominations 指针、kind=wiki 不写 wiki_pages 草稿。
         # True = 恢复 T-489 波次 3 落库行为（灰度回退通道，仅显式开启时生效）。
         "persist_nominations": False,
+        # 2026-12-14：卡片通道提示词版本覆盖。空串 = 用代码钉版
+        # （`l2_extraction.CARD_CONTRACT_PROMPT_VERSION`，现 v030）；显式写 v036
+        # 等候选版本才能在灰度里真正换提示词（此前配置对它零作用）。
+        "prompt_version": "",
     },
     # 项目卡自动写入通道（D-100 / T-516 C2，2026-12-10）：v034 的 project_patches →
     # project_cards（一项目一卡）。**独立于 card_contract 的第二道闸**：卡片契约灰度开、
@@ -2482,6 +2486,11 @@ def _merge_refine_config(user_cfg: dict | None) -> dict:
         # 绝不因配置写错而把落库静默打开（fail-closed）。
         if isinstance(cc.get("persist_nominations"), bool):
             dst_cc["persist_nominations"] = cc["persist_nominations"]
+        # 2026-12-14（G2 冒烟发现）：卡片通道此前**只能**用代码常量 CARD_CONTRACT_PROMPT_VERSION，
+        # 配置里的 local_model.prompt_version 对它零作用——v033/v035/v036 根本无法灰度上线。
+        # 这里放一个显式覆盖口：空串/缺省 = 继续用代码钉版（旧行为零变化）。
+        if isinstance(cc.get("prompt_version"), str):
+            dst_cc["prompt_version"] = cc["prompt_version"].strip()
         base["card_contract"] = dst_cc
     # 项目卡自动写入开关（D-100 / T-516 C2，2026-12-10）：与 card_contract 同款嵌套灰度段。
     # 缺段/非法值一律按默认（关），不静默沿用用户乱写的值。

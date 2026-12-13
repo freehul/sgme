@@ -1586,19 +1586,48 @@ def _tag_chunk_ts(memories: list[dict], ts: str | None) -> None:
 
 # ---------- §30 第 2 步：v030 卡片化写入契约（2026-12-03） ----------
 
-#: 契约通道固定钉用的提示词版本（v030 登记为 candidate，manifest active 仍 v029）。
+#: 契约通道**缺省**钉用的提示词版本（v030 登记为 candidate，manifest active 仍 v029）。
+#: 2026-12-14：允许 `refine.card_contract.prompt_version` 覆盖（见 card_contract_prompt_version），
+#: 否则 v033/v035/v036 这批候选在任何环境下都换不上去。
 CARD_CONTRACT_PROMPT_VERSION = "v030"
 
 
-def _card_contract_bucket_ctx(bucket_ctx: BucketCtx | None) -> BucketCtx:
-    """复制调用方上下文并叠加 v030 钉版（**绝不就地改**传入的 overrides 对象）。
+def card_contract_prompt_version(refine_cfg: dict | None = None) -> str:
+    """卡片通道生效的提示词版本：配置覆盖优先，缺省回落到代码钉版。
 
-    契约通道要求输出三数组结构，只能配 v030 模板；A/B / 本地档钉版等既有语义
+    Args:
+        refine_cfg: ``cfg["refine"]`` 段（不是整份 cfg）。
+
+    Returns:
+        版本号字符串（如 ``v030`` / ``v036``）。空串、非 str、缺段一律回落，
+        保证旧配置行为字节不变。
+    """
+    cc = (refine_cfg or {}).get("card_contract") if isinstance(refine_cfg, dict) else None
+    if isinstance(cc, dict):
+        raw = cc.get("prompt_version")
+        if isinstance(raw, str):
+            v = raw.strip()
+            if v:
+                return v
+    return CARD_CONTRACT_PROMPT_VERSION
+
+
+def _card_contract_bucket_ctx(
+    bucket_ctx: BucketCtx | None,
+    version: str | None = None,
+) -> BucketCtx:
+    """复制调用方上下文并叠加卡片契约钉版（**绝不就地改**传入的 overrides 对象）。
+
+    契约通道要求输出三数组结构，只能配契约模板；A/B / 本地档钉版等既有语义
     在副本上保留，仅覆盖 ``l1_extraction`` 一项。
+
+    version: 生效版本（缺省 = ``CARD_CONTRACT_PROMPT_VERSION``）；由
+    :func:`card_contract_prompt_version` 从 ``refine.card_contract.prompt_version``
+    解析后传入，支持灰度换版。
     """
     base = bucket_ctx or BucketCtx()
     overrides = dict(base.overrides or {})
-    overrides["l1_extraction"] = CARD_CONTRACT_PROMPT_VERSION
+    overrides["l1_extraction"] = (version or CARD_CONTRACT_PROMPT_VERSION)
     return BucketCtx(bucket_key=base.bucket_key, overrides=overrides)
 
 
@@ -2282,7 +2311,13 @@ def _extract_memories_chunk(
     # 开关关 → 原 bucket_ctx 原样使用，现 v029 链路零变化。
     cc_enabled = bool(card_contract_enabled)
     cc_refine_cfg = _resolve_refine_cfg(llm_cfg, refine_cfg) if cc_enabled else None
-    prompt_ctx = _card_contract_bucket_ctx(bucket_ctx) if cc_enabled else bucket_ctx
+    prompt_ctx = (
+        _card_contract_bucket_ctx(
+            bucket_ctx, card_contract_prompt_version(_resolve_refine_cfg(llm_cfg, refine_cfg)),
+        )
+        if cc_enabled
+        else bucket_ctx
+    )
     pv = PromptStore().get("l1_extraction", prompt_ctx)
     prompt = _render_extraction_text(pv.text, conversation, dimensions, sunk_refs_text, chunk_time=chunk_time)
     # D-80（2026-11-06）：块级缓存——同 (prompt 全文 + 模型链) 直接复用，零 LLM 调用。

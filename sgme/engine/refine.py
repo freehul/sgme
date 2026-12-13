@@ -894,7 +894,7 @@ def refine_file(
     # manifest active；仅在本次提炼按 overrides 钉用）。显式钉了别的版本时本处
     # 不覆盖，但 l2_extraction 侧为契约一致性仍会强制 v030（契约只能配 v030）。
     if card_contract_enabled and "l1_extraction" not in prompt_overrides:
-        prompt_overrides["l1_extraction"] = l2_extraction.CARD_CONTRACT_PROMPT_VERSION
+        prompt_overrides["l1_extraction"] = l2_extraction.card_contract_prompt_version(refine_cfg)
     bucket_ctx = BucketCtx(bucket_key=file_id, overrides=prompt_overrides)
     # T-447①（2026-12-02）：按链首 provider context_window + 当前钉版提示词体积
     # 配平块长（只降不升）。16K ctx + v026（≈10.4k token）下 8K 块会 panic；

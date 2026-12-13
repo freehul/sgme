@@ -952,11 +952,11 @@ def _persist_card_contract(
         # 记账失败只 WARNING——审计面不阻塞落库。
         try:
             from sgme.data.refine_dao import RefineRunRecorder
-            from sgme.engine.l2_extraction import CARD_CONTRACT_PROMPT_VERSION
+            from sgme.engine.l2_extraction import card_contract_prompt_version
 
             gate_run_id = RefineRunRecorder.start(
                 mem_conn, file_id=file_id, stage="card_contract_gate",
-                version=CARD_CONTRACT_PROMPT_VERSION, variant=None,
+                version=card_contract_prompt_version(cfg.get("refine")), variant=None,
                 provider="card_gate", bucket_key=file_id,
             )
         except Exception as e:  # noqa: BLE001——记账是观测面，失败不阻断落库
