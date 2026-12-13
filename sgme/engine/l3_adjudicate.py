@@ -1823,6 +1823,11 @@ def _store_memory(
         updated_at=new_mem.get("updated_at"),
         prompt_version=prompt_version,
         occurred_at=new_mem.get("occurred_at"),
+        # D-43 闸门 A（2026-12-13 修复）：主裁决路径必须传 valid_to——此前只有
+        # L1.5 降级直存那条路径传（pipeline.py:442），本入口（覆盖 5 个调用点：
+        # update/merge/pending_evidence/正常 store）漏传，导致生产 valid_to 全表
+        # 0 命中、闸门 A 自建列起从未生效（断言只查降级路径那句字符串 → 假绿）。
+        valid_to=new_mem.get("valid_to"),
         facts=new_mem.get("facts"),
         # 2.0（2026-10-31）：三轴/路由/七值类型/feeling/trait/needs_review 等
         # 由解析层算出，落库必须一并写入——此前这些字段在 INSERT 时被整体丢弃

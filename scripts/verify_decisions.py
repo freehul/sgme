@@ -536,7 +536,11 @@ def _(self):
     r.append(("modality 列已建", *has("db", '"modality"')))
     r.append(("解析层读模型 modality", *has("l2_extract", 'fact.get("modality")')))
     r.append(("valid_to 有写入点（闸门 A 输入）", *has("l2_extract", "_valid_to_for")))
-    r.append(("落库路径传 valid_to", *has("pipeline", 'valid_to=m.get("valid_to")')))
+    r.append(("落库路径传 valid_to（降级直存）", *has("pipeline", 'valid_to=m.get("valid_to")')))
+    # 2026-12-13：主裁决入口（_store_memory，覆盖 5 个调用点）此前漏传，只查降级
+    # 直存那句字符串会让本条恒绿。多分支落库的应传点数 = 入口数，缺一条即报红。
+    r.append(("落库路径传 valid_to（主裁决入口）",
+              *has("l3_adjudicate", 'valid_to=new_mem.get("valid_to")')))
     return r
 
 
