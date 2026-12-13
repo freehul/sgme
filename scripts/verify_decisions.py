@@ -546,6 +546,10 @@ def _(self):
     # 于是「没有有效期的计划」照样以 confirmed 长期在役。断言必须能指到那个降级点。
     r.append(("planned 给不出 valid_to → 降级 inferred",
               *has("l2_extract", "_certainty_for")))
+    # 存量：valid_to 直到 2026-12-13 才有写入点，历史 planned/wished 全空。补齐工具
+    # 必须留着（默认 dry-run、拒绝生产路径、notes 留原值），否则新人只会想到手写 SQL。
+    r.append(("D-43 存量补齐工具（dry-run 默认 + 护栏）",
+              *exists("scripts/backfill_d43_valid_to.py")))
     return r
 
 
