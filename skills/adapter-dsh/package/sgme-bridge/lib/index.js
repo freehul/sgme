@@ -1075,7 +1075,7 @@ function toL0(messages) {
 	return blocks.join("\n\n") + "\n";
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-error@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-error/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-error@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-error/lib/index.js
 /**
 * Harness error base with a stable machine-routable code and chained cause.
 * Package errors extend it so tool results and replay can retain failure class.
@@ -1097,7 +1097,7 @@ var HarnessError = class extends Error {
 	}
 };
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-util-values@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-util-values/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-util-values@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-util-values/lib/index.js
 /**
 * Lazily scanned view of one JSON object's top-level fields, built from text
 * that may still be streaming or from an already parsed object. Nothing is
@@ -1774,7 +1774,7 @@ function deepFreeze(value) {
 	return value;
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-typert-protocol@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0_@deepseek-ai+dsh-_69a4d297c3e624255b99a68e4c90ea98/node_modules/@deepseek-ai/dsh-typert-protocol/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-typert-protocol@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0_@deepseek-ai+dsh-_5a1219beca81dd051a379af9e5a65967/node_modules/@deepseek-ai/dsh-typert-protocol/lib/index.js
 /** The one Remote failure class shared by owners, the Gateway, and consumers. */
 /**
 * One Remote call failure: a `HarnessError` carrying its stable code and typed
@@ -1957,7 +1957,7 @@ function validateName(subject, value) {
 	if (!isTypertRemoteSegment(value)) throw new TypeError(`typert-protocol: ${subject} must contain only RPC endpoint segment characters`);
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-util-crypto@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-util-crypto/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-util-crypto@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-util-crypto/lib/index.js
 /**
 * Random v4 UUID, minted from `crypto.getRandomValues`.
 * @returns the UUID string.
@@ -1970,7 +1970,7 @@ function randomUUID() {
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-brand@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-brand/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-brand@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-brand/lib/index.js
 /**
 * Duplicate-install-safe nominal primitive helpers.
 *
@@ -2880,11 +2880,11 @@ defineMethod("transform", [
 	"preserve"
 ], ({ inner }, isInner) => inner.toString(isInner));
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-timeout@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-timeout/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-timeout@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-timeout/lib/index.js
 /** Largest delay Node schedules without clamping it to one millisecond. */
 const MAX_TIMER_DELAY_MS = 2147483647;
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-llm@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0_@deepseek-ai+dsh-error@0.3.0-rc.1_@deepseek-ai+cordis@4.2.0_/node_modules/@deepseek-ai/dsh-llm/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-llm@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0_@deepseek-ai+dsh-error@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0_/node_modules/@deepseek-ai/dsh-llm/lib/index.js
 /**
 * LLM failure codes and helpers over the shared Harness error base. The base
 * class lives in `@deepseek-ai/dsh-error` and is re-exported here, so both
