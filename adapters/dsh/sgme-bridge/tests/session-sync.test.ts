@@ -461,3 +461,43 @@ describe('session identity（turn/start header）', () => {
     }))
   })
 })
+
+// ---------- T-526 运行期降级保护 ----------
+
+describe('session-sync 运行期降级保护（T-526）', () => {
+  it('session/event 负载异常：handler 不抛出、warn 降级，后续有效事件仍可落盘', async () => {
+    const client = makeMockClient()
+    const ctx = makeMockCtx()
+    registerSessionSync(ctx, client, { agentId: 'dsh', syncOnTurnEnd: true, turnBatchSize: 1 })
+    const badEvent = new Proxy({ type: 'user/message' }, {
+      get(target, prop, receiver) {
+        if (prop === 'data') throw new Error('event data shape changed')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    expect(() => ctx.handlerRef.current!(badEvent as any)).not.toThrow()
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('[SGME session-sync] 事件处理降级: event data shape changed'))
+
+    ctx.handlerRef.current!(turnStartEvent(1000))
+    ctx.handlerRef.current!(userMessageEvent(1100, '仍可记录'))
+    ctx.handlerRef.current!(turnEndEvent(2000))
+    await flushMicrotasks()
+    expect(client.append).toHaveBeenCalledTimes(1)
+    const call = (client.append as ReturnType<typeof vi.fn>).mock.calls[0]![0] as { content: string }
+    expect(call.content).toContain('仍可记录')
+  })
+
+  it('turn/start 身份载荷异常：不向外抛、warn 身份解析降级', () => {
+    const client = makeMockClient()
+    const ctx = makeMockCtx()
+    registerSessionSync(ctx, client, { agentId: 'dsh', syncOnTurnEnd: true, turnBatchSize: 1 })
+    const bad = new Proxy({}, {
+      get(_target, prop) {
+        if (prop === 'agent') throw new Error('identity payload changed')
+        return undefined
+      },
+    })
+    expect(() => ctx.handlers['turn/start']!(bad)).not.toThrow()
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('[SGME session-sync] 会话身份解析降级: identity payload changed'))
+  })
+})

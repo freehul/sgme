@@ -35,30 +35,34 @@ interface CommandInvocation {
 //#region src/index.d.ts
 declare const name = "dsh-sgme";
 declare const inject: string[];
+type Cleanup = () => void;
+interface HostCommands {
+  register: (definition: {
+    name: string;
+    description: string;
+    handler: (invocation: CommandInvocation) => Promise<CommandResult>;
+  }) => () => void;
+}
+interface HostSystemPrompt {
+  section: (section: {
+    name: string;
+    order: number;
+    text: string | ((context: Record<string, unknown>) => string);
+  }) => () => void;
+}
 interface CordisContext {
   logger: (name: string) => {
     info: (msg: string) => void;
     warn: (msg: string) => void;
   };
-  effect: (fn: () => () => void, label?: string) => void;
+  effect: (fn: () => void | Cleanup | Promise<void | Cleanup>, label?: string) => unknown;
   on: (event: string, handler: (...args: any[]) => any) => () => void;
-  systemPrompt: {
-    section: (section: {
-      name: string;
-      order: number;
-      text: string | ((context: Record<string, unknown>) => string);
-    }) => () => void;
-  };
-  tools: {
+  inject?: (services: string[], callback: (scope: CordisContext) => void) => unknown;
+  systemPrompt?: HostSystemPrompt;
+  tools?: {
     register: (tool: ToolDefinition) => () => void;
   };
-  commands: {
-    register: (definition: {
-      name: string;
-      description: string;
-      handler: (invocation: CommandInvocation) => Promise<CommandResult>;
-    }) => () => void;
-  };
+  commands?: HostCommands;
 }
 /** 插件配置（由 cordis.yml 的 config 注入，install.py 写入 .env 后 dsh 加载）。 */
 interface Config {
@@ -85,12 +89,12 @@ declare const Config: Schema<Config>;
  *
  * 拼装 5 类能力：
  * 1. sgmeClient — HTTP 客户端（其他能力共享）
- * 2. tools — memory_search + wiki_search 工具注册
+ * 2. tools — memory_search + wiki_search 工具注册（核心，必需）
  * 3. context — 画像首步注入（agent/pre-step 拦截）
- * 4. commands — /sgme 综合检索命令
- * 5. sessionSync — turn/end 会话入库
+ * 4. commands — /sgme 综合检索命令（可选子作用域）
+ * 5. systemPrompt + sessionSync — 规则/协议 section 与会话入库
  *
- * 故障隔离：所有 SGME 调用失败只 log，绝不阻塞 dsh 主循环。
+ * T-526 故障隔离：契约自检按面独立降级；SGME 调用失败只 log，绝不阻塞 dsh 主循环。
  */
 declare function apply(ctx: CordisContext, config: Config): void;
 //#endregion

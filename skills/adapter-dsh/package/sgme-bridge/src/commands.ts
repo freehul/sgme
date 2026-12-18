@@ -136,8 +136,8 @@ export function registerSgmeCommand(
   },
   client: SgmeClient,
   config: CommandConfig,
-): void {
-  ctx.commands.register({
+): () => void {
+  return ctx.commands.register({
     name: 'sgme',
     description: 'SGME 状态/检索（无参数或 status = 连接自检；<关键词> = 记忆+知识库检索）',
     async handler(invocation) {

@@ -251,29 +251,33 @@ export function registerSessionSync(
     currentTurnMessages = []
   }
 
-  // 统一事件处理器
+  // 统一事件处理器（T-526：运行期负载形状变化只降级本监听器，不向 Cordis 派发方抛）
   const handler = (...args: unknown[]): void => {
-    const event = pickEvent(args)
-    if (!event?.type) return
+    try {
+      const event = pickEvent(args)
+      if (!event?.type) return
 
-    switch (event.type) {
-      case 'turn/start':
-        handleTurnStart(event)
-        return
-      case 'user/message':
-        handleUserMessage(event)
-        return
-      case 'assistant/message':
-        handleAssistantMessage(event)
-        return
-      case 'tool/result':
-        handleToolResult(event)
-        return
-      case 'turn/end':
-        handleTurnEnd(event)
-        return
-      default:
-        return
+      switch (event.type) {
+        case 'turn/start':
+          handleTurnStart(event)
+          return
+        case 'user/message':
+          handleUserMessage(event)
+          return
+        case 'assistant/message':
+          handleAssistantMessage(event)
+          return
+        case 'tool/result':
+          handleToolResult(event)
+          return
+        case 'turn/end':
+          handleTurnEnd(event)
+          return
+        default:
+          return
+      }
+    } catch (e) {
+      ctx.logger.warn(`[SGME session-sync] 事件处理降级: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
 
@@ -282,11 +286,15 @@ export function registerSessionSync(
   // 额外监听 turn/start hook：session/event 流不带会话 header，只有 hook 载荷带；
   // 用它把 session_key 绑定到真实会话 id，避免长驻进程内多会话混写（2026-11-13 修）。
   const disposeIdentity = ctx.on('turn/start', (...args: unknown[]) => {
-    const id = pickSessionIdentity(args)
-    if (!id) return
-    if (sessionIdentity !== id) {
-      sessionIdentity = id
-      sessionKey = normalizeSessionIdentity(id)
+    try {
+      const id = pickSessionIdentity(args)
+      if (!id) return
+      if (sessionIdentity !== id) {
+        sessionIdentity = id
+        sessionKey = normalizeSessionIdentity(id)
+      }
+    } catch (e) {
+      ctx.logger.warn(`[SGME session-sync] 会话身份解析降级: ${e instanceof Error ? e.message : String(e)}`)
     }
   })
   ctx.logger.info('[SGME session-sync] 已注册 v1.1 累积式同步监听（user/assistant/tool/turn）')

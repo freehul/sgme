@@ -1075,7 +1075,7 @@ function toL0(messages) {
 	return blocks.join("\n\n") + "\n";
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-error@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-error/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-error@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1/node_modules/@deepseek-ai/dsh-error/lib/index.js
 /**
 * Harness error base with a stable machine-routable code and chained cause.
 * Package errors extend it so tool results and replay can retain failure class.
@@ -1097,7 +1097,7 @@ var HarnessError = class extends Error {
 	}
 };
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-util-values@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-util-values/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-util-values@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1/node_modules/@deepseek-ai/dsh-util-values/lib/index.js
 /**
 * Lazily scanned view of one JSON object's top-level fields, built from text
 * that may still be streaming or from an already parsed object. Nothing is
@@ -1774,7 +1774,7 @@ function deepFreeze(value) {
 	return value;
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-typert-protocol@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0_@deepseek-ai+dsh-_5a1219beca81dd051a379af9e5a65967/node_modules/@deepseek-ai/dsh-typert-protocol/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-typert-protocol@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1_@deepseek-ai+dsh-_753bc55e35846aeb95840a51ccc6d8e8/node_modules/@deepseek-ai/dsh-typert-protocol/lib/index.js
 /** The one Remote failure class shared by owners, the Gateway, and consumers. */
 /**
 * One Remote call failure: a `HarnessError` carrying its stable code and typed
@@ -1957,7 +1957,7 @@ function validateName(subject, value) {
 	if (!isTypertRemoteSegment(value)) throw new TypeError(`typert-protocol: ${subject} must contain only RPC endpoint segment characters`);
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-util-crypto@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-util-crypto/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-util-crypto@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1/node_modules/@deepseek-ai/dsh-util-crypto/lib/index.js
 /**
 * Random v4 UUID, minted from `crypto.getRandomValues`.
 * @returns the UUID string.
@@ -1970,7 +1970,7 @@ function randomUUID() {
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-brand@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-brand/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-brand@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1/node_modules/@deepseek-ai/dsh-brand/lib/index.js
 /**
 * Duplicate-install-safe nominal primitive helpers.
 *
@@ -1993,7 +1993,7 @@ function brandString(value) {
 	return value;
 }
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+cosmokit@1.10.0/node_modules/@deepseek-ai/cosmokit/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+cosmokit@1.10.1/node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
 function isNullable(value) {
 	return value === null || value === void 0;
@@ -2247,7 +2247,7 @@ var Time;
 	Time.template = template;
 })(Time || (Time = {}));
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+schemastery@3.20.0/node_modules/@deepseek-ai/schemastery/lib/index.mjs
+//#region node_modules/.pnpm/@deepseek-ai+schemastery@3.20.1/node_modules/@deepseek-ai/schemastery/lib/index.mjs
 const kSchema = Symbol.for("schemastery");
 const kValidationError = Symbol.for("ValidationError");
 globalThis.__schemastery_index__ ??= 0;
@@ -2880,11 +2880,11 @@ defineMethod("transform", [
 	"preserve"
 ], ({ inner }, isInner) => inner.toString(isInner));
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-timeout@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0/node_modules/@deepseek-ai/dsh-timeout/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-timeout@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1/node_modules/@deepseek-ai/dsh-timeout/lib/index.js
 /** Largest delay Node schedules without clamping it to one millisecond. */
 const MAX_TIMER_DELAY_MS = 2147483647;
 //#endregion
-//#region node_modules/.pnpm/@deepseek-ai+dsh-llm@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0_@deepseek-ai+dsh-error@0.3.0-rc.2_@deepseek-ai+cordis@4.2.0_/node_modules/@deepseek-ai/dsh-llm/lib/index.js
+//#region node_modules/.pnpm/@deepseek-ai+dsh-llm@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1_@deepseek-ai+dsh-error@0.3.0-rc.4_@deepseek-ai+cordis@4.2.1_/node_modules/@deepseek-ai/dsh-llm/lib/index.js
 /**
 * LLM failure codes and helpers over the shared Harness error base. The base
 * class lives in `@deepseek-ai/dsh-error` and is re-exported here, so both
@@ -3135,7 +3135,7 @@ function normalizeLlmFailure(value) {
 	const carried = ownFailureSnapshot(error);
 	if (carried !== void 0 && carried.code === ownErrorCode(error)) return carried;
 	return Object.freeze({
-		message: errorMessage(error),
+		message: errorMessage$1(error),
 		code: harnessErrorCode(error)
 	});
 }
@@ -3191,7 +3191,7 @@ function failureSnapshot(value) {
 	}
 }
 /** Read an SDK error message without letting an accessor replace the primary failure. */
-function errorMessage(error) {
+function errorMessage$1(error) {
 	let message;
 	try {
 		message = error.message;
@@ -4463,130 +4463,139 @@ function registerContextInjection(ctx, client, config) {
 	const handler = async (payload, next) => {
 		const decision = await next();
 		if (decision.kind === "reject") return decision;
-		const unnotified = config.eventSubscriber?.unnotifiedEvents() ?? [];
-		if (unnotified.length && injected) {
-			const level = await ensureCareLevel();
-			const notified = filterEventsByNotifyTypes(filterEventsByCareLevel(unnotified, level), config.eventNotifyTypes);
-			const evText = buildEventNoticeText(notified, config.eventNotifyTypes);
-			if (evText) {
-				const evMsg = createUserMessage({
+		try {
+			const unnotified = config.eventSubscriber?.unnotifiedEvents() ?? [];
+			if (unnotified.length && injected) {
+				const level = await ensureCareLevel();
+				const notified = filterEventsByNotifyTypes(filterEventsByCareLevel(unnotified, level), config.eventNotifyTypes);
+				const evText = buildEventNoticeText(notified, config.eventNotifyTypes);
+				if (evText) {
+					const evMsg = createUserMessage({
+						content: [{
+							type: "text",
+							text: evText
+						}],
+						source: { kind: "dsh-sgme" }
+					});
+					if (!decision.messages.some((m) => sameContextPayload(m, evMsg))) {
+						ctx.logger.info(`[SGME 事件提醒] 注入 ${notified.length} 条（care_level=${level}，step ${payload.step}）`);
+						config.eventSubscriber?.markNotified(unnotified.map((e) => e.event_id));
+						return {
+							kind: "enter",
+							messages: [evMsg, ...decision.messages]
+						};
+					}
+				} else config.eventSubscriber?.markNotified(unnotified.map((e) => e.event_id));
+			}
+			if (injected && !coldRepaired) {
+				const history = buildColdRepairHistory(payload.messages ?? []);
+				const lastUserText = [...history].reverse().find((m) => m.role === "user")?.content ?? "";
+				if (lastUserText && lastUserText !== coldProbeUserText && looksLikeColdStart(history)) {
+					coldProbeUserText = lastUserText;
+					try {
+						const hint = extractColdstartRepairHint(await client.inject({
+							profile: config.injectMode,
+							history,
+							already_repaired: coldRepaired
+						}));
+						if (hint) {
+							coldRepaired = true;
+							const repairMsg = createUserMessage({
+								content: [{
+									type: "text",
+									text: hint
+								}],
+								source: { kind: "dsh-sgme" }
+							});
+							if (!decision.messages.some((m) => sameContextPayload(m, repairMsg))) {
+								ctx.logger.info(`[SGME 冷场修复] 已注入修补提示（step ${payload.step}）`);
+								return {
+									kind: "enter",
+									messages: [...decision.messages, repairMsg]
+								};
+							}
+						}
+					} catch (e) {
+						ctx.logger.warn(`[SGME 冷场修复失败] ${e instanceof Error ? e.message : String(e)}`);
+					}
+				}
+			}
+			if (injected && pendingRoleUpdate) {
+				const roleMsg = createUserMessage({
 					content: [{
 						type: "text",
-						text: evText
+						text: pendingRoleUpdate
 					}],
 					source: { kind: "dsh-sgme" }
 				});
-				if (!decision.messages.some((m) => sameContextPayload(m, evMsg))) {
-					ctx.logger.info(`[SGME 事件提醒] 注入 ${notified.length} 条（care_level=${level}，step ${payload.step}）`);
-					config.eventSubscriber?.markNotified(unnotified.map((e) => e.event_id));
+				pendingRoleUpdate = null;
+				if (!decision.messages.some((m) => sameContextPayload(m, roleMsg))) {
+					ctx.logger.info("[SGME 角色切换] 已注入新角色人设");
 					return {
 						kind: "enter",
-						messages: [evMsg, ...decision.messages]
+						messages: [...decision.messages, roleMsg]
 					};
 				}
-			} else config.eventSubscriber?.markNotified(unnotified.map((e) => e.event_id));
-		}
-		if (injected && !coldRepaired) {
-			const history = buildColdRepairHistory(payload.messages ?? []);
-			const lastUserText = [...history].reverse().find((m) => m.role === "user")?.content ?? "";
-			if (lastUserText && lastUserText !== coldProbeUserText && looksLikeColdStart(history)) {
-				coldProbeUserText = lastUserText;
-				try {
-					const hint = extractColdstartRepairHint(await client.inject({
-						profile: config.injectMode,
-						history,
-						already_repaired: coldRepaired
-					}));
-					if (hint) {
-						coldRepaired = true;
-						const repairMsg = createUserMessage({
-							content: [{
-								type: "text",
-								text: hint
-							}],
-							source: { kind: "dsh-sgme" }
-						});
-						if (!decision.messages.some((m) => sameContextPayload(m, repairMsg))) {
-							ctx.logger.info(`[SGME 冷场修复] 已注入修补提示（step ${payload.step}）`);
-							return {
-								kind: "enter",
-								messages: [...decision.messages, repairMsg]
-							};
-						}
-					}
-				} catch (e) {
-					ctx.logger.warn(`[SGME 冷场修复失败] ${e instanceof Error ? e.message : String(e)}`);
-				}
 			}
-		}
-		if (injected && pendingRoleUpdate) {
-			const roleMsg = createUserMessage({
+			if (injected) return decision;
+			if (payload.step !== 1) return decision;
+			const projectHint = config.projectHint || process.env.SGME_PROJECT_HINT || (payload.agent?.session?.header?.cwd ? payload.agent.session.header.cwd.split(/[\\/]/).filter(Boolean).pop() : void 0);
+			if (fetching) try {
+				await fetching;
+			} catch {}
+			if (!profileCache) try {
+				const [profile, related] = await Promise.all([client.inject({ profile: config.injectMode }), projectHint ? client.search({
+					query: projectHint,
+					scopes: ["memory"],
+					limit: config.searchLimit
+				}) : Promise.resolve(null)]);
+				const text = buildInjectionText(profile, related);
+				if (text) profileCache = {
+					text,
+					ts: Date.now()
+				};
+			} catch (e) {
+				ctx.logger.warn(`[SGME 画像注入失败] ${e instanceof Error ? e.message : String(e)}`);
+				return decision;
+			}
+			if (!profileCache) return decision;
+			if (roleEnabled && !roleCache) await fetchRole();
+			injected = true;
+			const unnotifiedFirstTurn = config.eventSubscriber?.unnotifiedEvents() ?? [];
+			const noticedFirstTurn = filterEventsByNotifyTypes(filterEventsByCareLevel(unnotifiedFirstTurn, unnotifiedFirstTurn.length ? await ensureCareLevel() : "session"), config.eventNotifyTypes);
+			const firstTurnNotice = noticedFirstTurn.length ? buildEventNoticeText(noticedFirstTurn, config.eventNotifyTypes) : "";
+			let injectText = firstTurnNotice ? profileCache.text + "\n\n" + firstTurnNotice : profileCache.text;
+			if (roleCache) injectText = roleCache.text + "\n\n" + injectText;
+			if (unnotifiedFirstTurn.length) config.eventSubscriber?.markNotified(unnotifiedFirstTurn.map((e) => e.event_id));
+			const desired = createUserMessage({
 				content: [{
 					type: "text",
-					text: pendingRoleUpdate
+					text: injectText
 				}],
 				source: { kind: "dsh-sgme" }
 			});
-			pendingRoleUpdate = null;
-			if (!decision.messages.some((m) => sameContextPayload(m, roleMsg))) {
-				ctx.logger.info("[SGME 角色切换] 已注入新角色人设");
-				return {
-					kind: "enter",
-					messages: [...decision.messages, roleMsg]
-				};
-			}
-		}
-		if (injected) return decision;
-		if (payload.step !== 1) return decision;
-		const projectHint = config.projectHint || process.env.SGME_PROJECT_HINT || (payload.agent?.session?.header?.cwd ? payload.agent.session.header.cwd.split(/[\\/]/).filter(Boolean).pop() : void 0);
-		if (fetching) try {
-			await fetching;
-		} catch {}
-		if (!profileCache) try {
-			const [profile, related] = await Promise.all([client.inject({ profile: config.injectMode }), projectHint ? client.search({
-				query: projectHint,
-				scopes: ["memory"],
-				limit: config.searchLimit
-			}) : Promise.resolve(null)]);
-			const text = buildInjectionText(profile, related);
-			if (text) profileCache = {
-				text,
-				ts: Date.now()
+			if (decision.messages.some((message) => sameContextPayload(message, desired))) return decision;
+			const firstClaimedIndex = decision.messages.findIndex((message) => (payload.messages ?? []).includes(message));
+			const insertAt = firstClaimedIndex === -1 ? 0 : firstClaimedIndex;
+			ctx.logger.info(`[SGME 画像注入] 已注入 ${profileCache.text.length} 字符（step ${payload.step}）`);
+			return {
+				kind: "enter",
+				messages: decision.messages.toSpliced(insertAt, 0, desired)
 			};
 		} catch (e) {
-			ctx.logger.warn(`[SGME 画像注入失败] ${e instanceof Error ? e.message : String(e)}`);
+			ctx.logger.warn(`[SGME 注入降级] ${e instanceof Error ? e.message : String(e)}`);
 			return decision;
 		}
-		if (!profileCache) return decision;
-		if (roleEnabled && !roleCache) await fetchRole();
-		injected = true;
-		const unnotifiedFirstTurn = config.eventSubscriber?.unnotifiedEvents() ?? [];
-		const noticedFirstTurn = filterEventsByNotifyTypes(filterEventsByCareLevel(unnotifiedFirstTurn, unnotifiedFirstTurn.length ? await ensureCareLevel() : "session"), config.eventNotifyTypes);
-		const firstTurnNotice = noticedFirstTurn.length ? buildEventNoticeText(noticedFirstTurn, config.eventNotifyTypes) : "";
-		let injectText = firstTurnNotice ? profileCache.text + "\n\n" + firstTurnNotice : profileCache.text;
-		if (roleCache) injectText = roleCache.text + "\n\n" + injectText;
-		if (unnotifiedFirstTurn.length) config.eventSubscriber?.markNotified(unnotifiedFirstTurn.map((e) => e.event_id));
-		const desired = createUserMessage({
-			content: [{
-				type: "text",
-				text: injectText
-			}],
-			source: { kind: "dsh-sgme" }
-		});
-		if (decision.messages.some((message) => sameContextPayload(message, desired))) return decision;
-		const firstClaimedIndex = decision.messages.findIndex((message) => (payload.messages ?? []).includes(message));
-		const insertAt = firstClaimedIndex === -1 ? 0 : firstClaimedIndex;
-		ctx.logger.info(`[SGME 画像注入] 已注入 ${profileCache.text.length} 字符（step ${payload.step}）`);
-		return {
-			kind: "enter",
-			messages: decision.messages.toSpliced(insertAt, 0, desired)
-		};
 	};
 	const disposePrefetch = ctx.on("turn/start", (payload) => {
-		const agent = payload?.agent;
-		const projectHint = config.projectHint || process.env.SGME_PROJECT_HINT || (agent?.session?.header?.cwd ? agent.session.header.cwd.split(/[\\/]/).filter(Boolean).pop() : void 0);
-		prefetch(projectHint);
-		fetchRole();
+		try {
+			const agent = payload?.agent;
+			const projectHint = config.projectHint || process.env.SGME_PROJECT_HINT || (agent?.session?.header?.cwd ? agent.session.header.cwd.split(/[\\/]/).filter(Boolean).pop() : void 0);
+			prefetch(projectHint);
+			fetchRole();
+		} catch (e) {
+			ctx.logger.warn(`[SGME 预取降级] ${e instanceof Error ? e.message : String(e)}`);
+		}
 	});
 	const disposePreStep = ctx.on("agent/pre-step", handler);
 	return () => {
@@ -5472,70 +5481,82 @@ function formatSearchResults(results) {
 * 调用方：index.ts apply() 内调用，传入 ctx 和 client。
 */
 function registerTools(ctx, client, defaultLimit, eventSubscriber) {
-	ctx.tools.register(createMemorySearchTool(client, defaultLimit));
-	ctx.tools.register(createConversationSearchTool(client, defaultLimit));
-	ctx.tools.register(createWikiSearchTool(client, defaultLimit));
-	ctx.tools.register(createWikiPagesTool(client, defaultLimit));
-	ctx.tools.register(createWikiPageTool(client));
-	ctx.tools.register(createWikiPageUpdateTool(client));
-	ctx.tools.register(createWikiPageAddTool(client));
-	ctx.tools.register(createInjectTool(client));
-	ctx.tools.register(createSignalPullTool(client));
-	ctx.tools.register(createSignalClaimTool(client, eventSubscriber ?? null));
-	ctx.tools.register(createSignalAckTool(client, eventSubscriber ?? null));
-	ctx.tools.register(createIdeaAddTool(client));
-	ctx.tools.register(createDemandCreateTool(client));
-	ctx.tools.register(createProjectRegisterTool(client));
-	ctx.tools.register(createProjectCardGetTool(client));
-	ctx.tools.register(createProjectCardUpdateTool(client));
-	ctx.tools.register(createRoleListTool(client));
-	ctx.tools.register(createRoleAssembleTool(client));
-	ctx.tools.register(createRoleActiveGetTool(client));
-	ctx.tools.register(createRoleActiveSetTool(client));
-	ctx.tools.register(createPersonaFillTool(client));
-	ctx.tools.register(createGuardReplyTool(client));
-	ctx.tools.register(createMemoryGetTool(client));
-	ctx.tools.register(createMemoryRejectTool(client));
-	ctx.tools.register(createSkillSearchTool(client, defaultLimit));
-	ctx.tools.register(createSkillDigestTool(client));
-	ctx.tools.register(createSkillGetTool(client));
-	ctx.tools.register(createSkillListTool(client, defaultLimit));
-	ctx.tools.register(createSkillColdstartTool(client));
-	ctx.tools.register(createSkillNominationListTool(client));
-	ctx.tools.register(createSkillNominationAdoptTool(client));
-	ctx.tools.register(createAnswerTool(client));
-	ctx.tools.register(createHealthTool(client));
-	ctx.tools.register(createStatsTool(client));
-	ctx.tools.register(createMemoryUnrejectTool(client));
-	ctx.tools.register(createMemoryDeleteTool(client));
-	ctx.tools.register(createSignalClearTool(client));
-	ctx.tools.register(createWikiEvolveTriggerTool(client));
-	ctx.tools.register(createConfigGetTool(client));
-	ctx.tools.register(createConfigUpdateTool(client));
-	ctx.tools.register(createRefineStatusTool(client));
-	ctx.tools.register(createRefineTriggerTool(client));
-	ctx.tools.register(createRefineBatchTool(client));
-	ctx.tools.register(createReviewListTool(client));
-	ctx.tools.register(createReviewApproveTool(client));
-	ctx.tools.register(createReviewRejectTool(client));
-	ctx.tools.register(createReviewAutoResolveTool(client));
-	ctx.tools.register(createNearDupListTool(client));
-	ctx.tools.register(createNearDupDiscardTool(client));
-	ctx.tools.register(createNearDupRestoreTool(client));
-	ctx.tools.register(createCardListTool(client));
-	ctx.tools.register(createCardUpdateTool(client));
-	ctx.tools.register(createCardHistoryTool(client));
-	ctx.tools.register(createSkillMaterializeTool(client));
-	ctx.tools.register(createSkillPutTool(client));
-	ctx.tools.register(createSkillDeleteTool(client));
-	ctx.tools.register(createSkillRenameTool(client));
-	ctx.tools.register(createSkillCatalogVersionTool(client));
-	ctx.tools.register(createSkillManifestTool(client));
-	ctx.tools.register(createSkillFileGetTool(client));
-	ctx.tools.register(createSkillFilePutTool(client));
-	ctx.tools.register(createSkillLintTool(client));
-	ctx.tools.register(createCredentialListTool(client));
-	ctx.tools.register(createCredentialGetTool(client));
+	let count = 0;
+	const names = [];
+	const register = (tool) => {
+		const dispose = ctx.tools.register(tool);
+		count += 1;
+		if (typeof tool.name === "string") names.push(tool.name);
+		return dispose;
+	};
+	register(createMemorySearchTool(client, defaultLimit));
+	register(createConversationSearchTool(client, defaultLimit));
+	register(createWikiSearchTool(client, defaultLimit));
+	register(createWikiPagesTool(client, defaultLimit));
+	register(createWikiPageTool(client));
+	register(createWikiPageUpdateTool(client));
+	register(createWikiPageAddTool(client));
+	register(createInjectTool(client));
+	register(createSignalPullTool(client));
+	register(createSignalClaimTool(client, eventSubscriber ?? null));
+	register(createSignalAckTool(client, eventSubscriber ?? null));
+	register(createIdeaAddTool(client));
+	register(createDemandCreateTool(client));
+	register(createProjectRegisterTool(client));
+	register(createProjectCardGetTool(client));
+	register(createProjectCardUpdateTool(client));
+	register(createRoleListTool(client));
+	register(createRoleAssembleTool(client));
+	register(createRoleActiveGetTool(client));
+	register(createRoleActiveSetTool(client));
+	register(createPersonaFillTool(client));
+	register(createGuardReplyTool(client));
+	register(createMemoryGetTool(client));
+	register(createMemoryRejectTool(client));
+	register(createSkillSearchTool(client, defaultLimit));
+	register(createSkillDigestTool(client));
+	register(createSkillGetTool(client));
+	register(createSkillListTool(client, defaultLimit));
+	register(createSkillColdstartTool(client));
+	register(createSkillNominationListTool(client));
+	register(createSkillNominationAdoptTool(client));
+	register(createAnswerTool(client));
+	register(createHealthTool(client));
+	register(createStatsTool(client));
+	register(createMemoryUnrejectTool(client));
+	register(createMemoryDeleteTool(client));
+	register(createSignalClearTool(client));
+	register(createWikiEvolveTriggerTool(client));
+	register(createConfigGetTool(client));
+	register(createConfigUpdateTool(client));
+	register(createRefineStatusTool(client));
+	register(createRefineTriggerTool(client));
+	register(createRefineBatchTool(client));
+	register(createReviewListTool(client));
+	register(createReviewApproveTool(client));
+	register(createReviewRejectTool(client));
+	register(createReviewAutoResolveTool(client));
+	register(createNearDupListTool(client));
+	register(createNearDupDiscardTool(client));
+	register(createNearDupRestoreTool(client));
+	register(createCardListTool(client));
+	register(createCardUpdateTool(client));
+	register(createCardHistoryTool(client));
+	register(createSkillMaterializeTool(client));
+	register(createSkillPutTool(client));
+	register(createSkillDeleteTool(client));
+	register(createSkillRenameTool(client));
+	register(createSkillCatalogVersionTool(client));
+	register(createSkillManifestTool(client));
+	register(createSkillFileGetTool(client));
+	register(createSkillFilePutTool(client));
+	register(createSkillLintTool(client));
+	register(createCredentialListTool(client));
+	register(createCredentialGetTool(client));
+	return {
+		count,
+		names
+	};
 }
 /** 创建 inject 工具（按 I1/I2/I3 分层拉取 SGME 画像，agent 主动注入）。 */
 function createInjectTool(client) {
@@ -7714,7 +7735,7 @@ async function executeSgmeCommand(client, config, query) {
 * ctx.commands.register(definition) 单参数，返回 disposer。
 */
 function registerSgmeCommand(ctx, client, config) {
-	ctx.commands.register({
+	return ctx.commands.register({
 		name: "sgme",
 		description: "SGME 状态/检索（无参数或 status = 连接自检；<关键词> = 记忆+知识库检索）",
 		async handler(invocation) {
@@ -7863,34 +7884,42 @@ function registerSessionSync(ctx, client, config) {
 		currentTurnMessages = [];
 	}
 	const handler = (...args) => {
-		const event = pickEvent(args);
-		if (!event?.type) return;
-		switch (event.type) {
-			case "turn/start":
-				handleTurnStart(event);
-				return;
-			case "user/message":
-				handleUserMessage(event);
-				return;
-			case "assistant/message":
-				handleAssistantMessage(event);
-				return;
-			case "tool/result":
-				handleToolResult(event);
-				return;
-			case "turn/end":
-				handleTurnEnd(event);
-				return;
-			default: return;
+		try {
+			const event = pickEvent(args);
+			if (!event?.type) return;
+			switch (event.type) {
+				case "turn/start":
+					handleTurnStart(event);
+					return;
+				case "user/message":
+					handleUserMessage(event);
+					return;
+				case "assistant/message":
+					handleAssistantMessage(event);
+					return;
+				case "tool/result":
+					handleToolResult(event);
+					return;
+				case "turn/end":
+					handleTurnEnd(event);
+					return;
+				default: return;
+			}
+		} catch (e) {
+			ctx.logger.warn(`[SGME session-sync] 事件处理降级: ${e instanceof Error ? e.message : String(e)}`);
 		}
 	};
 	const disposeEvent = ctx.on("session/event", handler);
 	const disposeIdentity = ctx.on("turn/start", (...args) => {
-		const id = pickSessionIdentity(args);
-		if (!id) return;
-		if (sessionIdentity !== id) {
-			sessionIdentity = id;
-			sessionKey = normalizeSessionIdentity(id);
+		try {
+			const id = pickSessionIdentity(args);
+			if (!id) return;
+			if (sessionIdentity !== id) {
+				sessionIdentity = id;
+				sessionKey = normalizeSessionIdentity(id);
+			}
+		} catch (e) {
+			ctx.logger.warn(`[SGME session-sync] 会话身份解析降级: ${e instanceof Error ? e.message : String(e)}`);
 		}
 	});
 	ctx.logger.info("[SGME session-sync] 已注册 v1.1 累积式同步监听（user/assistant/tool/turn）");
@@ -8217,6 +8246,118 @@ var SgmeEventSubscriber = class {
 	}
 };
 //#endregion
+//#region src/host-contract.ts
+/**
+* T-526 宿主契约自检跟踪器（纯逻辑，不导入任何 DSH/Cordis 运行时值）。
+*
+* 每个契约面独立维护 pending → ok / degraded；异常只降级当前面，
+* 由 index.ts 决定是否继续其余能力。固定摘要格式供真宿主 smoke 检索：
+*   [dsh-sgme][host-contract] state=ok ok=... degraded=none pending=none
+*/
+const HOST_SURFACES = [
+	"tools",
+	"commands",
+	"systemPrompt",
+	"context",
+	"session-sync"
+];
+function errorMessage(error) {
+	if (error instanceof Error) return error.message || error.name;
+	if (typeof error === "string") return error;
+	try {
+		return JSON.stringify(error) ?? String(error);
+	} catch {
+		return String(error);
+	}
+}
+const MARKER = "[dsh-sgme][host-contract]";
+function createHostContract(logger) {
+	const states = Object.fromEntries(HOST_SURFACES.map((name) => [name, {
+		status: "pending",
+		reason: void 0,
+		failures: 0
+	}]));
+	let lastSummary = "";
+	const reset = (surface) => {
+		states[surface].status = "pending";
+		states[surface].reason = void 0;
+		states[surface].failures = 0;
+	};
+	const ok = (surface) => {
+		const state = states[surface];
+		const changed = state.status !== "ok";
+		state.status = "ok";
+		state.reason = void 0;
+		if (changed) logger.info(`${MARKER} surface=${surface} status=ok`);
+	};
+	const degrade = (surface, error) => {
+		const state = states[surface];
+		const reason = errorMessage(error);
+		const changed = state.status !== "degraded" || state.reason !== reason;
+		state.status = "degraded";
+		state.reason = reason;
+		state.failures += 1;
+		if (changed) logger.warn(`${MARKER} surface=${surface} status=degraded reason=${reason.replace(/\s+/g, " ")}`);
+	};
+	const snapshot = () => {
+		const surfaces = {};
+		for (const name of HOST_SURFACES) {
+			const state = states[name];
+			surfaces[name] = state.reason === void 0 ? {
+				status: state.status,
+				failures: state.failures
+			} : {
+				status: state.status,
+				reason: state.reason,
+				failures: state.failures
+			};
+		}
+		const list = Object.values(surfaces);
+		return {
+			state: list.some((s) => s.status === "degraded") ? "degraded" : list.every((s) => s.status === "ok") ? "ok" : "pending",
+			surfaces
+		};
+	};
+	const summary = () => {
+		const snap = snapshot();
+		const okNames = HOST_SURFACES.filter((name) => snap.surfaces[name].status === "ok");
+		const pendingNames = HOST_SURFACES.filter((name) => snap.surfaces[name].status === "pending");
+		const degradedParts = HOST_SURFACES.filter((name) => snap.surfaces[name].status === "degraded").map((name) => `${name}(${(snap.surfaces[name].reason ?? "").replace(/\s+/g, " ")})`);
+		const line = `${MARKER} state=${snap.state} ok=${okNames.join(",") || "none"} degraded=${degradedParts.join("|") || "none"} pending=${pendingNames.join(",") || "none"}`;
+		if (line !== lastSummary) {
+			lastSummary = line;
+			if (snap.state === "degraded") logger.warn(line);
+			else logger.info(line);
+		}
+		return snap;
+	};
+	return {
+		expect: reset,
+		probe(surface, checks) {
+			for (const [label, value] of Object.entries(checks)) if (typeof value !== "function") {
+				degrade(surface, /* @__PURE__ */ new Error(`缺少 ${label}`));
+				return false;
+			}
+			return true;
+		},
+		run(surface, action) {
+			try {
+				const result = action();
+				ok(surface);
+				return result;
+			} catch (error) {
+				degrade(surface, error);
+				return;
+			}
+		},
+		ok,
+		degrade,
+		reset,
+		snapshot,
+		summary
+	};
+}
+//#endregion
 //#region src/index.ts
 /**
 * dsh-sgme — SGME 记忆引擎 × DeepSeek Harness 桥接插件
@@ -8232,11 +8373,7 @@ var SgmeEventSubscriber = class {
 * 契约来源：sgme/server/routes_memory.py / routes_admin.py（2026-08-14 调研确认）
 */
 const name = "dsh-sgme";
-const inject = [
-	"tools",
-	"commands",
-	"systemPrompt"
-];
+const inject = ["tools"];
 const Config = Schema.object({
 	baseUrl: Schema.string().default("http://localhost:9910").description("SGME Gateway 地址（本机部署默认 localhost；SGME 在其他机器请改成对应 IP）"),
 	agentKey: Schema.string().default("").description("SGME agent key（/v1/admin/agents/register 签发）"),
@@ -8268,15 +8405,25 @@ const Config = Schema.object({
 *
 * 拼装 5 类能力：
 * 1. sgmeClient — HTTP 客户端（其他能力共享）
-* 2. tools — memory_search + wiki_search 工具注册
+* 2. tools — memory_search + wiki_search 工具注册（核心，必需）
 * 3. context — 画像首步注入（agent/pre-step 拦截）
-* 4. commands — /sgme 综合检索命令
-* 5. sessionSync — turn/end 会话入库
+* 4. commands — /sgme 综合检索命令（可选子作用域）
+* 5. systemPrompt + sessionSync — 规则/协议 section 与会话入库
 *
-* 故障隔离：所有 SGME 调用失败只 log，绝不阻塞 dsh 主循环。
+* T-526 故障隔离：契约自检按面独立降级；SGME 调用失败只 log，绝不阻塞 dsh 主循环。
 */
 function apply(ctx, config) {
 	const logger = ctx.logger("sgme-bridge");
+	const contract = createHostContract({
+		info: (msg) => {
+			logger.info(msg);
+			if (msg.startsWith("[dsh-sgme][host-contract]")) console.info(msg);
+		},
+		warn: (msg) => {
+			logger.warn(msg);
+			if (msg.startsWith("[dsh-sgme][host-contract]")) console.warn(msg);
+		}
+	});
 	logger.info(`SGME bridge loaded: baseUrl=${config.baseUrl} agentId=${config.agentId} mode=${config.injectMode}`);
 	const client = new SgmeClient({
 		baseUrl: config.baseUrl,
@@ -8291,77 +8438,177 @@ function apply(ctx, config) {
 	}) : null;
 	if (eventSubscriber) {
 		eventSubscriber.start();
-		ctx.effect(() => () => {
+		try {
+			ctx.effect(() => () => {
+				eventSubscriber.stop();
+			}, "sgme-event-subscribe");
+			logger.info(`SGME 事件订阅已启动（SSE: ${config.baseUrl}/v1/events/stream`);
+		} catch (e) {
 			eventSubscriber.stop();
-		}, "sgme-event-subscribe");
-		logger.info(`SGME 事件订阅已启动（SSE: ${config.baseUrl}/v1/events/stream）`);
+			logger.warn(`[dsh-sgme] 事件订阅清理注册失败（已停止订阅）: ${e instanceof Error ? e.message : String(e)}`);
+		}
 	}
-	registerTools({ tools: ctx.tools }, client, config.searchLimit, eventSubscriber);
-	logger.info("工具已注册（62）：memory_search/answer/memory_get/memory_reject/memory_unreject/memory_delete, wiki_search/pages/page/page_add/page_update, inject, signal_pull/claim/ack/clear, idea_add/demand_create/project_register/project_card_get/project_card_update, role_list/assemble/active, skill_search/digest/get/list/coldstart/materialize/put/delete/rename, skill_catalog_version/manifest/file_get/file_put/lint, conversation_search/persona_fill/guard_reply/health/stats/config_get/config_update/refine_status/refine_trigger/refine_batch/wiki_evolve_trigger, review_list/review_approve/review_reject/review_auto_resolve, credential_list/get, near_dup_list/near_dup_discard/near_dup_restore, card_list/card_update/card_history");
-	const contextCtx = {
-		on: ctx.on,
-		logger: {
-			info: logger.info,
-			warn: logger.warn
+	/** 把一次性清理函数交给 Cordis effect 托管；失败则立即释放已注册资源并降级该面。 */
+	const bindEffect = (surface, target, label, cleanup) => {
+		try {
+			if (typeof target.effect !== "function") throw new Error("缺少 effect");
+			target.effect(() => cleanup, label);
+			return true;
+		} catch (e) {
+			try {
+				cleanup();
+			} catch {}
+			contract.degrade(surface, e);
+			return false;
 		}
 	};
+	contract.expect("tools");
+	const tools = ctx.tools;
+	if (contract.probe("tools", { "tools.register": tools?.register })) {
+		const registered = contract.run("tools", () => registerTools({ tools }, client, config.searchLimit, eventSubscriber));
+		if (registered) logger.info(`工具已注册（${registered.count}）：${registered.names.join(", ")}`);
+	}
 	const projectHint = config.projectHint || (process.env.SGME_PROJECT_HINT ?? "");
-	const disposeContext = registerContextInjection(contextCtx, client, {
-		injectMode: config.injectMode,
-		injectMaxTokens: config.injectMaxTokens,
-		...config.roleInject !== void 0 ? { roleInject: config.roleInject } : {},
-		searchLimit: config.searchLimit,
-		eventSubscriber,
-		...config.eventNotifyTypes ? { eventNotifyTypes: config.eventNotifyTypes } : {},
-		...projectHint ? { projectHint } : {}
-	});
-	ctx.effect(() => disposeContext, "sgme-context-injection");
-	registerSgmeCommand({ commands: ctx.commands }, client, {
-		searchLimit: config.searchLimit,
-		baseUrl: config.baseUrl,
-		agentKeySet: !!config.agentKey,
-		adminKeySet: !!config.adminKey
-	});
-	logger.info("命令已注册：/sgme（status 自检 + 检索）");
-	const disposeSync = registerSessionSync({
-		on: ctx.on,
-		logger: {
-			info: logger.info,
-			warn: logger.warn
-		}
-	}, client, {
-		agentId: config.agentId,
-		syncOnTurnEnd: config.syncOnTurnEnd,
-		turnBatchSize: config.turnBatchSize,
-		...config.evolveEnabled !== void 0 ? { evolveEnabled: config.evolveEnabled } : {},
-		...config.evolveMinRounds !== void 0 ? { evolveMinRounds: config.evolveMinRounds } : {}
-	});
-	ctx.effect(() => disposeSync, "sgme-session-sync");
+	contract.expect("context");
+	if (contract.probe("context", { "ctx.on": ctx.on })) {
+		const contextCtx = {
+			on: ctx.on,
+			logger: {
+				info: logger.info,
+				warn: logger.warn
+			}
+		};
+		const disposeContext = contract.run("context", () => registerContextInjection(contextCtx, client, {
+			injectMode: config.injectMode,
+			injectMaxTokens: config.injectMaxTokens,
+			...config.roleInject !== void 0 ? { roleInject: config.roleInject } : {},
+			searchLimit: config.searchLimit,
+			eventSubscriber,
+			...config.eventNotifyTypes ? { eventNotifyTypes: config.eventNotifyTypes } : {},
+			...projectHint ? { projectHint } : {}
+		}));
+		if (typeof disposeContext === "function") bindEffect("context", ctx, "sgme-context-injection", disposeContext);
+	}
+	contract.expect("session-sync");
+	if (contract.probe("session-sync", { "ctx.on": ctx.on })) {
+		const syncCtx = {
+			on: ctx.on,
+			logger: {
+				info: logger.info,
+				warn: logger.warn
+			}
+		};
+		const disposeSync = contract.run("session-sync", () => registerSessionSync(syncCtx, client, {
+			agentId: config.agentId,
+			syncOnTurnEnd: config.syncOnTurnEnd,
+			turnBatchSize: config.turnBatchSize,
+			...config.evolveEnabled !== void 0 ? { evolveEnabled: config.evolveEnabled } : {},
+			...config.evolveMinRounds !== void 0 ? { evolveMinRounds: config.evolveMinRounds } : {}
+		}));
+		if (typeof disposeSync === "function") bindEffect("session-sync", ctx, "sgme-session-sync", disposeSync);
+	}
 	const rulesPath = config.rulesPath || defaultRulesPath();
-	registerRulesSection({
-		systemPrompt: ctx.systemPrompt,
-		logger: {
-			info: logger.info,
-			warn: logger.warn
+	/** 可选子域：/sgme 命令（Cordis 在 commands 服务可用时激活；缺失时父插件仍 active）。 */
+	const attachCommands = (scope) => {
+		contract.expect("commands");
+		const commands = scope.commands;
+		if (!contract.probe("commands", { "commands.register": commands?.register })) {
+			contract.summary();
+			return;
 		}
-	}, rulesPath).then((disposeRules) => {
-		ctx.effect(() => disposeRules, "sgme-rules-section");
-	}).catch((e) => {
-		const msg = e instanceof Error ? e.message : String(e);
-		logger.warn(`[dsg-rules] 注册失败: ${msg}`);
-	});
-	registerSkillProtocolSection({
-		systemPrompt: ctx.systemPrompt,
-		logger: {
-			info: logger.info,
-			warn: logger.warn
+		try {
+			scope.effect(() => () => {
+				contract.reset("commands");
+				contract.summary();
+			}, "sgme-contract-commands-reset");
+		} catch (e) {
+			contract.degrade("commands", e);
 		}
-	}, client).then((disposeProtocol) => {
-		ctx.effect(() => disposeProtocol, "sgme-skill-protocol-section");
-	}).catch((e) => {
-		const msg = e instanceof Error ? e.message : String(e);
-		logger.warn(`[dsg-skill-protocol] 注册失败: ${msg}`);
-	});
+		const dispose = contract.run("commands", () => registerSgmeCommand({ commands }, client, {
+			searchLimit: config.searchLimit,
+			baseUrl: config.baseUrl,
+			agentKeySet: !!config.agentKey,
+			adminKeySet: !!config.adminKey
+		}));
+		if (typeof dispose === "function") bindEffect("commands", scope, "sgme-command", dispose);
+		if (contract.snapshot().surfaces.commands.status === "ok") logger.info("命令已注册：/sgme（status 自检 + 检索）");
+		contract.summary();
+	};
+	/** 可选子域：systemPrompt 两个 section（异步读取/拉取用 subCtx.effect(async) 托管清理）。 */
+	const attachSystemPrompt = (scope) => {
+		contract.expect("systemPrompt");
+		const systemPrompt = scope.systemPrompt;
+		if (!contract.probe("systemPrompt", { "systemPrompt.section": systemPrompt?.section })) {
+			contract.summary();
+			return;
+		}
+		const promptCtx = {
+			systemPrompt,
+			logger: {
+				info: logger.info,
+				warn: logger.warn
+			}
+		};
+		let active = true;
+		const disposeAll = (disposers) => {
+			for (const dispose of disposers.splice(0).reverse()) try {
+				dispose();
+			} catch (e) {
+				logger.warn(`[dsh-sgme] systemPrompt section 清理失败: ${e instanceof Error ? e.message : String(e)}`);
+			}
+		};
+		try {
+			scope.effect(() => () => {
+				active = false;
+				contract.reset("systemPrompt");
+				contract.summary();
+			}, "sgme-contract-systemPrompt-reset");
+			scope.effect(async () => {
+				const disposers = [];
+				try {
+					const results = await Promise.allSettled([registerRulesSection(promptCtx, rulesPath), registerSkillProtocolSection(promptCtx, client)]);
+					for (const result of results) if (result.status === "fulfilled" && typeof result.value === "function") disposers.push(result.value);
+					if (!active) {
+						disposeAll(disposers);
+						return () => {};
+					}
+					const rejected = results.find((result) => result.status === "rejected");
+					if (rejected) contract.degrade("systemPrompt", rejected.reason);
+					else contract.ok("systemPrompt");
+					contract.summary();
+				} catch (e) {
+					if (active) {
+						contract.degrade("systemPrompt", e);
+						contract.summary();
+					}
+				}
+				return () => {
+					active = false;
+					disposeAll(disposers);
+				};
+			}, "sgme-system-prompt-sections");
+		} catch (e) {
+			active = false;
+			contract.degrade("systemPrompt", e);
+		}
+		contract.summary();
+	};
+	const startOptional = (surface, services, callback) => {
+		contract.expect(surface);
+		if (typeof ctx.inject !== "function") {
+			contract.degrade(surface, /* @__PURE__ */ new Error("ctx.inject 不可用"));
+			contract.summary();
+			return;
+		}
+		try {
+			ctx.inject(services, callback);
+		} catch (e) {
+			contract.degrade(surface, e);
+		}
+		contract.summary();
+	};
+	startOptional("commands", ["commands"], attachCommands);
+	startOptional("systemPrompt", ["systemPrompt"], attachSystemPrompt);
 	client.health().then((h) => {
 		if (h) logger.info("SGME 连接正常: v" + (h.version ?? "?") + " llm=" + (h.llm?.model ?? "?") + " 记忆向量=" + (h.vector?.memory_vectors ?? "?"));
 		else logger.warn("[dsh-sgme] SGME Gateway 不可达（baseUrl=" + config.baseUrl + "）——本插件是桥接插件，依赖 SGME 本体（Python 服务 :9910），没有本体是空壳。安装指引见 README 前置条件：https://github.com/freehul/sgme");
@@ -8377,7 +8624,8 @@ function apply(ctx, config) {
 		const msg = e instanceof Error ? e.message : String(e);
 		logger.warn("[dsh-sgme] 能力面自检异常（忽略）: " + msg);
 	});
-	logger.info("SGME bridge 全部能力已注册（画像注入 + 工具 + 命令 + 会话同步 + dsg-rules + 连接探测 + 能力自检）");
+	contract.summary();
+	logger.info("SGME bridge 初始化完成（画像注入 + 工具 + 命令 + 会话同步 + dsg-rules + 连接探测 + 能力自检）");
 }
 //#endregion
 export { Config, apply, inject, name };

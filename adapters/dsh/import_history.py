@@ -24,6 +24,7 @@ dsh 会话存储（2026-08-21 T-90 确认 rc8；2026-12-14 补 v4）：
 """
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -59,6 +60,8 @@ _AGENT_ID = os.environ.get("SGME_DSH_AGENT_ID", "dsh")
 _DSH_HOME = Path(os.environ.get("DSH_HOME", str(Path.home() / ".dsh")))
 # 会话文件名（新到旧探测：DSH 0.3 起为 session.v4.jsonl.zstd，rc8 为 session.jsonl.zstd）
 _SESSION_FILES = ("session.v4.jsonl.zstd", "session.jsonl.zstd")
+# T-526：只把锚定的 session 文件名当候选，避免 session-notes.jsonl 等无关文件误报。
+_SESSION_FILE_CANDIDATE_RE = re.compile(r"^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$")
 
 
 def _is_test_workspace(ws_name: str) -> bool:
@@ -69,27 +72,55 @@ def _is_test_workspace(ws_name: str) -> bool:
     return "Temp" in ws_name or "cli-test" in ws_name
 
 
-def discover_sessions() -> list[Path]:
-    """扫描 dsh 存量会话文件（rc8 格式：sessions/<workspace>/<id>/session.jsonl.zstd）。
+def discover_sessions_with_report() -> tuple[list[Path], list[Path]]:
+    """扫描 dsh 存量会话文件，返回 (可识别文件, 未识别的 session 候选文件)。
 
-    兼容两代目录命名：老格式 session-<uuid>/ 与新格式 <uuid>/；
-    排除测试工作区（Temp / cli-test）。
+    兼容 rc8（session.jsonl.zstd）与 DSH 0.3 v4（session.v4.jsonl.zstd）；
+    两代目录命名（session-<uuid>/ 与 <uuid>/）都接受；排除测试工作区。
+    T-526：未来版本若改用 session.vN.jsonl[.zstd] 等未知文件名，不静默丢弃——
+    进入 unknown 列表由调用方告警/计入退出码。
     """
     sessions_root = _DSH_HOME / "sessions"
     if not sessions_root.exists():
-        return []
+        return [], []
+    def _children(path: Path) -> list[Path]:
+        try:
+            return sorted(path.iterdir())
+        except OSError as e:
+            print(f"⚠️ 无法读取会话目录（已跳过）: {path} ({e})", file=sys.stderr)
+            return []
+
     files: list[Path] = []
-    for ws_dir in sorted(sessions_root.iterdir()):
+    unknown: list[Path] = []
+    for ws_dir in _children(sessions_root):
         if not ws_dir.is_dir() or _is_test_workspace(ws_dir.name):
             continue
-        for sdir in sorted(ws_dir.iterdir()):
+        for sdir in _children(ws_dir):
             if not sdir.is_dir():
                 continue
             for name in _SESSION_FILES:
                 f = sdir / name
-                if f.exists():
+                if f.is_file():
                     files.append(f)
                     break
+            for child in _children(sdir):
+                if (child.is_file() and child.name not in _SESSION_FILES
+                        and _SESSION_FILE_CANDIDATE_RE.match(child.name)):
+                    unknown.append(child)
+    return files, unknown
+
+
+def warn_unknown_sessions(unknown: list[Path]) -> None:
+    """对未识别的 DSH 会话文件逐个发出明确告警（stderr；不中断已识别文件导入）。"""
+    for f in unknown:
+        print(f"⚠️ 未识别的 DSH 会话格式（已跳过）: {f}", file=sys.stderr)
+        print(f"   支持的文件名: {', '.join(_SESSION_FILES)}；如为 DSH 新版本，请先升级导入器。", file=sys.stderr)
+
+
+def discover_sessions() -> list[Path]:
+    """扫描 dsh 存量会话文件（兼容原契约）；发现未知版本候选时向 stderr 告警。"""
+    files, unknown = discover_sessions_with_report()
+    warn_unknown_sessions(unknown)
     return files
 
 
@@ -382,13 +413,16 @@ def main() -> int:
     args = parser.parse_args()
 
     existing = get_existing_session_keys()
-    files = discover_sessions()
+    files, unknown_files = discover_sessions_with_report()
+    warn_unknown_sessions(unknown_files)
     todo = [f for f in files if f"dsh-{f.parent.name}" not in existing]
 
     print(f"发现 {len(files)} 个会话，待导入 {len(todo)} 个（已存在 {len(existing)} 个跳过）")
+    if unknown_files:
+        print(f"⚠️ 未识别格式 {len(unknown_files)} 个（已跳过）")
     if not todo:
         print("无待导入会话")
-        return 0
+        return 2 if unknown_files else 0
     if args.dry_run:
         for f in todo[: args.limit or len(todo)]:
             msgs = parse_session_file(f)
@@ -397,7 +431,7 @@ def main() -> int:
                 continue
             print(f"  [待导入] {f.parent.parent.name}/{f.parent.name}（消息 {len(msgs)} 条）")
         print("dry-run 结束（未写入）")
-        return 0
+        return 2 if unknown_files else 0
 
     ok = fail = skip = 0
     t0 = time.time()
@@ -434,7 +468,8 @@ def main() -> int:
             print("已触发批量提炼（Gateway 后台执行，可用 /v1/admin/refine 查询进度）")
         else:
             print("⚠️ 提炼触发失败——导入数据在 L0 等待，可重跑本脚本或手动触发")
-    return 0 if fail == 0 else 1
+    # T-526：未识别格式与失败区分——失败优先 1，其次未知格式 2，正常 0
+    return 1 if fail else (2 if unknown_files else 0)
 
 
 if __name__ == "__main__":

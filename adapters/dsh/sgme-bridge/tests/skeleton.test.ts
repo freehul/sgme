@@ -9,9 +9,8 @@ describe('plugin skeleton', () => {
     expect(name).toBe('dsh-sgme')
   })
 
-  it('declares dependencies', () => {
-    expect(inject).toContain('tools')
-    expect(inject).toContain('commands')
+  it('只声明 tools 为静态必需依赖（commands/systemPrompt 走可选子作用域）', () => {
+    expect(inject).toEqual(['tools'])
   })
 
   it('Config has required fields', () => {
@@ -40,6 +39,7 @@ describe('plugin skeleton', () => {
       searchLimit: 5,
       syncOnTurnEnd: true,
       turnBatchSize: 1,
+      eventSubscribe: false,
     }
     expect(() => apply(mockCtx as any, config)).not.toThrow()
   })

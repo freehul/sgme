@@ -1,6 +1,6 @@
 # dsh-sgme — SGME 记忆引擎 DSH 插件
 
-> 当前版本 **0.6.14**（2026-12-14）：适配 DSH `0.3.0-rc.2` 依赖基线（peer `^0.3.0-rc.2`；上游 rc.2 仅含 cua-native-cleanup，对插件面零破坏；typecheck 0 错 + 327 测试全绿）。
+> 当前版本 **0.6.15**（2026-12-18）：连续兼容版——DSH `0.3.0-rc.4` 实测通过（typecheck 0 错 + 358 测试全绿 + 隔离真宿主冒烟 PASS（真实注册 dsg:rules section））；`engines.dsh` 宽下界，不再逐 RC 抬 peer 基线。
 
 把 [SGME 拾光记忆引擎](https://github.com/freehul/sgme) 接入 DeepSeek Harness（DSH），让 DSH 拥有**多智能体共享的长期记忆**与**主动关怀**能力。
 
@@ -12,6 +12,7 @@
 |---|---|
 | **画像自动注入** | `agent/pre-step` middleware：会话首步自动拉取 SGME 画像 + 相关记忆注入模型上下文（v2，2026-08-16 从"打日志"升级为真注入） |
 | **能力面自检** | D-58（v0.6.5）：启动 fire-and-forget 读 `GET /v1/capabilities`，与适配器声明的 `api_compat`（1.x）比较；不一致只打日志提示、不阻塞；旧版服务端无该端点按 1.x 继续 |
+| **宿主契约自检** | T-526（v0.6.15）：tools / commands / systemPrompt / context / session-sync 五面独立跟踪 `pending → ok / degraded`；commands、systemPrompt 用 Cordis `ctx.inject` 可选子域。在核心 `tools` 服务存在的前提下，单面方法缺失或注册失败只降级该面（`tools` 服务整体缺失时插件不激活，无自检输出）；输出固定机读摘要 `[dsh-sgme][host-contract]`，不让其余能力一起消失 |
 | **对话冷场修复** | D-72（v0.6.4）：首步注入后仅当本地启发式判定可能冷场（最近 2 条 user 均 ≤6 字无问号 / 寒暄词）时，附带会话 `history` 额外探测一次 `/v1/inject`；收到 `kind=coldstart_repair` 块则注入 1 条修补提示（同一会话最多 1 次；普通长对话零额外请求） |
 | **自动捕获** | session-sync 监听会话事件，每轮对话自动 `append` 落盘（零 LLM 成本） |
 | **记忆检索** | `memory_search` 检索 L1.5 标签化记忆池（带溯源） |
@@ -26,17 +27,30 @@
 
 ## 前置条件
 
-> ⚠️ **兼容性（DSH RC 支持矩阵，2026-12-14 实测）**：
+> ⚠️ **兼容性（连续兼容策略，2026-12-18 实测）**：
 >
 > | DSH 版本 | 验证状态 |
 > |---|---|
-> | `0.3.0-rc.2` | ✅ typecheck 0 错 + 327 测试全绿（当前开发 / CI 基线） |
-> | `0.3.0-rc.1` | ✅ 历史基线（dsh-sgme 0.6.13；rc.2 相对 rc.1 适配器接口零变更） |
-> | `0.2.0-rc.2` | ✅ 历史基线（dsh-sgme 0.6.0 ~ 0.6.12） |
+> | `0.3.0-rc.4` | ✅ **已验证 / 当前构建基线**（dsh-sgme 0.6.15：typecheck 0 错 + 358 测试全绿 + 隔离真宿主冒烟 PASS） |
+> | `0.3.0-rc.2` | 历史基线（dsh-sgme 0.6.14；接口零变更的纯版本基线抬升） |
+> | `0.3.0-rc.1` | 历史基线（dsh-sgme 0.6.13；同批适配 DSH 0.3 v4 会话导入） |
+> | `0.2.0-rc.2` | 历史基线（dsh-sgme 0.6.0 ~ 0.6.12；0.2.x 用 0.6.4） |
 >
-> 本机宿主自 2026-12-14 起为 DSH `0.3.0-rc.2`，在下面的 peer 覆盖范围内。
+> **可加载范围**由 `engines.dsh` 单独决定：`>=0.3.0-rc.4`（下界 = 当前实测运行基线，无上界）。`peerDependencies` 中的 `@deepseek-ai/cordis`、`dsh-tools`、`dsh-commands` 保留包名/宽范围仅为构建外置与 linked 安装解析，**不再是 DSH 版本闸**（DSH 存在 `engines.dsh` 时忽略这些 DSH peer 范围）。
 >
-> peer 声明 `^0.3.0-rc.2` 覆盖 rc.2 → <0.4.0 全部版本；DSH 处于 RC 快速迭代期，**新 RC 发布后先跑一遍 rc-N 兼容验证再升级本插件**（方法见发布流程文档「RC 兼容验证」一节），验证通过前不承诺新 RC 兼容。0.3.0-rc.1 及更早用户请使用 `0.6.13`；0.2.x 用户请使用 npm 上最后的 0.2.x 兼容版 `0.6.4`（0.6.5–0.6.12 未发布到 npm），或从仓库对应提交自行构建；0.1.0-rc.6 ~ rc.8 的旧版支持见 dsh-sgme 0.5.x。
+> 旧版用户：0.2.x 请使用 `dsh-sgme@0.6.4`；DSH `0.3.0-rc.1` / `rc.2` 分别对应 `0.6.13` / `0.6.14`（未在本适配器验证的旧 RC 上运行 0.6.15，不把历史矩阵算作当前基线）。
+>
+> ### 版本策略：什么时候才需要更新适配器（T-526）
+>
+> - **DSH 发新版本**：先读官方 `upgrade-guide/v<T>` 是否触及下方契约面，再在隔离环境跑冒烟（`python scripts/smoke_dsh_sgme.py --timeout 75 --dump-log tmp/smoke-dsh-sgme.log`）。通过后只更新本 README 的“已验证矩阵”，**不改代码、不 bump 适配器版本、不抬 `engines.dsh` / peer 下界**。
+> - **只有真实影响以下契约面才改代码发版**：
+>   1. **模块加载硬依赖（无法局部降级）**：`@deepseek-ai/dsh-tools` 的 `defineTool`/`ToolDefinition`、`@deepseek-ai/cordis` 的 `Context`/`effect`/`on`/`logger`/`inject`、内联的 `@deepseek-ai/dsh-llm` `createUserMessage` 消息形状。模块求值期破坏会阻止插件进入 `apply`，由装载日志/真宿主冒烟暴露。
+>   2. **服务面（可局部降级）**：`ctx.tools.register`、`ctx.commands.register`、`ctx.systemPrompt.section`。启动自检按五面独立记录；缺失方法或注册抛错只把该面标为 `degraded`。
+>   3. **事件运行期契约**：`agent/pre-step`、`turn/start`、`session/event`（`turn/start`、`user/message`、`assistant/message`、`tool/result`、`turn/end`）。自身逻辑/负载访问/消息构造异常被 try/catch，记 warn 并返回基线 decision/不向派发方抛，不打断 turn。
+>   4. **持久化数据格式**：`import_history.py` 依赖的 DSH 会话文件（`session.jsonl.zstd` / `session.v4.jsonl.zstd`）。未知的 `session[.vN].jsonl[.zstd]` 候选会告警并以退出码 2 结束，不静默漏导。
+>   5. **bundle/patch 方言与配置 schema**：按官方升级指南评估。
+> - **降级怎么看**：日志检索 `[dsh-sgme][host-contract]`。全绿为 `state=ok ok=tools,commands,systemPrompt,context,session-sync degraded=none pending=none`；`surface=<name> status=degraded reason=...` 指明面与原因。commands/systemPrompt 是异步子域，启动瞬间可能短暂 `state=pending`，服务就绪后自动转 `state=ok`。
+> - **冒烟边界**：脚本用隔离 `DSH_HOME` + 临时 `HOME` + 临时 shipped `web` profile + 最小环境白名单 + 关闭回环 `SGME_BASE_URL=http://127.0.0.1:1`，写入临时 `dsg-rules/rules.md` 强制真实调用 `systemPrompt.section`，采集即脱敏（URL token/Authorization/Bearer/X-API-Key → `<REDACTED>`）；不调用真实 LLM、不写真实 SGME、不改桌面档；只验证真宿主装载/激活/注册期契约，不替代首步注入与 turn 落盘单测。
 
 > ⚠️ **本插件依赖 SGME 本体（Python 服务 :9910），没有它插件是空壳**——先装本体，再装插件。两种路径任选：
 
@@ -66,7 +80,7 @@ curl http://localhost:9910/v1/health
 
 **注册 agent 拿密钥**（两条路径都需要）：本体启动后运行 `adapters/dsh/install.py`，注册 DSH agent，把 `SGME_AGENT_KEY` / `SGME_ADMIN_KEY` 写入 `.env`。
 
-**服务地址**：插件 `baseUrl` 由环境变量 `SGME_BASE_URL` 注入（缺省指向 NAS `<NAS_IP>:9910`，面向多 agent 共享场景）。本地部署时设 `SGME_BASE_URL=http://127.0.0.1:9910` 即可，无需改代码。
+**服务地址**：插件 `baseUrl` 由环境变量 `SGME_BASE_URL` 注入，缺省指向本机 Gateway `http://127.0.0.1:9910`；SGME 部署在 NAS 或其他机器时设 `SGME_BASE_URL` 即可，无需改代码。
 
 ## 安装
 
@@ -89,31 +103,32 @@ dsh plugin --profile <你的profile> add dsh-sgme
 |---|---|---|
 | `/sgme status` 显示不可达 | SGME 本体未启动或地址不对 | 按「前置条件」装好本体，确认 `curl /v1/health` 返回 200；本地部署设 `SGME_BASE_URL=http://127.0.0.1:9910` |
 | 401 / key 无效 | agent key 未注册或过期 | 运行 `adapters/dsh/install.py` 重新注册 |
-| 插件加载报版本不兼容 | dsh 版本超出插件 peer 范围 | peer 为 `^0.3.0-rc.2`（覆盖 0.3.0-rc.2 → <0.4.0）；升到 0.4.x 及以上前先做 RC 兼容验证 |
+| 插件加载报版本不兼容 | 运行中 DSH 不满足 `engines.dsh`（当前 `>=0.3.0-rc.4`） | 升级 DSH 或使用对应历史适配器：DSH 0.2.x → 0.6.4；0.3.0-rc.1 → 0.6.13；0.3.0-rc.2 → 0.6.14 |
 | 注入/检索超时或异常走外网 | 代理劫持 localhost | 插件 fetch 显式禁用代理；检查系统代理是否拦截 127.0.0.1 |
-| 日志去哪看 | — | 插件日志在 dsh stderr；SGME 日志在 `logs/`（本机）或 `docker logs sgme`（容器） |
+| 日志去哪看 | — | 宿主契约摘要/告警搜 `[dsh-sgme][host-contract]`（同时镜像到终端与 Cordis logger）；其余插件日志在 Cordis logger / dsh 诊断；SGME 日志在 `logs/`（本机）或 `docker logs sgme`（容器） |
 
 ## 配置
 
 `cordis.patch.yml` 默认值：
 
 ```yaml
-baseUrl: process.env.SGME_BASE_URL ?? 'http://<NAS_IP>:9910'   # 环境变量注入，缺省指向 NAS
+baseUrl: process.env.SGME_BASE_URL ?? 'http://127.0.0.1:9910'   # 环境变量注入，缺省本机 Gateway
 agentKey: process.env.SGME_AGENT_KEY   # 环境变量注入，密钥不落盘
 adminKey: process.env.SGME_ADMIN_KEY
 agentId: dsh
-injectMode: i1i2i3   # 画像注入分层（i1 常驻 / i2 信号 / i3 按需，可组合）
+injectMode: i1i2i3   # 画像注入分层（i1 常驻 / i2 信号 / i3 按需，可组合）；SGME 2.1 只收 i1/i2/i3 及组合，旧值 daily 已非法
 syncOnTurnEnd: true
 eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（精确 type 或 前缀_*）
 ```
 
-- `baseUrl` 与密钥均通过环境变量注入（符合 SGME 密钥不落盘铁律）；`SGME_BASE_URL` 缺省指向 NAS（<NAS_IP>:9910），SGME 部署在其他机器时改环境变量即可，无需改代码；
+- `baseUrl` 与密钥均通过环境变量注入（符合 SGME 密钥不落盘铁律）；`SGME_BASE_URL` 缺省指向本机 Gateway `http://127.0.0.1:9910`，SGME 部署在其他机器时改环境变量即可，无需改代码；
+- `cordis.patch.yml` 的默认 `injectMode` 已从非法的 `daily` 修正为 `i1i2i3`（与 Config schema 默认及下方示例一致）；
 - 生产环境请用 SGME 的 `adapters/dsh/install.py` 注册 agent 后覆盖 dev key（install.py 已把 `SGME_BASE_URL` 一并写入 `.env`）。
 - **事件提醒白名单（F2）**：`eventNotifyTypes` 决定哪些事件类型会拼进「【SGME 事件提醒】」注入块，缺省 `[anomaly_warn, care_*]`；`memory_updated` 这类每轮都可能产生的高频事件**默认不提醒**（仍可 `signal_pull` 查看）。支持精确 type 与「前缀_*」前缀匹配，写空数组 = 彻底关掉事件提醒。
 
 ## 用法
 
-接入后，DSH 自动拥有 59 个工具（与 SGME 能力面对齐，适配器平级对账零漂移）：
+接入后，DSH 自动拥有 64 个工具（与 SGME 能力面对齐，适配器平级对账零漂移；下表按能力分组列全）：
 
 **检索与知识库（7）**
 - `memory_search(query, limit, dimensions, match)` — 查历史事实/偏好/决策，涉及「之前/以前/还记得」时必用；
@@ -124,12 +139,14 @@ eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（
 - `wiki_page_update(page_id, content, append, [origin], [occurred_at], [time_kind])` — 追加/覆盖知识库手册正文（W5 回写通道；origin 传入时出处追加，2.1 §4.3）；
 - `wiki_page_add(title, content, category, tags, origin, [source_url], [source_file], [occurred_at], [time_kind])` — 新建知识库页面（幂等 upsert；2.1 出处铁律：origin.session_ids / source_url / source_file 三者至少其一，否则 422）。
 
-**技能层（5，v0.4.0 新增，对齐 SGME 1.1.0 范式）**
+**技能检索与提名（7，v0.4.0 起；提名通道对齐 D21-34/D21-39）**
 - `skill_search(query, limit)` — 检索 SGME 技能库，只返回技能名与触发描述；
 - `skill_digest(name)` — 技能摘要：字段 + 正文骨架 + uses 依赖，执行前审核用；
 - `skill_get(name, section)` — 拉技能全文注入上下文（section 可只取一节省 token）；
 - `skill_list(limit, offset)` — 分页浏览技能库索引；
-- `skill_coldstart()` — 冷启动包：1 个《技能检索协议》+ SGME 操作手册。
+- `skill_coldstart()` — 冷启动包：1 个《技能检索协议》+ SGME 操作手册；
+- `skill_nomination_list(limit)` — 查看技能提名队列（本轮未提名时为 0，不制造噪音）；
+- `skill_nomination_adopt(nomination_id, content)` — 凭提名 id 提交 SKILL.md 全文，过门禁后建候选（人审 promote 才进检索主面）。
 
 > ⚠️ 技能**不预载**，按需「先 `skill_search` 检索 → 再 `skill_get` 拉全文」注入——这是 SGME 1.1.0 的既定范式（B114 技能去 wiki 化后，技能正文已不在 wiki 里，wiki 通道搜不到技能手册）。
 
@@ -138,17 +155,20 @@ eventNotifyTypes: [anomaly_warn, care_*]   # F2：事件提醒类型白名单（
 - `signal_claim(event_id)` — 原子认领信号（谁消费谁标记）；
 - `signal_ack(event_id, status, result)` — 写消费回执。
 
-**三池登记（3，Agent 主动维护）**
+**三池登记与项目卡（5，Agent 主动维护）**
 - `idea_add(content, priority, source_ref)` — 创意池（仅用户主动提出才记）；
 - `demand_create(title, content, priority, project_id)` — 待办池（跨项目统一，会话中遇到要办的事主动登记）；
-- `project_register(project_id, path, name, git_repo, milestone)` — 项目池（用户立项时登记）。
+- `project_register(project_id, path, name, git_repo, milestone)` — 项目池（用户立项时登记）；
+- `project_card_get(project_id)` — 读项目卡（一项目一卡 + 6 槽位）；
+- `project_card_update(project_id, slot_key, value, reason)` — 人工改项目卡一个槽位（整槽覆盖，需 Admin Key）。
 
-**角色与记忆纠错（10）**
+**角色与记忆纠错（11）**
 - `inject(profile)` — 按 I1/I2/I3 分层拉画像（`i1` / `i2` / `i3` 及组合，缺省 `i1i2i3`）；
 - `role_list()` / `role_assemble(role_id, inject_mode)` / `role_active_get()` / `role_active_set(role_id)` — 角色模板（换皮不换芯）；
 - `persona_fill(role_id, question)` — 人设懒补全（D-76 / T-306）：追问没写过的人生细节，命中直接用 / 生成类型级背景写回角色卡；
 - `guard_reply(role_id, reply, session_id?)` — 越界三级后果（D-77 / T-307）：回复发送前自检，命中禁用项则记录角色卡并改写一次；
-- `memory_get(memory_id)` / `memory_reject(memory_id, reason)` / `memory_unreject(memory_id)` — 记忆详情、纠错与撤销纠错。
+- `memory_get(memory_id)` / `memory_reject(memory_id, reason)` / `memory_unreject(memory_id)` — 记忆详情、纠错与撤销纠错；
+- `memory_delete(memory_id, reason)` — 逻辑删除记忆（仅 logical：退出主注入、可经 `memory_unreject` 恢复；彻底 purge 只走 WebUI 管理员两道门）。
 
 **聚合答案（1，v0.5.0 对齐 T-149）**
 - `answer(query, question_type, limit)` — 聚合型问题直接拿答案（跨会话计数/列举/时序推理）；比 `memory_search` 多一步 LLM 答案合成，适合「我一共提过几次 X」「Y 是什么时候改的」。

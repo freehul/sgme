@@ -392,6 +392,9 @@ export function registerContextInjection(
     const decision = await next()
     if (decision.kind === 'reject') return decision
 
+    // T-526：运行期契约保护——自身注入逻辑/消息构造/负载字段异常只降级本中间件，返回基线 decision
+    try {
+
     // 事件提醒（2026-08-20 修复）：只对「未消费且未提醒过」的事件注入一次。
     // 此前用 pendingEvents() 判断 → 未消费事件每轮重复注入 → 上下文爆增。
     // 现用 unnotifiedEvents()：同一事件只提醒一次（markNotified 后不再注入），
@@ -569,18 +572,26 @@ export function registerContextInjection(
       kind: 'enter',
       messages: decision.messages.toSpliced(insertAt, 0, desired),
     }
+    } catch (e) {
+      ctx.logger.warn(`[SGME 注入降级] ${e instanceof Error ? e.message : String(e)}`)
+      return decision
+    }
   }
 
   // turn/start 时预拉取画像（异步，不阻塞）
   const disposePrefetch = ctx.on('turn/start', (payload: unknown) => {
-    const agent = (payload as { agent?: { session?: { header?: { cwd?: string } } } })?.agent
-    const projectHint = config.projectHint
-      || process.env.SGME_PROJECT_HINT
-      || (agent?.session?.header?.cwd
-        ? agent.session.header.cwd.split(/[\\/]/).filter(Boolean).pop()
-        : undefined)
-    prefetch(projectHint)
-    void fetchRole()
+    try {
+      const agent = (payload as { agent?: { session?: { header?: { cwd?: string } } } })?.agent
+      const projectHint = config.projectHint
+        || process.env.SGME_PROJECT_HINT
+        || (agent?.session?.header?.cwd
+          ? agent.session.header.cwd.split(/[\\/]/).filter(Boolean).pop()
+          : undefined)
+      prefetch(projectHint)
+      void fetchRole()
+    } catch (e) {
+      ctx.logger.warn(`[SGME 预取降级] ${e instanceof Error ? e.message : String(e)}`)
+    }
   })
 
   const disposePreStep = ctx.on('agent/pre-step', handler)

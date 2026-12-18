@@ -188,6 +188,91 @@ def test_discover_sessions_returns_empty_when_no_dir(tmp_path, monkeypatch):
     assert import_history.discover_sessions() == []
 
 
+# ---------- 未知会话格式告警（T-526） ----------
+
+def _make_named_session_file(root: Path, workspace: str, session_id: str, filename: str) -> Path:
+    """构造指定文件名的会话树（用于新版本/无关文件测试）。"""
+    sdir = root / workspace / session_id
+    sdir.mkdir(parents=True)
+    return make_zstd_file(sdir / filename, sample_events())
+
+
+def test_discover_sessions_warns_on_unknown_version_file(tmp_path, monkeypatch, capsys):
+    """只有未知 v5 文件：不静默——report 返回 unknown，discover 报警且不返回该文件。"""
+    root = tmp_path / "sessions"
+    monkeypatch.setattr(import_history, "_DSH_HOME", tmp_path)
+    _make_named_session_file(root, "--D-Projects-SGME--", "s-new", "session.v5.jsonl.zstd")
+    files, unknown = import_history.discover_sessions_with_report()
+    assert files == []
+    assert [p.name for p in unknown] == ["session.v5.jsonl.zstd"]
+    assert import_history.discover_sessions() == []
+    err = capsys.readouterr().err
+    assert "session.v5.jsonl.zstd" in err
+    assert "未识别" in err
+    assert "session.v4.jsonl.zstd" in err
+    assert "session.jsonl.zstd" in err
+
+
+def test_discover_sessions_mixed_known_and_unknown(tmp_path, monkeypatch, capsys):
+    """v4 已知 + v5 未知混合：只返回 v4，同时对 v5 发出告警。"""
+    root = tmp_path / "sessions"
+    monkeypatch.setattr(import_history, "_DSH_HOME", tmp_path)
+    known = _make_named_session_file(root, "--D-Projects-SGME--", "s-v4", "session.v4.jsonl.zstd")
+    unknown = _make_named_session_file(root, "--D-Projects-SGME--", "s-v5", "session.v5.jsonl.zstd")
+    files, unknown_files = import_history.discover_sessions_with_report()
+    assert files == [known]
+    assert unknown_files == [unknown]
+    assert import_history.discover_sessions() == [known]
+    err = capsys.readouterr().err
+    assert "session.v5.jsonl.zstd" in err
+    # 已知 v4 文件不被点名告警（支持列表里仍会列出两种合法文件名）
+    assert str(known) not in err
+
+
+def test_discover_sessions_ignores_unrelated_files_without_warning(tmp_path, monkeypatch, capsys):
+    """session-notes.jsonl / readme.md 等非候选文件不误报。"""
+    root = tmp_path / "sessions"
+    monkeypatch.setattr(import_history, "_DSH_HOME", tmp_path)
+    sdir = root / "--D-Projects-SGME--" / "s1"
+    sdir.mkdir(parents=True)
+    (sdir / "session-notes.jsonl").write_text("{}\n", encoding="utf-8")
+    (sdir / "readme.md").write_text("hi", encoding="utf-8")
+    files, unknown = import_history.discover_sessions_with_report()
+    assert files == [] and unknown == []
+    assert import_history.discover_sessions() == []
+    assert capsys.readouterr().err == ""
+
+
+def test_main_returns_2_and_summarizes_unknown_format(tmp_path, monkeypatch, capsys):
+    """CLI 主流程：未知格式显式计数、告警并返回退出码 2（区别于失败 1）。"""
+    unknown = tmp_path / "session.v5.jsonl.zstd"
+    monkeypatch.setattr(import_history, "get_existing_session_keys", lambda: set())
+    monkeypatch.setattr(import_history, "discover_sessions_with_report", lambda: ([], [unknown]))
+    monkeypatch.setattr(sys, "argv", ["import_history.py", "--dry-run"])
+    rc = import_history.main()
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "未识别格式 1 个（已跳过）" in captured.out
+    assert "session.v5.jsonl.zstd" in captured.err
+    assert "未识别" in captured.err
+
+
+def test_main_dry_run_with_todo_and_unknown_returns_2(tmp_path, monkeypatch, capsys):
+    """dry-run 有待导入 + 同时有未知格式：仍列出待导入项，但退出码 2 提醒导入不完整。"""
+    root = tmp_path / "sessions"
+    known = _make_named_session_file(root, "--D-Projects-SGME--", "s-v4", "session.v4.jsonl.zstd")
+    unknown = _make_named_session_file(root, "--D-Projects-SGME--", "s-v5", "session.v5.jsonl.zstd")
+    monkeypatch.setattr(import_history, "get_existing_session_keys", lambda: set())
+    monkeypatch.setattr(import_history, "_DSH_HOME", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["import_history.py", "--dry-run"])
+    rc = import_history.main()
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "[待导入]" in captured.out and "s-v4" in captured.out
+    assert "未识别格式 1 个（已跳过）" in captured.out
+    assert str(known) not in captured.err and "session.v5.jsonl.zstd" in captured.err
+
+
 # ---------- 幂等键（T-90 统一 key：毫秒对齐实时链路 + 双形态查重） ----------
 
 def test_session_key_for_uses_first_user_ms():

@@ -390,3 +390,48 @@ describe('registerContextInjection (T-88 对话内容驱动)', () => {
   })
 })
 
+
+// ---------- T-526 运行期契约保护 ----------
+
+describe('context 运行期降级保护（T-526）', () => {
+  it('pre-step 内部负载访问异常：返回基线 decision 并 warn，不打断 turn', async () => {
+    const { ctx, listeners } = makeCtx()
+    const client = makeClient()
+    registerContextInjection(ctx, client, { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
+    const handler = listeners.get('agent/pre-step')!
+    const base = makeDecision()
+    const next = vi.fn(async () => base)
+    const payload = new Proxy(makePayload(1), {
+      get(target, prop, receiver) {
+        if (prop === 'step') throw new Error('payload contract changed')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const result = await handler(payload, next)
+    expect(result).toBe(base)
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('[SGME 注入降级] payload contract changed'))
+  })
+
+  it('turn/start 预取回调载荷异常：不向外抛，warn 预取降级', () => {
+    const { ctx, listeners } = makeCtx()
+    registerContextInjection(ctx, makeClient(), { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
+    const onTurnStart = listeners.get('turn/start')!
+    const badPayload = new Proxy({}, {
+      get(_target, prop) {
+        if (prop === 'agent') throw new Error('turn payload changed')
+        return undefined
+      },
+    })
+    expect(() => onTurnStart(badPayload)).not.toThrow()
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('[SGME 预取降级] turn payload changed'))
+  })
+
+  it('next() 自身 reject 仍向上抛出，不被注入降级保护吞掉', async () => {
+    const { ctx, listeners } = makeCtx()
+    registerContextInjection(ctx, makeClient(), { injectMode: 'i1i2i3', injectMaxTokens: 800, searchLimit: 5 })
+    const handler = listeners.get('agent/pre-step')!
+    const upstream = new Error('upstream middleware failed')
+    await expect(handler(makePayload(1), vi.fn(async () => { throw upstream }))).rejects.toThrow('upstream middleware failed')
+    expect(ctx.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('[SGME 注入降级]'))
+  })
+})

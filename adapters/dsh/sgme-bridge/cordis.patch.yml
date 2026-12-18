@@ -12,7 +12,8 @@
         agentKey: !!js process.env.SGME_AGENT_KEY ?? ''
         adminKey: !!js process.env.SGME_ADMIN_KEY ?? ''
         agentId: dsh
-        injectMode: daily
+        # SGME 2.1 起 mode 模板移除，injectMode 只收 i1/i2/i3 组合（与 Config 默认/README 一致）
+        injectMode: i1i2i3
         # 2026-11-05：首步自动注入当前激活角色人设（伴侣/管家/朋友/导师；换皮不换芯）
         roleInject: true
         injectMaxTokens: 800
