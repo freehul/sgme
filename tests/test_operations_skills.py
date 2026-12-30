@@ -613,6 +613,78 @@ class TestFtsDriftSelfHeal:
         assert "good" in names
         assert "bad" not in names
 
+    def test_sync_index_gate_drop_does_not_misalign_vectors(self, tmp_path, monkeypatch):
+        """回归（2026-12-30 预热死循环根因）：门禁剔除后 by_name 不得错位。
+
+        事故形态：uses 门禁把悬空依赖技能从 dicts 剔除后，`zip(records, dicts)`
+        按位置配对、被删行之后整体错位一位——_embed_into_db 把**前一个技能**的
+        正文与 sha256 写进当前技能的向量行。两个后果：
+        1. 指纹永不匹配 → pending 不下降 → 向量预热空转到 500 轮上限
+           （生产机 CPU 被敲满直至死锁）；
+        2. 被污染技能的向量行存的是邻座技能的内容，搜索悄悄错。
+
+        场景自建三技能目录（目录名排序 m0 < mbad < mc，mbad 的悬空依赖被门禁
+        剔除后错位恰好砸中 mc）。不复用 skills_cfg 的 alpha/beta：alpha 的
+        uses: beta 在空库首轮同步会被 validate_uses 误剔（它只查库、不认同批
+        引用），与本用例要验证的错位无关。
+        """
+        from sgme.data import db as db_mod
+        from sgme.data import skills_dao
+        from sgme.operations.skills import _load_records, _record_to_dict, sync_index
+        from sgme.skills import vectors as sv
+
+        root = tmp_path / "gate_skills"
+        for name, uses in (
+            ("m0", ""),
+            ("mbad", "uses: [not-exist-skill]\n"),
+            ("mc", ""),
+        ):
+            (root / name).mkdir(parents=True)
+            (root / name / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: 技能{name}\nversion: 1.0.0\n"
+                f"{uses}---\n\n# {name} 的正文（私有）\n",
+                encoding="utf-8",
+            )
+        cfg = {
+            "skills": {
+                "enabled": True,
+                "source_dirs": [str(root)],
+                "budget": 40,
+                "vector_cache_policy": "lazy",
+                "materialize_roots": [str(tmp_path)],
+            }
+        }
+
+        embedded_texts: list[str] = []
+
+        def fake_embed(texts, cfg):
+            embedded_texts.extend(texts)
+            return {str(i): [float(len(t)), 1.0] for i, t in enumerate(texts)}
+
+        monkeypatch.setattr(sv, "embed_texts", fake_embed)
+
+        conn = db_mod.connect_skills(tmp_path)
+        r1 = sync_index(cfg, conn, None, max_embed=10, embed=True, strict_gate=False)
+        assert r1.ok is True
+        assert r1.data["embedded"] == 2  # m0 + mc；mbad 被门禁剔除
+
+        # 断言1：每条向量行的指纹 == 自己正文的 sha256（修复前 mc 行写的是 mbad 的）
+        expected = {
+            d["name"]: d.get("sha256") or ""
+            for d in map(_record_to_dict, _load_records(cfg, None))
+        }
+        state = skills_dao.vector_state(conn)
+        for name in ("m0", "mc"):
+            assert state.get(name, (None,))[0] == expected[name], f"{name} 指纹错位"
+
+        # 断言2：mbad 的正文绝不进嵌入通道（修复前它被当作 mc 的内容嵌入）
+        assert not any("mbad 的正文" in t for t in embedded_texts)
+
+        # 断言3：第二轮同步 pending 归零（修复前恒为 1 → 预热死循环）
+        r2 = sync_index(cfg, conn, None, max_embed=10, embed=True, strict_gate=False)
+        assert r2.data["pending_embed"] == 0
+        assert r2.data["embedded"] == 0
+
     def test_rebuild_fts_flag_forces_rebuild_without_drift(self, skills_cfg, wiki_conn, tmp_path):
         """rebuild_fts=True 为运维兜底：无脱节也无条件重建。"""
         from sgme.data import db as db_mod

@@ -823,6 +823,8 @@ def _vector_warmup(
     if sleep is None:
         sleep = time.sleep
     stall = 0
+    no_progress = 0
+    last_pending = -1
     round_no = 0
     for round_no in range(1, 500):  # 上限防死循环：403 条约需 41 轮
         try:
@@ -845,6 +847,20 @@ def _vector_warmup(
                 return round_no
         else:
             stall = 0
+            # 无进展保护（2026-12-30 加）：嵌入成功但 pending 连续 5 轮不下降
+            # = 嵌入-落库判据不一致（如指纹错位），继续空转只会敲机
+            if pending == last_pending:
+                no_progress += 1
+            else:
+                no_progress = 0
+            last_pending = pending
+            if no_progress >= 5:
+                print(
+                    f"[SGME skills] 向量预热暂停（第 {round_no} 轮）："
+                    f"连续 5 轮 pending 不下降（剩余 {pending} 条），"
+                    f"疑似指纹/模型判据不一致，请检查 skill_vectors"
+                )
+                return round_no
             print(f"[SGME skills] 向量预热第 {round_no} 轮：嵌入 {embedded} 条，剩余 {pending} 条")
         if pending <= 0:
             return round_no
