@@ -1593,6 +1593,9 @@ def sync_index(
 
     records = _load_records(cfg, wiki_conn)
     dicts = [_record_to_dict(r) for r in records]
+    # ⚠️ name→record 全量映射必须在 uses 门禁剔除之前构建：下方 zip 按位置
+    # 配对，门禁从 dicts 删行后其后配对整体错位一位（2026-12-30 预热死循环根因）
+    by_name = {d["name"]: r for r, d in zip(records, dicts)}
 
     # 真源保护（2026-12-02 定案：skills.db 唯一真源）：引导源扫描为空 + 库非空 →
     # 绝不按「源里没有」删除——空引导源是引导源异常（配置丢失/目录不可达），
@@ -1648,7 +1651,9 @@ def sync_index(
     touched = set(diff["insert"]) | set(diff["update"])
     deleted = set(diff["delete"])
     # 兼容 SkillRecord / dict 两种源（_record_name 与 _record_to_dict 同款双形态处理）
-    by_name = {d["name"]: r for r, d in zip(records, dicts)}
+    # by_name 已在门禁剔除前构建（zip 位置配对，剔除后整体错位一位——
+    # 2026-12-30 实锤：错位的 by_name 让 _embed_into_db 把前一个技能的 sha256
+    # 写进当前技能的向量行，pending 永不下降 → 预热死循环把机器敲死）
     dicts_by_name = {d["name"]: d for d in dicts}
     # 先 upsert 全部主表行，再写 uses——同批新技能可被任意顺序引用
     for name in touched:
