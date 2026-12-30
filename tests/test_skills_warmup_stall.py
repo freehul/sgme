@@ -92,3 +92,19 @@ def test_exception_breaks(capsys):
     ops, _ = _run([RuntimeError("db locked")])
     assert ops.calls == 1
     assert "向量预热中断" in capsys.readouterr().out
+
+
+def test_no_progress_guard_pauses_stuck_pending(capsys):
+    """嵌入成功但 pending 连续 5 轮不下降（指纹错位类判据 bug）→ 即停，不空转到上限。
+
+    2026-12-30 生产事故：门禁剔除后 by_name 错位，每轮把前一个技能的指纹写进
+    向量行——embedded>0 但 pending 永不归零，旧 stall 保护只覆盖 embedded==0，
+    循环一路空转到 500 轮上限。
+    """
+    stuck = {"embedded": 5, "pending_embed": 5}
+    ops, rounds = _run([dict(stuck) for _ in range(10)])
+    assert ops.calls == 6
+    assert rounds == 6
+    out = capsys.readouterr().out
+    assert "连续 5 轮 pending 不下降" in out
+    assert "向量预热第 6 轮" not in out  # 暂停轮不打轮次行
